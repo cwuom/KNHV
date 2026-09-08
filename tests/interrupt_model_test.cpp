@@ -159,12 +159,56 @@ void CheckPostedInterrupts(TestState& state) {
           !knhv::IsPostedInterruptValid(&descriptor));
 }
 
+void CheckPostedInterruptBatchFailures(TestState& state) {
+    knhv::InterruptState full = MakeState();
+    for (std::uint64_t sequence = 1;
+         sequence < knhv::kInterruptQueueDepth; ++sequence) {
+        const knhv::InterruptEvent event =
+            MakeEvent(knhv::InterruptKind::External, 0x40,
+                      sequence);
+        knhv::EnqueueInterrupt(&full, &event);
+    }
+    knhv::PostedInterruptDescriptor descriptor = MakePosted();
+    knhv::PostInterrupt(&descriptor, 0x45, 9);
+    knhv::PostInterrupt(&descriptor, 0x46, 9);
+    const std::uint32_t before = descriptor.pir[2];
+    Check(state, "posted interrupt batch rejects queue overflow atomically",
+          knhv::DrainPostedInterrupt(&descriptor, &full, 9, 77) ==
+              knhv::InterruptStatus::QueueFull &&
+              full.pending_count == knhv::kInterruptQueueDepth - 1 &&
+              descriptor.pir[2] == before);
+
+    knhv::InterruptState state_with_room = MakeState();
+    descriptor = MakePosted();
+    descriptor.pir[0] = 1U;
+    Check(state, "posted interrupt batch rejects invalid vectors atomically",
+          knhv::DrainPostedInterrupt(&descriptor, &state_with_room, 9, 77) ==
+              knhv::InterruptStatus::Invalid &&
+              state_with_room.pending_count == 0 && descriptor.pir[0] == 1U);
+
+    descriptor = MakePosted();
+    knhv::PostInterrupt(&descriptor, 0x50, 9);
+    state_with_room.next_sequence = ~0ULL;
+    Check(state, "posted interrupt batch rejects sequence exhaustion",
+          knhv::DrainPostedInterrupt(&descriptor, &state_with_room, 9, 77) ==
+              knhv::InterruptStatus::Conflict &&
+              state_with_room.pending_count == 0 && descriptor.pir[2] != 0);
+
+    knhv::InterruptState malformed = MakeState();
+    malformed.pending_count = 1;
+    malformed.pending[0] = MakeEvent(knhv::InterruptKind::External, 0x40, 1);
+    malformed.next_sequence = 1;
+    Check(state, "interrupt state rejects a sequence beyond its cursor",
+          !knhv::IsInterruptStateValid(&malformed));
+}
+
 }  // namespace
 
 void RunInterruptModelContract(TestState& state) {
     CheckEventQueue(state);
     CheckBlockingAndBounds(state);
     CheckPostedInterrupts(state);
+    CheckPostedInterruptBatchFailures(state);
 }
 
 }  // namespace knhv_tests

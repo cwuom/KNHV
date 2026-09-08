@@ -969,6 +969,10 @@ void CheckInterruptContract(const fs::path& root, TestState& state) {
           Contains(source, "DrainPostedInterrupt") &&
               Contains(source, "kInterruptEventPosted") &&
               Contains(test, "posted interrupt"));
+    Check(state, "posted interrupt batches fail without partial publication",
+          Contains(source, "posted_count") &&
+              Contains(source, "QueueFull") &&
+              Contains(test, "atomically"));
     Check(state, "interrupt model is wired into drivers and tests",
           Contains(cmake, "src/interrupt/interrupt_model.cpp") &&
               Contains(cmake, "tests/interrupt_model_test.cpp"));

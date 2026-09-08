@@ -117,7 +117,9 @@ bool IsInterruptStateValid(const InterruptState* state) {
     for (u32 index = 0; index < state->pending_count; ++index) {
         const InterruptEvent& event = state->pending[index];
         if (!IsInterruptEventValid(&event) ||
-            event.generation != state->generation) {
+            event.generation != state->generation ||
+            event.sequence >= state->next_sequence ||
+            event.sequence == ~0ULL) {
             return false;
         }
         for (u32 prior = 0; prior < index; ++prior) {
@@ -267,9 +269,31 @@ InterruptStatus DrainPostedInterrupt(PostedInterruptDescriptor* descriptor,
     if (descriptor->generation != generation || state->generation != generation) {
         return InterruptStatus::GenerationMismatch;
     }
-    bool drained = false;
+    u32 posted_count = 0;
     for (u32 word = 0; word < 8U; ++word) {
-        u32 bits = descriptor->pir[word];
+        const u32 bits = descriptor->pir[word];
+        for (u32 bit = 0; bit < 32U; ++bit) {
+            const u32 mask = 1U << bit;
+            if ((bits & mask) == 0) continue;
+            const u32 vector = (word << 5U) + bit;
+            if (vector < kInterruptVectorFirstExternal) {
+                return InterruptStatus::Invalid;
+            }
+            ++posted_count;
+        }
+    }
+    if (posted_count == 0) return InterruptStatus::NoPending;
+    if (posted_count > kInterruptQueueDepth - state->pending_count) {
+        return InterruptStatus::QueueFull;
+    }
+    if (state->next_sequence == ~0ULL ||
+        posted_count > ~0ULL - state->next_sequence) {
+        return InterruptStatus::Conflict;
+    }
+
+    // all failure-prone checks are complete, so publish the batch as one unit
+    for (u32 word = 0; word < 8U; ++word) {
+        const u32 bits = descriptor->pir[word];
         for (u32 bit = 0; bit < 32U; ++bit) {
             const u32 mask = 1U << bit;
             if ((bits & mask) == 0) continue;
@@ -281,15 +305,12 @@ InterruptStatus DrainPostedInterrupt(PostedInterruptDescriptor* descriptor,
             event.flags = kInterruptEventPosted | kInterruptEventFromDevice;
             event.source_id = source_id;
             event.generation = generation;
-            if (state->next_sequence == ~0ULL) return InterruptStatus::Conflict;
-            event.sequence = state->next_sequence;
-            const InterruptStatus status = EnqueueInterrupt(state, &event);
-            if (status != InterruptStatus::Ready) return status;
+            event.sequence = state->next_sequence++;
+            state->pending[state->pending_count++] = event;
             descriptor->pir[word] &= ~mask;
-            drained = true;
         }
     }
-    return drained ? InterruptStatus::Ready : InterruptStatus::NoPending;
+    return InterruptStatus::Ready;
 }
 
 }  // namespace knhv
