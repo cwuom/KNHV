@@ -132,6 +132,12 @@ void CheckProjectIdentity(const fs::path& root, TestState& state) {
 void CheckNestedImplementation(const fs::path& root, TestState& state) {
     const std::string abi = Source(root, "src/include/knhv_abi.h", state);
     const std::string nested = Source(root, "src/include/knhv_nested.h", state);
+    const std::string admission_header =
+        Source(root, "src/include/knhv_nested_admission.h", state);
+    const std::string admission_source =
+        Source(root, "src/nested/nested_admission.cpp", state);
+    const std::string admission_test =
+        Source(root, "tests/nested_admission_test.cpp", state);
     const std::string vmcs = Source(root, "src/nested/nested_vmcs.cpp", state);
     const std::string instructions =
         Source(root, "src/nested/nested_instructions.cpp", state);
@@ -155,6 +161,12 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
           Contains(instructions, "Vmxon") &&
               Contains(instructions, "InjectUndefinedInstruction") &&
               Contains(instructions, "ReflectNestedExit"));
+    Check(state, "nested layer admission is explicit and fail-closed",
+          Contains(admission_header, "NestedLayerOffer") &&
+              Contains(admission_header, "NestedAdmissionRequest") &&
+              Contains(admission_source, "ParentNotForwarding") &&
+              Contains(admission_source, "SyntheticNotAllowed") &&
+              Contains(admission_test, "third-level hypervisor"));
     Check(state, "BootL0 contract records owner uniqueness and recovery",
           Contains(boot, "owner_count") && Contains(boot, "Recovery") &&
               Contains(boot, "HandoffWindows"));

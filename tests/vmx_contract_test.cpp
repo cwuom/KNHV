@@ -35,6 +35,7 @@ int wmain(int argc, wchar_t** argv) {
     RunVpidModelContract(state);
     RunWhpModelContract(state);
     RunInterruptModelContract(state);
+    RunNestedAdmissionContract(state);
     if (options.hardware) RunHardwareContract(state);
     if (options.signature || options.runtime || options.driver_explicit) {
         RunArtifactContract(options.root, options.driver, state);

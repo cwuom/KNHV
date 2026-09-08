@@ -207,6 +207,7 @@ set(SOURCES
         src/vmx/vmx_capability_model.cpp
         src/vmx/nested_capability_probe.cpp
         src/nested/nested_runtime.cpp
+        src/nested/nested_admission.cpp
         src/asm/vmx_entry.asm
         src/asm/vmx_instructions.asm
         src/asm/vmx_launch.asm
@@ -219,6 +220,7 @@ set(SOURCES
         src/include/vmx_contract.h
         src/include/knhv_vmx_capability.h
         src/include/knhv_nested_runtime.h
+        src/include/knhv_nested_admission.h
 )
 
 # MASM does not always emit include dependencies for Ninja. Keep the shared
@@ -335,6 +337,7 @@ set(KNHV_NESTED_MODEL_SOURCES
         src/vmx/cpu_matrix_model.cpp
         src/vmx/vmx_capability_model.cpp
         src/nested/nested_runtime.cpp
+        src/nested/nested_admission.cpp
         src/vmx/vpid_model.cpp
         src/whp/whp_model.cpp
         src/interrupt/interrupt_model.cpp
@@ -358,6 +361,7 @@ set(KNHV_NESTED_MODEL_SOURCES
         src/include/knhv_cpu_matrix.h
         src/include/knhv_vmx_capability.h
         src/include/knhv_nested_runtime.h
+        src/include/knhv_nested_admission.h
         src/include/knhv_vpid.h
         src/include/knhv_whp.h
         src/include/knhv_interrupt.h
@@ -446,6 +450,7 @@ if(KNHV_BUILD_TESTS)
             tests/source_contract_test.cpp
             tests/runtime_contract_test.cpp
             tests/nested_model_test.cpp
+            tests/nested_admission_test.cpp
             tests/provider_v2_test.cpp
             tests/owner_observation_model_test.cpp
             tests/target_evidence_model_test.cpp
@@ -494,6 +499,7 @@ if(KNHV_BUILD_TESTS)
             src/vmx/cpu_matrix_model.cpp
             src/vmx/vmx_capability_model.cpp
             src/nested/nested_runtime.cpp
+            src/nested/nested_admission.cpp
             src/vmx/vpid_model.cpp
             src/whp/whp_model.cpp
             src/interrupt/interrupt_model.cpp
