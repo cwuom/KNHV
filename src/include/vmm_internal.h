@@ -11,6 +11,7 @@
 #include "knhv_logging.h"
 #include "vmx.h"
 #include "vmx_contract.h"
+#include "knhv_nested_runtime.h"
 
 #ifndef KNHV_BUILD_ID
 #define KNHV_BUILD_ID 0
@@ -460,6 +461,9 @@ extern u32 g_XsaveStateSize;
 extern u32 g_VmxCapabilityProfile;
 extern volatile LONG g_VmxGuestOptionalProfile;
 extern volatile LONG g_VmxGuestOptionalProfileCandidate;
+extern volatile LONG64 g_NestedCapabilityGeneration;
+extern knhv::VmxCapabilityMatrix g_NestedCapabilityMatrix;
+extern knhv::NestedRuntimeProfile g_NestedRuntimeProfile;
 
 inline constexpr LONG kHvLifecycleIdle = 0;
 inline constexpr LONG kHvLifecycleStarting = 1;
@@ -516,6 +520,10 @@ u32 ControlMsr(u64 vmx_basic, u32 legacy_msr, u32 true_msr);
 bool IsCanonical(u64 value);
 bool ReadMsrSafe(u32 msr, u64* value);
 bool WriteMsrSafe(u32 msr, u64 value);
+void CaptureNestedCapabilitySample(VcpuContext* vcpu);
+void BeginNestedCapabilityObservation();
+void ResetNestedCapabilityObservation();
+bool PublishNestedCapabilityObservation();
 u64 GetDebugctlCapabilityMask();
 bool UpdateNativeTeardownContract(VcpuContext* vcpu);
 bool ShouldLaunchOnThisProcessor(u32 id);

@@ -6,7 +6,8 @@ namespace {
 constexpr u32 kFailureStatusMask =
     kVmxCapabilitySampleMsrReadFailed |
     kVmxCapabilitySampleOwnerConflict |
-    kVmxCapabilitySampleFeatureControlBlocked;
+    kVmxCapabilitySampleFeatureControlBlocked |
+    kVmxCapabilitySampleVmxUnavailable;
 
 bool IsVersionedSizeValid(u32 version, u32 size, u32 required) {
     return version == kVmxCapabilityContractVersion &&
@@ -164,6 +165,7 @@ bool IsVmxCapabilitySampleValid(const VmxCapabilitySample* sample) {
         !IsVmxControlCapabilityValid(&sample->tertiary_controls) ||
         !IsVmxControlCapabilityValid(&sample->exit_controls) ||
         !IsVmxControlCapabilityValid(&sample->entry_controls) ||
+        (sample->ept_vpid_cap & ~kVmxEptVpidCapKnownMask) != 0 ||
         (sample->cr0_fixed0 & ~sample->cr0_fixed1) != 0 ||
         (sample->cr4_fixed0 & ~sample->cr4_fixed1) != 0 ||
         sample->reserved[0] != 0 || sample->reserved[1] != 0) {
@@ -423,6 +425,8 @@ bool IsVmxCapabilityMatrixValid(const VmxCapabilityMatrix* matrix) {
         (matrix->feature_intersection & ~matrix->feature_union) != 0 ||
         (matrix->feature_intersection & ~kVmxCapabilityKnownFeatureMask) != 0 ||
         (matrix->feature_union & ~kVmxCapabilityKnownFeatureMask) != 0 ||
+        (matrix->ept_vpid_intersection & ~kVmxEptVpidCapKnownMask) != 0 ||
+        (matrix->ept_vpid_union & ~kVmxEptVpidCapKnownMask) != 0 ||
         matrix->inconsistent_features !=
             (matrix->feature_union ^ matrix->feature_intersection) ||
         (matrix->ept_vpid_intersection & ~matrix->ept_vpid_union) != 0 ||
@@ -481,14 +485,11 @@ bool IsVmxCapabilityMatrixValid(const VmxCapabilityMatrix* matrix) {
 bool IsVmxCapabilityMatrixUniform(const VmxCapabilityMatrix* matrix,
                                   u64 required_features,
                                   u64 required_ept_vpid_caps) {
-    constexpr u64 kKnownEptVpidCaps =
-        kVmxEptVpidCapBasicEpt | kVmxEptVpidCapFullInvept |
-        kVmxEptVpidCapFullInvvpid;
     return IsVmxCapabilityMatrixValid(matrix) &&
            matrix->state ==
                static_cast<u32>(VmxCapabilityMatrixState::CompleteUniform) &&
            (required_features & ~kVmxCapabilityKnownFeatureMask) == 0 &&
-           (required_ept_vpid_caps & ~kKnownEptVpidCaps) == 0 &&
+           (required_ept_vpid_caps & ~kVmxEptVpidCapKnownMask) == 0 &&
            (matrix->feature_intersection & required_features) ==
                required_features &&
            (matrix->ept_vpid_intersection & required_ept_vpid_caps) ==

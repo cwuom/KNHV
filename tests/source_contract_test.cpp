@@ -768,6 +768,12 @@ void CheckVmxCapabilityContract(const fs::path& root, TestState& state) {
         Source(root, "src/include/knhv_vmx_capability.h", state);
     const std::string source =
         Source(root, "src/vmx/vmx_capability_model.cpp", state);
+    const std::string runtime_header =
+        Source(root, "src/include/knhv_nested_runtime.h", state);
+    const std::string runtime_source =
+        Source(root, "src/nested/nested_runtime.cpp", state);
+    const std::string probe =
+        Source(root, "src/vmx/nested_capability_probe.cpp", state);
     const std::string test =
         Source(root, "tests/vmx_capability_model_test.cpp", state);
     const std::string cmake = Source(root, "CMakeLists.txt", state);
@@ -794,6 +800,20 @@ void CheckVmxCapabilityContract(const fs::path& root, TestState& state) {
           !Contains(source, "__cpuid") && !Contains(source, "__readmsr") &&
               !Contains(source, "__writemsr") && !Contains(source, "__vmx") &&
               !Contains(source, "DeviceIoControl"));
+    Check(state, "nested runtime keeps observation separate from execution",
+          Contains(runtime_header, "Observed = 1") &&
+              Contains(runtime_header, "ExecutableCandidate") &&
+              Contains(runtime_source, "EngineNotIntegrated") &&
+              Contains(test, "requires an integrated engine"));
+    Check(state, "nested capability probe samples all required VMX MSRs",
+          Contains(probe, "MSR_IA32_VMX_EPT_VPID_CAP") &&
+              Contains(probe, "CaptureNestedCapabilitySample") &&
+              Contains(probe, "BuildNestedRuntimeProfile") &&
+              Contains(probe, "&matrix, false"));
+    Check(state, "nested capability observation is wired into the build",
+          Contains(cmake, "src/vmx/nested_capability_probe.cpp") &&
+              Contains(cmake, "src/nested/nested_runtime.cpp") &&
+              Contains(cmake, "src/include/knhv_nested_runtime.h"));
 }
 
 void CheckInterruptContract(const fs::path& root, TestState& state) {

@@ -1,6 +1,7 @@
 #include "test_support.h"
 
 #include "knhv_vmx_capability.h"
+#include "knhv_nested_runtime.h"
 
 namespace knhv_tests {
 namespace {
@@ -132,6 +133,10 @@ void CheckSampleContract(TestState& state) {
         knhv::VmxControlEncoding::Pair32);
     Check(state, "VMX sample rejects a tertiary pair encoding",
           !knhv::IsVmxCapabilitySampleValid(&bad_encoding));
+    auto unknown_ept_bit = sample;
+    unknown_ept_bit.ept_vpid_cap |= 1ULL << 2;
+    Check(state, "VMX sample rejects reserved EPT capability bits",
+          !knhv::IsVmxCapabilitySampleValid(&unknown_ept_bit));
 }
 
 void CheckControlDependencies(TestState& state) {
@@ -212,6 +217,67 @@ void CheckMatrixContract(TestState& state) {
           !knhv::IsVmxCapabilityMatrixValid(&matrix));
 }
 
+void CheckNestedRuntimeProfile(TestState& state) {
+    knhv::VmxCapabilitySample samples[2] = {MakeSample(0), MakeSample(1)};
+    knhv::VmxCapabilityMatrix matrix = {};
+    knhv::NestedRuntimeProfile profile = {};
+    Check(state, "nested runtime profile observes a complete physical contract",
+          knhv::BuildVmxCapabilityMatrix(samples, 2, 2, &matrix) &&
+              knhv::BuildNestedRuntimeProfile(&matrix, false, &profile) &&
+              profile.state == static_cast<std::uint32_t>(
+                  knhv::NestedRuntimeState::Observed) &&
+              profile.reason == static_cast<std::uint32_t>(
+                  knhv::NestedRuntimeReason::EngineNotIntegrated) &&
+              knhv::IsNestedRuntimeProfileValid(&profile));
+    Check(state, "nested runtime candidate requires an integrated engine",
+          knhv::BuildNestedRuntimeProfile(&matrix, true, &profile) &&
+              profile.state == static_cast<std::uint32_t>(
+                  knhv::NestedRuntimeState::ExecutableCandidate) &&
+              knhv::IsNestedRuntimeProfileValid(&profile));
+
+    samples[0].secondary_controls.allowed_one &=
+        ~static_cast<std::uint64_t>(knhv::kVmxSecondaryEnableEpt);
+    samples[1].secondary_controls.allowed_one &=
+        ~static_cast<std::uint64_t>(knhv::kVmxSecondaryEnableEpt);
+    Check(state, "nested runtime blocks a missing required feature",
+          knhv::BuildVmxCapabilityMatrix(samples, 2, 2, &matrix) &&
+              knhv::BuildNestedRuntimeProfile(&matrix, false, &profile) &&
+              profile.state == static_cast<std::uint32_t>(
+                  knhv::NestedRuntimeState::Blocked) &&
+              profile.reason == static_cast<std::uint32_t>(
+                  knhv::NestedRuntimeReason::RequiredFeatureMissing) &&
+              knhv::IsNestedRuntimeProfileValid(&profile));
+
+    samples[0] = MakeSample(0);
+    samples[1] = MakeSample(1);
+    samples[1].ept_vpid_cap &= ~knhv::kVmxEptVpidCapInvvpidRetainGlobals;
+    Check(state, "nested runtime blocks mixed physical capabilities",
+          knhv::BuildVmxCapabilityMatrix(samples, 2, 2, &matrix) &&
+              knhv::BuildNestedRuntimeProfile(&matrix, false, &profile) &&
+              profile.state == static_cast<std::uint32_t>(
+                  knhv::NestedRuntimeState::Blocked) &&
+              profile.reason == static_cast<std::uint32_t>(
+                  knhv::NestedRuntimeReason::MatrixMixed) &&
+              knhv::IsNestedRuntimeProfileValid(&profile));
+
+    matrix.flags ^= knhv::kVmxMatrixAllVmx;
+    Check(state, "nested runtime rejects a forged capability matrix",
+          !knhv::BuildNestedRuntimeProfile(&matrix, false, &profile) &&
+              profile.state == static_cast<std::uint32_t>(
+                  knhv::NestedRuntimeState::Blocked) &&
+              profile.reason == static_cast<std::uint32_t>(
+                  knhv::NestedRuntimeReason::MatrixInvalid) &&
+              knhv::IsNestedRuntimeProfileValid(&profile));
+
+    Check(state, "nested runtime blocks an absent capability matrix",
+          !knhv::BuildNestedRuntimeProfile(nullptr, false, &profile) &&
+              profile.state == static_cast<std::uint32_t>(
+                  knhv::NestedRuntimeState::Blocked) &&
+              profile.reason == static_cast<std::uint32_t>(
+                  knhv::NestedRuntimeReason::InvalidParameter) &&
+              knhv::IsNestedRuntimeProfileValid(&profile));
+}
+
 }  // namespace
 
 void RunVmxCapabilityModelContract(TestState& state) {
@@ -219,6 +285,7 @@ void RunVmxCapabilityModelContract(TestState& state) {
     CheckSampleContract(state);
     CheckControlDependencies(state);
     CheckMatrixContract(state);
+    CheckNestedRuntimeProfile(state);
 }
 
 }  // namespace knhv_tests

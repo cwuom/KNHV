@@ -210,6 +210,10 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
     vcpu->LastExitMsrValue = 0;
     vcpu->LastGuestPendingDbgExceptions = 0;
 
+    // Collect the physical VMX contract before VMXON. The sample is
+    // diagnostic evidence only and cannot change the native launch policy.
+    CaptureNestedCapabilitySample(vcpu);
+
     volatile bool vmxActive = false;
     volatile bool cr4Prepared = false;
     __try {

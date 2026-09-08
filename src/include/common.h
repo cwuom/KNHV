@@ -2,6 +2,8 @@
 
 #include <cstddef>
 
+#include "knhv_vmx_capability.h"
+
 using u64 = unsigned __int64;
 using u32 = unsigned __int32;
 using u16 = unsigned __int16;
@@ -453,6 +455,9 @@ struct VcpuContext {
     u64   OriginalCr0;
     u64   OriginalCr4;
     u64   VmxBasic;
+    // The sample is collected before VMXON and is never used to enable a
+    // nested path. It records the physical contract for later VMCS02 work.
+    knhv::VmxCapabilitySample NestedCapabilitySample;
     u32   RevisionId;
     // Capability profile selected for this logical processor.  The assembly
     // save contract is global, while optional VMX controls are local so
@@ -685,3 +690,5 @@ static_assert((offsetof(VcpuContext, LastXssWriteRequested) % alignof(u64)) == 0
               "xss diagnostic value must be naturally aligned");
 static_assert((offsetof(VcpuContext, VmcsDiagnosticValidity) % alignof(u64)) == 0,
               "vmcs diagnostic validity must be naturally aligned");
+static_assert((offsetof(VcpuContext, NestedCapabilitySample) % alignof(u64)) == 0,
+              "nested capability sample must be naturally aligned");

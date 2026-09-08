@@ -17,9 +17,11 @@ extern "C" NTSTATUS StartHypervisor() {
         InterlockedCompareExchange(&g_HvLifecycle,
                                    kHvLifecycleIdle,
                                    kHvLifecycleStarting);
+        ResetNestedCapabilityObservation();
         ReleaseHvCrashBlob();
         return status;
     };
+    BeginNestedCapabilityObservation();
     // Keep this exported entry point safe even if a future caller bypasses
     // DriverEntry's initial gate.  The helper performs only read-only CPUID,
     // VMX capability, and IA32_FEATURE_CONTROL checks.
@@ -420,6 +422,11 @@ extern "C" NTSTATUS StartHypervisor() {
         InterlockedExchange(
             &g_VmxGuestOptionalProfile,
             static_cast<LONG>(candidateOptionalProfile));
+        if (!PublishNestedCapabilityObservation()) {
+            KNHV_PASSIVE_PRINT(
+                "[KNHV] nested capability observation is incomplete; "
+                "native baseline remains active\n");
+        }
         InterlockedExchange(&g_HvLifecycle, kHvLifecycleRunning);
 
         KNHV_PASSIVE_PRINT(
@@ -914,6 +921,12 @@ extern "C" NTSTATUS StartHypervisor() {
     InterlockedExchange(&g_VmxGuestOptionalProfile,
                         static_cast<LONG>(candidateOptionalProfile));
 
+    if (!PublishNestedCapabilityObservation()) {
+        KNHV_PASSIVE_PRINT(
+            "[KNHV] nested capability observation is incomplete; "
+            "native baseline remains active\n");
+    }
+
     InterlockedExchange(&g_HvLifecycle, kHvLifecycleRunning);
     ReleaseCoordinatorAffinity(&coordinatorAffinity, &coordinatorBound);
     return STATUS_SUCCESS;
@@ -1010,6 +1023,7 @@ void StopHypervisorInternal(bool startRollback) {
         g_HostCr3 = 0;
         g_VmxBasic = 0;
         g_VmxRequires32BitPhysicalAddress = false;
+        ResetNestedCapabilityObservation();
         InterlockedExchange(&g_HvLifecycle, kHvLifecycleIdle);
         return;
     }
@@ -1135,6 +1149,7 @@ void StopHypervisorInternal(bool startRollback) {
     g_HostCr3 = 0;
     g_VmxBasic = 0;
     g_VmxRequires32BitPhysicalAddress = false;
+    ResetNestedCapabilityObservation();
     ReleaseHvCrashBlob();
     InterlockedExchange(&g_HvLifecycle, kHvLifecycleIdle);
 }

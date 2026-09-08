@@ -18,10 +18,12 @@ constexpr u32 kVmxCapabilitySampleCollected = 1U << 0;
 constexpr u32 kVmxCapabilitySampleMsrReadFailed = 1U << 1;
 constexpr u32 kVmxCapabilitySampleOwnerConflict = 1U << 2;
 constexpr u32 kVmxCapabilitySampleFeatureControlBlocked = 1U << 3;
+constexpr u32 kVmxCapabilitySampleVmxUnavailable = 1U << 4;
 constexpr u32 kVmxCapabilityKnownSampleStatusMask =
     kVmxCapabilitySampleCollected | kVmxCapabilitySampleMsrReadFailed |
     kVmxCapabilitySampleOwnerConflict |
-    kVmxCapabilitySampleFeatureControlBlocked;
+    kVmxCapabilitySampleFeatureControlBlocked |
+    kVmxCapabilitySampleVmxUnavailable;
 
 constexpr u64 kVmxFeatureVmx = 1ULL << 0;
 constexpr u64 kVmxFeatureTrueControls = 1ULL << 1;
@@ -58,10 +60,18 @@ constexpr u32 kVmxSecondaryEnableEpt = 1U << 1;
 constexpr u32 kVmxSecondaryEnableVpid = 1U << 5;
 constexpr u32 kVmxSecondaryEnableTscScaling = 1U << 25;
 
-// IA32_VMX_EPT_VPID_CAP bits used by the default hardware profile
+// IA32_VMX_EPT_VPID_CAP bits defined by the current Intel VMX contract
+constexpr u64 kVmxEptVpidCapEptExecuteOnly = 1ULL << 0;
 constexpr u64 kVmxEptVpidCapEptFourLevel = 1ULL << 6;
+constexpr u64 kVmxEptVpidCapEptFiveLevel = 1ULL << 7;
+constexpr u64 kVmxEptVpidCapEptUncacheable = 1ULL << 8;
 constexpr u64 kVmxEptVpidCapEptWriteBack = 1ULL << 14;
+constexpr u64 kVmxEptVpidCapEptTwoMegabyte = 1ULL << 16;
+constexpr u64 kVmxEptVpidCapEptOneGigabyte = 1ULL << 17;
 constexpr u64 kVmxEptVpidCapInvept = 1ULL << 20;
+constexpr u64 kVmxEptVpidCapEptAccessDirty = 1ULL << 21;
+constexpr u64 kVmxEptVpidCapAdvancedExitInfo = 1ULL << 22;
+constexpr u64 kVmxEptVpidCapSpp = 1ULL << 23;
 constexpr u64 kVmxEptVpidCapInveptSingleContext = 1ULL << 25;
 constexpr u64 kVmxEptVpidCapInveptAllContext = 1ULL << 26;
 constexpr u64 kVmxEptVpidCapInvvpid = 1ULL << 32;
@@ -69,6 +79,7 @@ constexpr u64 kVmxEptVpidCapInvvpidIndividualAddress = 1ULL << 40;
 constexpr u64 kVmxEptVpidCapInvvpidSingleContext = 1ULL << 41;
 constexpr u64 kVmxEptVpidCapInvvpidAllContext = 1ULL << 42;
 constexpr u64 kVmxEptVpidCapInvvpidRetainGlobals = 1ULL << 43;
+constexpr u64 kVmxEptVpidCapHlatPrefixMask = 0x3FULL << 48;
 constexpr u64 kVmxEptVpidCapBasicEpt =
     kVmxEptVpidCapEptFourLevel | kVmxEptVpidCapEptWriteBack;
 
@@ -80,6 +91,18 @@ constexpr u64 kVmxEptVpidCapFullInvvpid =
     kVmxEptVpidCapInvvpidSingleContext |
     kVmxEptVpidCapInvvpidAllContext |
     kVmxEptVpidCapInvvpidRetainGlobals;
+constexpr u64 kVmxEptVpidCapKnownMask =
+    kVmxEptVpidCapEptExecuteOnly | kVmxEptVpidCapEptFourLevel |
+    kVmxEptVpidCapEptFiveLevel | kVmxEptVpidCapEptUncacheable |
+    kVmxEptVpidCapEptWriteBack | kVmxEptVpidCapEptTwoMegabyte |
+    kVmxEptVpidCapEptOneGigabyte | kVmxEptVpidCapInvept |
+    kVmxEptVpidCapEptAccessDirty | kVmxEptVpidCapAdvancedExitInfo |
+    kVmxEptVpidCapSpp | kVmxEptVpidCapInveptSingleContext |
+    kVmxEptVpidCapInveptAllContext | kVmxEptVpidCapInvvpid |
+    kVmxEptVpidCapInvvpidIndividualAddress |
+    kVmxEptVpidCapInvvpidSingleContext |
+    kVmxEptVpidCapInvvpidAllContext |
+    kVmxEptVpidCapInvvpidRetainGlobals | kVmxEptVpidCapHlatPrefixMask;
 
 constexpr u64 kVmxBasicTrueControls = 1ULL << 55;
 constexpr u64 kVmxBasicRevisionMask = 0x7FFFFFFFULL;

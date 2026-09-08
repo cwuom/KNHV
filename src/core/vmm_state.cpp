@@ -33,6 +33,9 @@ u32 g_XsaveStateSize = 0;
 u32 g_VmxCapabilityProfile = 0;
 volatile LONG g_VmxGuestOptionalProfile = 0;
 volatile LONG g_VmxGuestOptionalProfileCandidate = 0;
+volatile LONG64 g_NestedCapabilityGeneration = 0;
+knhv::VmxCapabilityMatrix g_NestedCapabilityMatrix = {};
+knhv::NestedRuntimeProfile g_NestedRuntimeProfile = {};
 
 extern "C" {
 __declspec(align(64)) HvHostFaultRecord g_HvHostFaultRecord = {};
