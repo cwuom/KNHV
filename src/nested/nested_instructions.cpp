@@ -147,7 +147,11 @@ NestedResult EmulateVmxon(NestedVcpu* vcpu,
     vcpu->vmxon_gpa = region_gpa;
     vcpu->current_vmcs_gpa = ~0ULL;
     vcpu->l2_running = 0;
-    ++vcpu->generation;
+    if (!nested_internal::AdvanceNestedGeneration(vcpu)) {
+        vcpu->vmxon_active = 0;
+        vcpu->vmxon_gpa = 0;
+        return nested_internal::GenerationExhausted(vcpu, length);
+    }
     nested_internal::ClearVmInstructionError(vcpu);
     return nested_internal::MakeSuccess(NestedAction::ResumeL1, length);
 }
@@ -167,7 +171,9 @@ NestedResult EmulateVmxoff(NestedVcpu* vcpu,
     vcpu->vmxon_active = 0;
     vcpu->l2_running = 0;
     vcpu->current_vmcs_gpa = ~0ULL;
-    ++vcpu->generation;
+    if (!nested_internal::AdvanceNestedGeneration(vcpu)) {
+        return nested_internal::GenerationExhausted(vcpu, length);
+    }
     return nested_internal::MakeSuccess(NestedAction::ResumeL1, length);
 }
 
@@ -529,6 +535,10 @@ NestedResult ReflectNestedExit(NestedVcpu* vcpu,
             HvStatus::RecoveryRequired, NestedAction::QuarantineSession, 0U,
             exit_record->instruction_length, 0, 0);
     }
+    if (vcpu->generation == ~static_cast<u32>(0)) {
+        return nested_internal::GenerationExhausted(
+            vcpu, exit_record->instruction_length);
+    }
     nested_internal::SetVmcsReadOnly(vmcs, kVmcsFieldExitReason,
                                      exit_record->reason);
     nested_internal::SetVmcsReadOnly(vmcs, kVmcsFieldExitQualification,
@@ -536,7 +546,10 @@ NestedResult ReflectNestedExit(NestedVcpu* vcpu,
     nested_internal::SetVmcsReadOnly(vmcs, 0x440CU,
                                      exit_record->instruction_length);
     vcpu->l2_running = 0;
-    ++vcpu->generation;
+    if (!nested_internal::AdvanceNestedGeneration(vcpu)) {
+        return nested_internal::GenerationExhausted(
+            vcpu, exit_record->instruction_length);
+    }
     return nested_internal::MakeSuccess(NestedAction::ReflectVmexit,
                                         exit_record->instruction_length);
 }

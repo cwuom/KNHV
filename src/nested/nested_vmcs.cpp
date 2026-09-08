@@ -199,6 +199,21 @@ NestedResult MakeVmfailByCurrentVmcs(NestedVcpu* vcpu,
     return MakeVmfail(vcpu, status, instruction_error, instruction_length);
 }
 
+bool AdvanceNestedGeneration(NestedVcpu* vcpu) {
+    if (vcpu == nullptr || vcpu->generation == ~static_cast<u32>(0)) {
+        return false;
+    }
+    ++vcpu->generation;
+    return vcpu->generation != 0;
+}
+
+NestedResult GenerationExhausted(NestedVcpu* vcpu, u32 instruction_length) {
+    ResetNestedAdmission(vcpu);
+    return MakeResult(HvStatus::RecoveryRequired,
+                      NestedAction::QuarantineSession, 0U,
+                      instruction_length, 0, 0);
+}
+
 NestedVmcs12* FindVmcs(NestedVcpu* vcpu, u64 region_gpa) {
     if (vcpu == nullptr) return nullptr;
     for (u32 index = 0; index < kNestedVmcsSlots; ++index) {

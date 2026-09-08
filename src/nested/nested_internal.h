@@ -47,6 +47,8 @@ NestedResult MakeVmfail(NestedVcpu* vcpu, HvStatus status,
 NestedResult MakeVmfailByCurrentVmcs(NestedVcpu* vcpu,
                                      u32 instruction_error,
                                      u32 instruction_length);
+bool AdvanceNestedGeneration(NestedVcpu* vcpu);
+NestedResult GenerationExhausted(NestedVcpu* vcpu, u32 instruction_length);
 void ClearVmInstructionError(NestedVcpu* vcpu);
 
 NestedVmcs12* FindVmcs(NestedVcpu* vcpu, u64 region_gpa);

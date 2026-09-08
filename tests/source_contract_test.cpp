@@ -172,6 +172,7 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
           Contains(admission_header, "IsNestedAdmissionFeatureGranted") &&
               Contains(admission_source, "required_ept_vpid_caps") &&
               Contains(vmcs, "IsAdmissionFeatureGranted") &&
+              Contains(vmcs, "AdvanceNestedGeneration") &&
               Contains(instructions, "kVmxFeatureInvept") &&
               Contains(instructions, "kNestedInvvpidAllContexts") &&
               Contains(nested_model_test, "masks EPT invalidation"));

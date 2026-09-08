@@ -624,6 +624,32 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
               all_only_vmptrld_result.status == knhv::HvStatus::Success &&
               unsupported_type_result.status == knhv::HvStatus::VmfailValid &&
               unsupported_type_result.instruction_error == 1);
+
+    TestMemory exhausted_memory;
+    InitializeVmxOperands(exhausted_memory, kVmxonRegionGpa,
+                           kVmcsRegionGpa);
+    knhv::NestedMemory exhausted_callbacks = {};
+    exhausted_callbacks.context = &exhausted_memory;
+    exhausted_callbacks.translate = Translate;
+    exhausted_callbacks.read = Read;
+    exhausted_callbacks.write = Write;
+    knhv::NestedVcpu exhausted_vcpu = {};
+    knhv::InitializeNestedVcpu(&exhausted_vcpu, &capabilities,
+                               &exhausted_callbacks);
+    Check(state, "generation exhaustion quarantines nested VMXON",
+          EnableSyntheticAdmission(exhausted_vcpu));
+    exhausted_vcpu.vmxe_enabled = 1;
+    exhausted_vcpu.generation = ~static_cast<std::uint32_t>(0);
+    auto exhausted_vmxon = Instruction(knhv::VmxOpcode::Vmxon);
+    exhausted_vmxon.linear_operand = kVmxonOperandLinear;
+    const knhv::NestedResult exhausted_vmxon_result =
+        knhv::DispatchNestedInstruction(&exhausted_vcpu, &exhausted_vmxon);
+    Check(state, "VMXON does not wrap its lifecycle generation",
+          exhausted_vmxon_result.status == knhv::HvStatus::RecoveryRequired &&
+              exhausted_vmxon_result.action ==
+                  knhv::NestedAction::QuarantineSession &&
+              exhausted_vcpu.vmxon_active == 0 &&
+              !knhv::IsNestedAdmissionActive(&exhausted_vcpu));
 }
 
 }  // namespace knhv_tests
