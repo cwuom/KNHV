@@ -118,6 +118,95 @@ void CheckEptMappingContract(TestState& state) {
           !knhv::IsEptMappingValid(&large, 48));
 }
 
+void CheckEptCompositionContract(TestState& state) {
+    const std::uint32_t rwx = knhv::kEptPermissionRead |
+                               knhv::kEptPermissionWrite |
+                               knhv::kEptPermissionExecute;
+    knhv::EptMapping l1[2] = {MakeMapping(0x0000, 0x2000, 4, 0, rwx),
+                              MakeMapping(0x10000, 0x12000, 2, 0, rwx)};
+    knhv::EptMapping root[2] = {MakeMapping(0x2000, 0x8000, 4, 0, rwx),
+                                MakeMapping(0x12000, 0x18000, 2, 0, rwx)};
+    l1[0].flags |= knhv::kEptMappingFlagAccessDirty;
+    root[0].flags |= knhv::kEptMappingFlagAccessDirty;
+    knhv::EptCompositionQuery query = {};
+    query.size = sizeof(query);
+    query.version = knhv::kEptCompositionContractVersion;
+    query.generation = 1;
+    query.l2_guest_physical = 0x1234;
+    query.access = static_cast<std::uint32_t>(knhv::EptAccess::Read);
+    query.flags = knhv::kEptCompositionRequireMemoryTypeMatch;
+    Check(state, "EPT composition query validates its generation and access",
+          knhv::IsEptCompositionQueryValid(&query));
+    const knhv::EptCompositionResult hit = knhv::ResolveEptComposition(
+        l1, 2, root, 2, &query);
+    Check(state, "EPT composition resolves multiple mapping tables",
+          hit.status == static_cast<std::uint32_t>(
+                            knhv::EptCompositionStatus::Hit) &&
+              hit.host_physical == 0x9234 &&
+              hit.permissions == knhv::kEptPermissionKnownMask &&
+              (hit.flags & knhv::kEptCompositionResultAccessDirty) != 0 &&
+              knhv::IsEptCompositionResultValid(&hit));
+
+    knhv::EptMapping overlapping = root[1];
+    overlapping.guest_physical = 0x3000;
+    root[1] = overlapping;
+    const knhv::EptCompositionResult ambiguous =
+        knhv::ResolveEptComposition(l1, 2, root, 2, &query);
+    Check(state, "overlapping EPT entries are never selected implicitly",
+          ambiguous.status == static_cast<std::uint32_t>(
+                                  knhv::EptCompositionStatus::Ambiguous) &&
+              knhv::IsEptCompositionResultValid(&ambiguous));
+
+    root[1] = MakeMapping(0x12000, 0x18000, 2, 0, rwx);
+    root[0].generation = 2;
+    Check(state, "EPT composition rejects stale root generations",
+          knhv::ResolveEptComposition(l1, 2, root, 2, &query).status ==
+              static_cast<std::uint32_t>(knhv::EptCompositionStatus::Stale));
+    root[0].generation = 1;
+
+    l1[0].memory_type = knhv::kEptMemoryTypeUc;
+    Check(state, "EPT composition reports a memory-type conflict",
+          knhv::ResolveEptComposition(l1, 2, root, 2, &query).status ==
+              static_cast<std::uint32_t>(
+                  knhv::EptCompositionStatus::MemoryTypeConflict));
+    query.flags = 0;
+    const knhv::EptCompositionResult relaxed = knhv::ResolveEptComposition(
+        l1, 2, root, 2, &query);
+    Check(state, "EPT composition keeps the root memory type when allowed",
+          relaxed.status == static_cast<std::uint32_t>(
+                                knhv::EptCompositionStatus::Hit) &&
+              relaxed.memory_type == root[0].memory_type);
+
+    l1[0].permissions = knhv::kEptPermissionExecute;
+    root[0].permissions = knhv::kEptPermissionExecute;
+    query.access = static_cast<std::uint32_t>(knhv::EptAccess::Execute);
+    Check(state, "EPT composition preserves execute-only permission",
+          knhv::ResolveEptComposition(l1, 2, root, 2, &query).status ==
+              static_cast<std::uint32_t>(knhv::EptCompositionStatus::Hit));
+    query.access = static_cast<std::uint32_t>(knhv::EptAccess::Read);
+    Check(state, "EPT composition denies a read from execute-only pages",
+          knhv::ResolveEptComposition(l1, 2, root, 2, &query).status ==
+              static_cast<std::uint32_t>(
+                  knhv::EptCompositionStatus::PermissionDenied));
+
+    query.access = static_cast<std::uint32_t>(knhv::EptAccess::Read);
+    query.l2_guest_physical = 0x900000;
+    Check(state, "EPT composition reports an unmapped GPA",
+          knhv::ResolveEptComposition(l1, 2, root, 2, &query).status ==
+              static_cast<std::uint32_t>(knhv::EptCompositionStatus::
+                                              NotPresent));
+    query.l2_guest_physical = 0x1234;
+    query.access = 0;
+    Check(state, "EPT composition rejects an unknown access class",
+          !knhv::IsEptCompositionQueryValid(&query));
+    query.access = static_cast<std::uint32_t>(knhv::EptAccess::Read);
+    Check(state, "EPT composition rejects an oversized mapping table",
+          knhv::ResolveEptComposition(
+              l1, knhv::kEptCompositionMaxMappings + 1, root, 2, &query)
+                  .status == static_cast<std::uint32_t>(
+                  knhv::EptCompositionStatus::Invalid));
+}
+
 void CheckEptHookContract(TestState& state) {
     knhv::EptHookLease lease = {};
     lease.size = sizeof(lease);
@@ -355,6 +444,7 @@ void CheckTimeCompositionContract(TestState& state) {
 void RunEptTimeModelContract(TestState& state) {
     CheckEptPointerContract(state);
     CheckEptMappingContract(state);
+    CheckEptCompositionContract(state);
     CheckEptHookContract(state);
     CheckEptHookTransactionContract(state);
     CheckEptGenerationContract(state);

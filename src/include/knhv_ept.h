@@ -68,6 +68,29 @@ enum class EptLookupStatus : u32 {
     HostOwned = 5,
 };
 
+constexpr u32 kEptCompositionContractVersion = 1U;
+constexpr u32 kEptCompositionMaxMappings = 1024U;
+constexpr u32 kEptCompositionRequireMemoryTypeMatch = 1U << 0;
+constexpr u32 kEptCompositionKnownQueryFlagMask =
+    kEptCompositionRequireMemoryTypeMatch;
+constexpr u32 kEptCompositionResultL1LargePage = 1U << 0;
+constexpr u32 kEptCompositionResultRootLargePage = 1U << 1;
+constexpr u32 kEptCompositionResultAccessDirty = 1U << 2;
+constexpr u32 kEptCompositionResultKnownFlagMask =
+    kEptCompositionResultL1LargePage | kEptCompositionResultRootLargePage |
+    kEptCompositionResultAccessDirty;
+
+enum class EptCompositionStatus : u32 {
+    Hit = 0,
+    NotPresent = 1,
+    PermissionDenied = 2,
+    Stale = 3,
+    Invalid = 4,
+    HostOwned = 5,
+    MemoryTypeConflict = 6,
+    Ambiguous = 7,
+};
+
 enum class EptHookState : u32 {
     Active = 1,
     Expired = 2,
@@ -121,6 +144,28 @@ struct EptLookupResult {
     u32 version;
     u32 status;
     u32 permissions;
+    u64 host_physical;
+    u64 generation;
+};
+
+struct EptCompositionQuery {
+    u32 size;
+    u32 version;
+    u64 generation;
+    u64 l2_guest_physical;
+    u32 access;
+    u32 flags;
+    u32 reserved[2];
+};
+
+struct EptCompositionResult {
+    u32 size;
+    u32 version;
+    u32 status;
+    u32 permissions;
+    u32 memory_type;
+    u32 flags;
+    u32 reserved[2];
     u64 host_physical;
     u64 generation;
 };
@@ -210,6 +255,12 @@ bool IsEptAccessAllowed(u32 permissions, EptAccess access);
 EptLookupResult ResolveNestedEpt(const EptMapping* l1_mapping,
                                  const EptMapping* root_mapping,
                                  u64 l2_guest_physical, EptAccess access);
+bool IsEptCompositionQueryValid(const EptCompositionQuery* query);
+bool IsEptCompositionResultValid(const EptCompositionResult* result);
+EptCompositionResult ResolveEptComposition(
+    const EptMapping* l1_mappings, u32 l1_count,
+    const EptMapping* root_mappings, u32 root_count,
+    const EptCompositionQuery* query);
 
 bool IsEptHookLeaseValid(const EptHookLease* lease);
 bool IsEptHookRequestValid(const EptHookRequest* request);
@@ -258,6 +309,10 @@ static_assert(sizeof(knhv::EptMapping) == 56,
               "EPT mapping ABI changed");
 static_assert(sizeof(knhv::EptLookupResult) == 32,
               "EPT lookup ABI changed");
+static_assert(sizeof(knhv::EptCompositionQuery) == 40,
+              "EPT composition query ABI changed");
+static_assert(sizeof(knhv::EptCompositionResult) == 48,
+              "EPT composition result ABI changed");
 static_assert(sizeof(knhv::EptHookLease) == 56,
               "EPT hook lease ABI changed");
 static_assert(sizeof(knhv::EptHookRequest) == 72,

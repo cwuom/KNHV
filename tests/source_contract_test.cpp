@@ -567,9 +567,14 @@ void CheckEptTimeContract(const fs::path& root, TestState& state) {
     Check(state, "EPT model exposes bounded pointer and mapping contracts",
           Contains(ept_header, "EptpConfig") &&
               Contains(ept_header, "ResolveNestedEpt") &&
+              Contains(ept_header, "ResolveEptComposition") &&
               Contains(ept_header, "CanPublishEptHook") &&
               Contains(ept_source, "kEptPhysicalAddressMask") &&
               Contains(ept_source, "kEptMappingFlagHostOwned"));
+    Check(state, "EPT composition rejects ambiguous and stale mappings",
+          Contains(ept_source, "HasMappingOverlap") &&
+              Contains(ept_source, "MemoryTypeConflict") &&
+              Contains(ept_source, "kEptCompositionMaxMappings"));
     Check(state, "EPT model publishes generations only after acknowledgements",
           Contains(ept_source, "BeginEptGeneration") &&
               Contains(ept_source, "AcknowledgeEptGeneration") &&
