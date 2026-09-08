@@ -599,9 +599,11 @@ void CheckEptTimeContract(const fs::path& root, TestState& state) {
               Contains(ept_source, "kEptPhysicalAddressMask") &&
               Contains(ept_source, "kEptMappingFlagHostOwned"));
     Check(state, "EPT composition rejects ambiguous and stale mappings",
-          Contains(ept_source, "HasMappingOverlap") &&
+              Contains(ept_source, "HasMappingOverlap") &&
               Contains(ept_source, "MemoryTypeConflict") &&
-              Contains(ept_source, "kEptCompositionMaxMappings"));
+              Contains(ept_source, "kEptCompositionMaxMappings") &&
+              Contains(ept_source,
+                       "l1_mapping->flags & kEptMappingFlagHostOwned"));
     Check(state, "EPT model publishes generations only after acknowledgements",
           Contains(ept_source, "BeginEptGeneration") &&
               Contains(ept_source, "AcknowledgeEptGeneration") &&

@@ -304,6 +304,10 @@ EptLookupResult ResolveNestedEpt(const EptMapping* l1_mapping,
         return MakeLookup(EptLookupStatus::NotPresent, 0, 0,
                           root_mapping->generation);
     }
+    if ((l1_mapping->flags & kEptMappingFlagHostOwned) != 0) {
+        return MakeLookup(EptLookupStatus::HostOwned, 0, 0,
+                          root_mapping->generation);
+    }
     if (!IsEptAccessAllowed(l1_mapping->permissions, access)) {
         return MakeLookup(EptLookupStatus::PermissionDenied, 0, 0,
                           root_mapping->generation);
@@ -408,6 +412,10 @@ EptCompositionResult ResolveEptComposition(
         FindMapping(l1_mappings, l1_count, query->l2_guest_physical);
     if (l1_mapping == nullptr) {
         result.status = static_cast<u32>(EptCompositionStatus::NotPresent);
+        return result;
+    }
+    if ((l1_mapping->flags & kEptMappingFlagHostOwned) != 0) {
+        result.status = static_cast<u32>(EptCompositionStatus::HostOwned);
         return result;
     }
     const EptAccess access = static_cast<EptAccess>(query->access);

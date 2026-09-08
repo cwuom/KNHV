@@ -110,6 +110,13 @@ void CheckEptMappingContract(TestState& state) {
                                  knhv::EptAccess::Read)
                   .status == static_cast<std::uint32_t>(
                   knhv::EptLookupStatus::HostOwned));
+    host_owned = l1;
+    host_owned.flags |= knhv::kEptMappingFlagHostOwned;
+    Check(state, "nested EPT refuses host-owned intermediate pages",
+          knhv::ResolveNestedEpt(&host_owned, &root, 0x1000,
+                                 knhv::EptAccess::Read)
+                  .status == static_cast<std::uint32_t>(
+                  knhv::EptLookupStatus::HostOwned));
     knhv::EptMapping large = MakeMapping(0x200000, 0x400000, 1, 1, rwx);
     Check(state, "large EPT mappings require large-page alignment",
           knhv::IsEptMappingValid(&large, 48));
@@ -146,6 +153,13 @@ void CheckEptCompositionContract(TestState& state) {
               hit.permissions == knhv::kEptPermissionKnownMask &&
               (hit.flags & knhv::kEptCompositionResultAccessDirty) != 0 &&
               knhv::IsEptCompositionResultValid(&hit));
+
+    l1[0].flags |= knhv::kEptMappingFlagHostOwned;
+    Check(state, "EPT composition refuses a host-owned intermediate mapping",
+          knhv::ResolveEptComposition(l1, 2, root, 2, &query).status ==
+              static_cast<std::uint32_t>(
+                  knhv::EptCompositionStatus::HostOwned));
+    l1[0].flags &= ~knhv::kEptMappingFlagHostOwned;
 
     knhv::EptMapping overlapping = root[1];
     overlapping.guest_physical = 0x3000;
