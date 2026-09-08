@@ -630,6 +630,11 @@ void CheckVmcs02Contract(const fs::path& root, TestState& state) {
               Contains(header, "Vmcs02Policy") &&
               Contains(header, "Vmcs02Image") &&
               Contains(source, "BuildVmcs02Model"));
+    Check(state, "VMCS02 binds an L1 EPTP to a composed EPT02 root",
+          Contains(header, "Vmcs02EptBinding") &&
+              Contains(source, "BuildVmcs02ModelWithEpt") &&
+              Contains(source, "ResolveVmcs02Ept") &&
+              Contains(test, "separates L1 and composed roots"));
     Check(state, "VMCS02 model applies allowed masks and fixed CR checks",
           Contains(source, "AdjustControl") &&
               Contains(source, "IsFixedCrValid") &&

@@ -8,6 +8,10 @@ namespace knhv {
 constexpr u32 kVmcs02ModelVersion = 1U;
 constexpr u32 kVmcs02MaxStructSize = 4096U;
 constexpr u32 kVmcs02PrimaryActivateSecondary = 1U << 31;
+constexpr u32 kVmcs02EptBindingContractVersion = 1U;
+constexpr u32 kVmcs02EptBindingRequireMemoryTypeMatch = 1U << 0;
+constexpr u32 kVmcs02EptBindingKnownFlagMask =
+    kVmcs02EptBindingRequireMemoryTypeMatch;
 
 enum class Vmcs02BuildStatus : u32 {
     Success = 0,
@@ -100,6 +104,16 @@ struct Vmcs02Image {
     u64 generation;
 };
 
+struct Vmcs02EptBinding {
+    u32 size;
+    u32 version;
+    u64 generation;
+    u64 l1_ept_pointer;
+    u64 composed_ept_pointer;
+    u32 flags;
+    u32 reserved;
+};
+
 #pragma pack(pop)
 
 bool ReadVmcs12Model(const NestedVcpu* vcpu, const NestedVmcs12* vmcs,
@@ -110,6 +124,21 @@ Vmcs02BuildStatus BuildVmcs02Model(const Vmcs12Model* vmcs12,
                                     const NestedCapabilities* capabilities,
                                     const Vmcs02Policy* policy,
                                     Vmcs02Image* image);
+bool IsVmcs02EptBindingValid(const Vmcs02EptBinding* binding,
+                             const NestedCapabilities* capabilities);
+bool IsVmcs02EptBindingCompatible(const Vmcs12Model* vmcs12,
+                                  const Vmcs02Policy* policy,
+                                  const Vmcs02EptBinding* binding,
+                                  const NestedCapabilities* capabilities);
+Vmcs02BuildStatus BuildVmcs02ModelWithEpt(
+    const Vmcs12Model* vmcs12, const NestedCapabilities* capabilities,
+    const Vmcs02Policy* policy, const Vmcs02EptBinding* binding,
+    Vmcs02Image* image);
+EptCompositionResult ResolveVmcs02Ept(
+    const Vmcs02EptBinding* binding, const NestedCapabilities* capabilities,
+    const EptMapping* ept12_mappings, u32 ept12_count,
+    const EptMapping* ept01_mappings, u32 ept01_count,
+    const EptCompositionQuery* query);
 bool IsVmcs02ImageValid(const Vmcs02Image* image,
                         const NestedCapabilities* capabilities,
                         const Vmcs02Policy* policy);
@@ -123,4 +152,6 @@ static_assert(sizeof(knhv::Vmcs02Policy) == 136,
               "VMCS02 policy ABI changed");
 static_assert(sizeof(knhv::Vmcs02Image) == 176,
               "VMCS02 image ABI changed");
+static_assert(sizeof(knhv::Vmcs02EptBinding) == 40,
+              "VMCS02 EPT binding ABI changed");
 #endif

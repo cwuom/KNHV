@@ -41,6 +41,34 @@ knhv::Vmcs02Policy MakePolicy() {
     return policy;
 }
 
+knhv::Vmcs02EptBinding MakeEptBinding(
+    const knhv::Vmcs12Model& vmcs12, const knhv::Vmcs02Policy& policy) {
+    knhv::Vmcs02EptBinding binding = {};
+    binding.size = sizeof(binding);
+    binding.version = knhv::kVmcs02EptBindingContractVersion;
+    binding.generation = policy.generation;
+    binding.l1_ept_pointer = vmcs12.ept_pointer;
+    binding.composed_ept_pointer = policy.ept_pointer;
+    binding.flags = knhv::kVmcs02EptBindingRequireMemoryTypeMatch;
+    return binding;
+}
+
+knhv::EptMapping MakeMapping(std::uint64_t guest, std::uint64_t host,
+                             std::uint64_t generation) {
+    knhv::EptMapping mapping = {};
+    mapping.size = sizeof(mapping);
+    mapping.version = knhv::kEptContractVersion;
+    mapping.guest_physical = guest;
+    mapping.host_physical = host;
+    mapping.page_count = 4;
+    mapping.page_order = 0;
+    mapping.permissions = knhv::kEptPermissionKnownMask;
+    mapping.memory_type = knhv::kEptMemoryTypeWb;
+    mapping.flags = knhv::kEptMappingFlagPresent;
+    mapping.generation = generation;
+    return mapping;
+}
+
 void CheckVmcs02Build(TestState& state) {
     knhv::NestedCapabilities capabilities = {};
     knhv::InitializeNestedCapabilities(&capabilities);
@@ -65,6 +93,40 @@ void CheckVmcs02Build(TestState& state) {
               (image.primary_controls & knhv::kVmcs02PrimaryActivateSecondary) !=
                   0 &&
               (image.exit_controls & policy.required_exit_controls) != 0);
+
+    const knhv::Vmcs02EptBinding binding = MakeEptBinding(vmcs12, policy);
+    Check(state, "VMCS02 EPT binding separates L1 and composed roots",
+          knhv::IsVmcs02EptBindingValid(&binding, &capabilities) &&
+              knhv::IsVmcs02EptBindingCompatible(&vmcs12, &policy, &binding,
+                                                 &capabilities));
+    knhv::Vmcs02Image bound_image = {};
+    Check(state, "VMCS02 builder accepts a matching EPT binding",
+          knhv::BuildVmcs02ModelWithEpt(&vmcs12, &capabilities, &policy,
+                                        &binding, &bound_image) ==
+              knhv::Vmcs02BuildStatus::Success &&
+              bound_image.ept_pointer == binding.composed_ept_pointer);
+
+    knhv::EptMapping ept12[] = {MakeMapping(0x0000, 0x2000, policy.generation)};
+    knhv::EptMapping ept01[] = {MakeMapping(0x2000, 0x8000, policy.generation)};
+    knhv::EptCompositionQuery query = {};
+    query.size = sizeof(query);
+    query.version = knhv::kEptCompositionContractVersion;
+    query.generation = policy.generation;
+    query.l2_guest_physical = 0x1234;
+    query.access = static_cast<std::uint32_t>(knhv::EptAccess::Read);
+    const knhv::EptCompositionResult resolution = knhv::ResolveVmcs02Ept(
+        &binding, &capabilities, ept12, 1, ept01, 1, &query);
+    Check(state, "VMCS02 EPT binding resolves EPT12 through EPT01",
+          resolution.status == static_cast<std::uint32_t>(
+                                  knhv::EptCompositionStatus::Hit) &&
+              resolution.host_physical == 0x9234 &&
+              resolution.generation == policy.generation);
+    query.generation++;
+    Check(state, "VMCS02 EPT binding rejects a stale composition query",
+          knhv::ResolveVmcs02Ept(&binding, &capabilities, ept12, 1, ept01, 1,
+                                 &query)
+                  .status == static_cast<std::uint32_t>(
+                  knhv::EptCompositionStatus::Stale));
 }
 
 void CheckVmcs02Failures(TestState& state) {
@@ -161,6 +223,19 @@ void CheckVmcs02InputBoundaries(TestState& state) {
     image.ept_pointer = vmcs12.ept_pointer;
     Check(state, "VMCS02 image validator rejects a raw VMCS12 EPTP",
           !knhv::IsVmcs02ImageValid(&image, &capabilities, &policy));
+
+    vmcs12 = MakeVmcs12(capabilities);
+    policy = MakePolicy();
+    knhv::Vmcs02EptBinding alias = MakeEptBinding(vmcs12, policy);
+    alias.composed_ept_pointer = alias.l1_ept_pointer;
+    Check(state, "VMCS02 EPT binding rejects aliased EPT roots",
+          !knhv::IsVmcs02EptBindingValid(&alias, &capabilities));
+    alias = MakeEptBinding(vmcs12, policy);
+    alias.generation = policy.generation + 1U;
+    Check(state, "VMCS02 EPT builder rejects a generation mismatch",
+          knhv::BuildVmcs02ModelWithEpt(&vmcs12, &capabilities, &policy,
+                                        &alias, &image) ==
+              knhv::Vmcs02BuildStatus::GenerationMismatch);
 }
 
 }  // namespace

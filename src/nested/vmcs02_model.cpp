@@ -120,6 +120,28 @@ bool ValidateEptPointer(u64 raw, u32 bits) {
     return IsEptpConfigValid(&config, bits);
 }
 
+bool IsEptMappingTableWithinWidth(const EptMapping* mappings, u32 count,
+                                  u32 physical_bits) {
+    if (count > kEptCompositionMaxMappings ||
+        (count != 0 && mappings == nullptr)) {
+        return false;
+    }
+    for (u32 index = 0; index < count; ++index) {
+        if (!IsEptMappingValid(&mappings[index], physical_bits)) return false;
+    }
+    return true;
+}
+
+EptCompositionResult MakeVmcs02EptResult(EptCompositionStatus status,
+                                         u64 generation) {
+    EptCompositionResult result = {};
+    result.size = sizeof(result);
+    result.version = kEptCompositionContractVersion;
+    result.status = static_cast<u32>(status);
+    result.generation = generation;
+    return result;
+}
+
 }  // namespace
 
 bool ReadVmcs12Model(const NestedVcpu* vcpu, const NestedVmcs12* vmcs,
@@ -321,6 +343,114 @@ Vmcs02BuildStatus BuildVmcs02Model(const Vmcs12Model* vmcs12,
     image->generation = policy->generation;
     image->status = static_cast<u32>(Vmcs02BuildStatus::Success);
     return Vmcs02BuildStatus::Success;
+}
+
+bool IsVmcs02EptBindingValid(const Vmcs02EptBinding* binding,
+                             const NestedCapabilities* capabilities) {
+    if (binding == nullptr || !IsCapabilitiesContractValid(capabilities) ||
+        binding->version != kVmcs02EptBindingContractVersion ||
+        binding->size < sizeof(Vmcs02EptBinding) ||
+        binding->size > kVmcs02MaxStructSize || binding->generation == 0 ||
+        binding->l1_ept_pointer == 0 || binding->composed_ept_pointer == 0 ||
+        (binding->flags & ~kVmcs02EptBindingKnownFlagMask) != 0 ||
+        binding->reserved != 0 ||
+        !ValidateEptPointer(binding->l1_ept_pointer,
+                            capabilities->max_physical_address_bits) ||
+        !ValidateEptPointer(binding->composed_ept_pointer,
+                            capabilities->max_physical_address_bits)) {
+        return false;
+    }
+    EptpConfig l1_config = {};
+    EptpConfig composed_config = {};
+    if (!DecodeEptPointer(binding->l1_ept_pointer, &l1_config) ||
+        !DecodeEptPointer(binding->composed_ept_pointer, &composed_config)) {
+        return false;
+    }
+    return l1_config.root_physical != composed_config.root_physical;
+}
+
+bool IsVmcs02EptBindingCompatible(const Vmcs12Model* vmcs12,
+                                  const Vmcs02Policy* policy,
+                                  const Vmcs02EptBinding* binding,
+                                  const NestedCapabilities* capabilities) {
+    if (!IsVmcs02EptBindingValid(binding, capabilities) ||
+        vmcs12 == nullptr || policy == nullptr ||
+        !IsVmcs12ModelValid(vmcs12, capabilities) ||
+        !IsPolicyContractValid(policy) ||
+        (vmcs12->secondary_controls & kNestedSecondaryEnableEpt) == 0) {
+        return false;
+    }
+    return vmcs12->ept_pointer == binding->l1_ept_pointer &&
+           policy->ept_pointer == binding->composed_ept_pointer &&
+           policy->generation == binding->generation;
+}
+
+Vmcs02BuildStatus BuildVmcs02ModelWithEpt(
+    const Vmcs12Model* vmcs12, const NestedCapabilities* capabilities,
+    const Vmcs02Policy* policy, const Vmcs02EptBinding* binding,
+    Vmcs02Image* image) {
+    const Vmcs02BuildStatus base_status =
+        BuildVmcs02Model(vmcs12, capabilities, policy, image);
+    if (base_status != Vmcs02BuildStatus::Success || image == nullptr) {
+        return base_status;
+    }
+    if (!IsVmcs02EptBindingValid(binding, capabilities)) {
+        image->status = static_cast<u32>(Vmcs02BuildStatus::AddressInvalid);
+        return Vmcs02BuildStatus::AddressInvalid;
+    }
+    if (policy == nullptr || binding->generation != policy->generation) {
+        image->status = static_cast<u32>(Vmcs02BuildStatus::GenerationMismatch);
+        return Vmcs02BuildStatus::GenerationMismatch;
+    }
+    if (!IsVmcs02EptBindingCompatible(vmcs12, policy, binding,
+                                      capabilities)) {
+        image->status = static_cast<u32>(
+            Vmcs02BuildStatus::EptCompositionRequired);
+        return Vmcs02BuildStatus::EptCompositionRequired;
+    }
+    image->ept_pointer = binding->composed_ept_pointer;
+    image->generation = binding->generation;
+    image->status = static_cast<u32>(Vmcs02BuildStatus::Success);
+    return Vmcs02BuildStatus::Success;
+}
+
+EptCompositionResult ResolveVmcs02Ept(
+    const Vmcs02EptBinding* binding, const NestedCapabilities* capabilities,
+    const EptMapping* ept12_mappings, u32 ept12_count,
+    const EptMapping* ept01_mappings, u32 ept01_count,
+    const EptCompositionQuery* query) {
+    const u64 generation = binding == nullptr ? 0 : binding->generation;
+    EptCompositionResult result =
+        MakeVmcs02EptResult(EptCompositionStatus::Invalid, 0);
+    if (!IsVmcs02EptBindingValid(binding, capabilities) ||
+        !IsEptCompositionQueryValid(query) ||
+        !IsEptMappingTableWithinWidth(
+            ept12_mappings, ept12_count,
+            capabilities->max_physical_address_bits) ||
+        !IsEptMappingTableWithinWidth(
+            ept01_mappings, ept01_count,
+            capabilities->max_physical_address_bits) ||
+        !IsPhysical(query->l2_guest_physical,
+                    capabilities->max_physical_address_bits)) {
+        return result;
+    }
+    if (query->generation != generation) {
+        return MakeVmcs02EptResult(EptCompositionStatus::Stale, generation);
+    }
+    EptCompositionQuery effective_query = *query;
+    if ((binding->flags & kVmcs02EptBindingRequireMemoryTypeMatch) != 0) {
+        effective_query.flags |= kEptCompositionRequireMemoryTypeMatch;
+    }
+    result = ResolveEptComposition(ept12_mappings, ept12_count,
+                                   ept01_mappings, ept01_count,
+                                   &effective_query);
+    if (result.status == static_cast<u32>(EptCompositionStatus::Hit) &&
+        (!IsPhysical(result.host_physical,
+                     capabilities->max_physical_address_bits) ||
+         result.generation != generation)) {
+        return MakeVmcs02EptResult(EptCompositionStatus::Invalid, 0);
+    }
+    return result;
 }
 
 bool IsVmcs02ImageValid(const Vmcs02Image* image,
