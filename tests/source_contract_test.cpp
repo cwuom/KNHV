@@ -633,7 +633,8 @@ void CheckVmcs02Contract(const fs::path& root, TestState& state) {
     Check(state, "VMCS02 model applies allowed masks and fixed CR checks",
           Contains(source, "AdjustControl") &&
               Contains(source, "IsFixedCrValid") &&
-              Contains(source, "kVmcs02PrimaryActivateSecondary"));
+              Contains(source, "kVmcs02PrimaryActivateSecondary") &&
+              Contains(source, "EptCompositionRequired"));
     Check(state, "VMCS02 tests cover success and fail-closed paths",
               Contains(test, "applies the L0 policy") &&
               Contains(test, "invalid EPTP") &&

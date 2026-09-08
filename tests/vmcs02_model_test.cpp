@@ -111,6 +111,14 @@ void CheckVmcs02Failures(TestState& state) {
     Check(state, "VMCS02 model rejects a guest CR3 outside the PA width",
           knhv::BuildVmcs02Model(&vmcs12, &capabilities, &policy, &image) ==
               knhv::Vmcs02BuildStatus::Vmcs12Invalid);
+
+    knhv::InitializeNestedCapabilities(&capabilities);
+    vmcs12 = MakeVmcs12(capabilities);
+    policy = MakePolicy();
+    policy.ept_pointer = 0;
+    Check(state, "VMCS02 model requires an L0 composed EPT02 pointer",
+          knhv::BuildVmcs02Model(&vmcs12, &capabilities, &policy, &image) ==
+              knhv::Vmcs02BuildStatus::EptCompositionRequired);
 }
 
 void CheckVmcs02InputBoundaries(TestState& state) {
@@ -144,6 +152,15 @@ void CheckVmcs02InputBoundaries(TestState& state) {
     std::uint64_t next = 0;
     Check(state, "VMCS02 model does not wrap a generation counter",
           !knhv::NextEptGeneration(~0ULL, &next));
+
+    vmcs12 = MakeVmcs12(capabilities);
+    policy = MakePolicy();
+    Check(state, "VMCS02 image validator binds the composed EPT02 pointer",
+          knhv::BuildVmcs02Model(&vmcs12, &capabilities, &policy, &image) ==
+              knhv::Vmcs02BuildStatus::Success);
+    image.ept_pointer = vmcs12.ept_pointer;
+    Check(state, "VMCS02 image validator rejects a raw VMCS12 EPTP",
+          !knhv::IsVmcs02ImageValid(&image, &capabilities, &policy));
 }
 
 }  // namespace

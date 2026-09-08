@@ -17,6 +17,7 @@ enum class Vmcs02BuildStatus : u32 {
     CapabilityMismatch = 4,
     AddressInvalid = 5,
     GenerationMismatch = 6,
+    EptCompositionRequired = 7,
 };
 
 #pragma pack(push, 8)

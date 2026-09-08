@@ -270,14 +270,18 @@ Vmcs02BuildStatus BuildVmcs02Model(const Vmcs12Model* vmcs12,
     const bool ept_enabled =
         (image->secondary_controls & kNestedSecondaryEnableEpt) != 0;
     if (ept_enabled) {
-        const u64 raw_eptp = policy->ept_pointer == 0 ? vmcs12->ept_pointer
-                                                       : policy->ept_pointer;
-        if (!ValidateEptPointer(raw_eptp,
+        // vmcs02 must use an l0-owned composed ept02 pointer
+        if (policy->ept_pointer == 0) {
+            image->status = static_cast<u32>(
+                Vmcs02BuildStatus::EptCompositionRequired);
+            return Vmcs02BuildStatus::EptCompositionRequired;
+        }
+        if (!ValidateEptPointer(policy->ept_pointer,
                                 capabilities->max_physical_address_bits)) {
             image->status = static_cast<u32>(Vmcs02BuildStatus::AddressInvalid);
             return Vmcs02BuildStatus::AddressInvalid;
         }
-        image->ept_pointer = raw_eptp;
+        image->ept_pointer = policy->ept_pointer;
     } else if (policy->ept_pointer != 0) {
         image->status = static_cast<u32>(Vmcs02BuildStatus::ControlConflict);
         return Vmcs02BuildStatus::ControlConflict;
@@ -375,9 +379,14 @@ bool IsVmcs02ImageValid(const Vmcs02Image* image,
          (image->primary_controls & kVmcs02PrimaryActivateSecondary) == 0)) {
         return false;
     }
-    if ((image->secondary_controls & kNestedSecondaryEnableEpt) != 0 &&
-        !ValidateEptPointer(image->ept_pointer,
-                            capabilities->max_physical_address_bits)) {
+    if ((image->secondary_controls & kNestedSecondaryEnableEpt) != 0) {
+        if (policy->ept_pointer == 0 ||
+            image->ept_pointer != policy->ept_pointer ||
+            !ValidateEptPointer(image->ept_pointer,
+                                capabilities->max_physical_address_bits)) {
+            return false;
+        }
+    } else if (image->ept_pointer != 0) {
         return false;
     }
     return true;
