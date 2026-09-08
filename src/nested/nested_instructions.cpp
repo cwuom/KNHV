@@ -25,6 +25,53 @@ struct InvvpidDescriptor {
     u64 linear_address;
 };
 
+u64 InveptTypeCapability(u32 type) {
+    switch (type) {
+        case kNestedInveptSingleContext:
+            return kVmxEptVpidCapInveptSingleContext;
+        case kNestedInveptAllContexts:
+            return kVmxEptVpidCapInveptAllContext;
+        default:
+            return 0;
+    }
+}
+
+u64 InvvpidTypeCapability(u32 type) {
+    switch (type) {
+        case kNestedInvvpidIndividualAddress:
+            return kVmxEptVpidCapInvvpidIndividualAddress;
+        case kNestedInvvpidSingleContext:
+            return kVmxEptVpidCapInvvpidSingleContext;
+        case kNestedInvvpidAllContexts:
+            return kVmxEptVpidCapInvvpidAllContext;
+        case kNestedInvvpidSingleContextRetainGlobals:
+            return kVmxEptVpidCapInvvpidRetainGlobals;
+        default:
+            return 0;
+    }
+}
+
+bool IsInvvpidDescriptorValid(const NestedVcpu& vcpu,
+                              const InvvpidDescriptor& descriptor,
+                              u32 type) {
+    if ((descriptor.vpid & ~0xFFFFULL) != 0) return false;
+    const u64 vpid = descriptor.vpid & 0xFFFFULL;
+    switch (type) {
+        case kNestedInvvpidIndividualAddress:
+            return vpid != 0 && vpid <= vcpu.capabilities.vpid_count &&
+                   nested_internal::IsCanonicalAddress(
+                       descriptor.linear_address,
+                       vcpu.capabilities.linear_address_bits);
+        case kNestedInvvpidSingleContext:
+        case kNestedInvvpidSingleContextRetainGlobals:
+            return vpid != 0 && vpid <= vcpu.capabilities.vpid_count;
+        case kNestedInvvpidAllContexts:
+            return true;
+        default:
+            return false;
+    }
+}
+
 u32 InstructionLength(const VmxInstruction& instruction) {
     return instruction.instruction_length == 0
                ? 3U
@@ -313,23 +360,26 @@ NestedResult EmulateInvept(NestedVcpu* vcpu,
     const u32 length = InstructionLength(instruction);
     if (!nested_internal::IsAdmissionFeatureGranted(
             vcpu, kVmxFeatureEpt | kVmxFeatureInvept,
-            kVmxEptVpidCapFullInvept)) {
+            kVmxEptVpidCapInvept)) {
         return nested_internal::MakeResult(
             HvStatus::VirtualUnsupported, NestedAction::VirtualUnsupported,
             0U, length, 0, 0);
     }
     InveptDescriptor descriptor = {};
+    const u64 type_capability = InveptTypeCapability(instruction.descriptor_type);
     if (!ReadDescriptor(*vcpu, instruction, &descriptor, sizeof(descriptor)) ||
         descriptor.reserved != 0 ||
-        (instruction.descriptor_type != 1U &&
-         instruction.descriptor_type != 2U) ||
-        (instruction.descriptor_type == 1U &&
+        type_capability == 0 ||
+        !nested_internal::IsAdmissionFeatureGranted(
+            vcpu, kVmxFeatureEpt | kVmxFeatureInvept,
+            kVmxEptVpidCapInvept | type_capability) ||
+        (instruction.descriptor_type == kNestedInveptSingleContext &&
          (!nested_internal::IsAlignedPage(descriptor.ept_pointer) ||
           !nested_internal::IsPhysicalAddress(
               descriptor.ept_pointer,
               vcpu->capabilities.max_physical_address_bits)))) {
-        return nested_internal::MakeVmfail(
-            vcpu, HvStatus::VmfailInvalid, kErrorInvalidOperand, length);
+        return nested_internal::MakeVmfailByCurrentVmcs(
+            vcpu, kErrorInvalidOperand, length);
     }
     nested_internal::ClearVmInstructionError(vcpu);
     return nested_internal::MakeSuccess(NestedAction::ResumeL1, length);
@@ -340,23 +390,24 @@ NestedResult EmulateInvvpid(NestedVcpu* vcpu,
     const u32 length = InstructionLength(instruction);
     if (!nested_internal::IsAdmissionFeatureGranted(
             vcpu, kVmxFeatureVpid | kVmxFeatureInvvpid,
-            kVmxEptVpidCapFullInvvpid)) {
+            kVmxEptVpidCapInvvpid)) {
         return nested_internal::MakeResult(
             HvStatus::VirtualUnsupported, NestedAction::VirtualUnsupported,
             0U, length, 0, 0);
     }
     InvvpidDescriptor descriptor = {};
+    const u64 type_capability =
+        InvvpidTypeCapability(instruction.descriptor_type);
     if (!ReadDescriptor(*vcpu, instruction, &descriptor,
                         sizeof(descriptor)) ||
-        descriptor.vpid == 0 || descriptor.vpid > vcpu->capabilities.vpid_count ||
-        instruction.descriptor_type > 3U ||
-        ((instruction.descriptor_type == 0U ||
-         instruction.descriptor_type == 2U) &&
-         !nested_internal::IsCanonicalAddress(
-             descriptor.linear_address,
-             vcpu->capabilities.linear_address_bits))) {
-        return nested_internal::MakeVmfail(
-            vcpu, HvStatus::VmfailInvalid, kErrorInvalidOperand, length);
+        type_capability == 0 ||
+        !nested_internal::IsAdmissionFeatureGranted(
+            vcpu, kVmxFeatureVpid | kVmxFeatureInvvpid,
+            kVmxEptVpidCapInvvpid | type_capability) ||
+        !IsInvvpidDescriptorValid(*vcpu, descriptor,
+                                  instruction.descriptor_type)) {
+        return nested_internal::MakeVmfailByCurrentVmcs(
+            vcpu, kErrorInvalidOperand, length);
     }
     nested_internal::ClearVmInstructionError(vcpu);
     return nested_internal::MakeSuccess(NestedAction::ResumeL1, length);

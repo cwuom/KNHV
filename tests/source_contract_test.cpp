@@ -173,6 +173,7 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               Contains(admission_source, "required_ept_vpid_caps") &&
               Contains(vmcs, "IsAdmissionFeatureGranted") &&
               Contains(instructions, "kVmxFeatureInvept") &&
+              Contains(instructions, "kNestedInvvpidAllContexts") &&
               Contains(nested_model_test, "masks EPT invalidation"));
     Check(state, "nested layer admission is explicit and fail-closed",
           Contains(admission_header, "NestedLayerOffer") &&

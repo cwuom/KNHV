@@ -502,6 +502,128 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
           limited_vmptrld_result.status == knhv::HvStatus::Success &&
               limited_launch_result.status == knhv::HvStatus::VmfailValid &&
               limited_vcpu.l2_running == 0);
+
+    TestMemory invalidation_memory;
+    InitializeVmxOperands(invalidation_memory, kVmxonRegionGpa,
+                           kVmcsRegionGpa);
+    knhv::NestedMemory invalidation_callbacks = {};
+    invalidation_callbacks.context = &invalidation_memory;
+    invalidation_callbacks.translate = Translate;
+    invalidation_callbacks.read = Read;
+    invalidation_callbacks.write = Write;
+    knhv::NestedVcpu invalidation_vcpu = {};
+    knhv::InitializeNestedVcpu(&invalidation_vcpu, &capabilities,
+                               &invalidation_callbacks);
+    knhv::NestedAdmissionDecision invalidation_admission = {};
+    invalidation_admission.size = sizeof(invalidation_admission);
+    invalidation_admission.version = knhv::kNestedLayerContractVersion;
+    invalidation_admission.state = static_cast<std::uint32_t>(
+        knhv::NestedAdmissionState::Admitted);
+    invalidation_admission.reason = static_cast<std::uint32_t>(
+        knhv::NestedAdmissionReason::None);
+    invalidation_admission.child_layer = 1;
+    invalidation_admission.generation = 1;
+    invalidation_admission.effective_features =
+        knhv::kVmxFeatureVmx | knhv::kVmxFeatureVpid |
+        knhv::kVmxFeatureInvvpid;
+    invalidation_admission.effective_ept_vpid_caps =
+        knhv::kVmxEptVpidCapInvvpid |
+        knhv::kVmxEptVpidCapInvvpidIndividualAddress |
+        knhv::kVmxEptVpidCapInvvpidSingleContext |
+        knhv::kVmxEptVpidCapInvvpidAllContext |
+        knhv::kVmxEptVpidCapInvvpidRetainGlobals;
+    const bool invalidation_bound =
+        knhv::BindNestedAdmission(&invalidation_vcpu,
+                                  &invalidation_admission);
+    invalidation_vcpu.vmxe_enabled = 1;
+    auto invalidation_vmxon = Instruction(knhv::VmxOpcode::Vmxon);
+    invalidation_vmxon.linear_operand = kVmxonOperandLinear;
+    const knhv::NestedResult invalidation_vmxon_result =
+        knhv::DispatchNestedInstruction(&invalidation_vcpu,
+                                        &invalidation_vmxon);
+    auto invalidation_vmptrld = Instruction(knhv::VmxOpcode::Vmptrld);
+    invalidation_vmptrld.linear_operand = kVmcsOperandLinear;
+    const knhv::NestedResult invalidation_vmptrld_result =
+        knhv::DispatchNestedInstruction(&invalidation_vcpu,
+                                        &invalidation_vmptrld);
+    Check(state, "INVVPID setup establishes a current VMCS",
+          invalidation_bound &&
+              invalidation_vmxon_result.status == knhv::HvStatus::Success &&
+              invalidation_vmptrld_result.status == knhv::HvStatus::Success);
+
+    auto all_context_invvpid = Instruction(knhv::VmxOpcode::Invvpid);
+    all_context_invvpid.flags = knhv::kDescriptorIsInline;
+    all_context_invvpid.descriptor_type =
+        knhv::kNestedInvvpidAllContexts;
+    all_context_invvpid.descriptor = 0x0005;
+    all_context_invvpid.destination = 0x0001000000000000ULL;
+    const knhv::NestedResult all_context_result =
+        knhv::DispatchNestedInstruction(&invalidation_vcpu,
+                                        &all_context_invvpid);
+    Check(state, "all-context INVVPID ignores VPID and linear address",
+          all_context_result.status == knhv::HvStatus::Success);
+
+    auto single_context_invvpid = Instruction(knhv::VmxOpcode::Invvpid);
+    single_context_invvpid.flags = knhv::kDescriptorIsInline;
+    single_context_invvpid.descriptor_type =
+        knhv::kNestedInvvpidSingleContext;
+    single_context_invvpid.descriptor = 0x0005;
+    single_context_invvpid.destination = 0x0001000000000000ULL;
+    const knhv::NestedResult single_context_result =
+        knhv::DispatchNestedInstruction(&invalidation_vcpu,
+                                        &single_context_invvpid);
+    Check(state, "single-context INVVPID ignores its linear address",
+          single_context_result.status == knhv::HvStatus::Success);
+
+    auto individual_invvpid = Instruction(knhv::VmxOpcode::Invvpid);
+    individual_invvpid.flags = knhv::kDescriptorIsInline;
+    individual_invvpid.descriptor_type =
+        knhv::kNestedInvvpidIndividualAddress;
+    individual_invvpid.descriptor = 0x0005;
+    individual_invvpid.destination = 0x0001000000000000ULL;
+    const knhv::NestedResult individual_result =
+        knhv::DispatchNestedInstruction(&invalidation_vcpu,
+                                        &individual_invvpid);
+    Check(state, "individual-address INVVPID requires a canonical address",
+          individual_result.status == knhv::HvStatus::VmfailValid &&
+              individual_result.instruction_error == 1);
+
+    individual_invvpid.destination = 0;
+    individual_invvpid.descriptor = (1ULL << 16) | 5ULL;
+    const knhv::NestedResult reserved_vpid_result =
+        knhv::DispatchNestedInstruction(&invalidation_vcpu,
+                                        &individual_invvpid);
+    Check(state, "INVVPID rejects nonzero reserved VPID bits",
+          reserved_vpid_result.status == knhv::HvStatus::VmfailValid &&
+              reserved_vpid_result.instruction_error == 1);
+
+    knhv::NestedAdmissionDecision all_only_admission =
+        invalidation_admission;
+    all_only_admission.effective_ept_vpid_caps =
+        knhv::kVmxEptVpidCapInvvpid |
+        knhv::kVmxEptVpidCapInvvpidAllContext;
+    knhv::NestedVcpu all_only_vcpu = {};
+    knhv::InitializeNestedVcpu(&all_only_vcpu, &capabilities,
+                               &invalidation_callbacks);
+    const bool all_only_bound =
+        knhv::BindNestedAdmission(&all_only_vcpu, &all_only_admission);
+    all_only_vcpu.vmxe_enabled = 1;
+    const knhv::NestedResult all_only_vmxon_result =
+        knhv::DispatchNestedInstruction(&all_only_vcpu,
+                                        &invalidation_vmxon);
+    const knhv::NestedResult all_only_vmptrld_result =
+        knhv::DispatchNestedInstruction(&all_only_vcpu,
+                                        &invalidation_vmptrld);
+    individual_invvpid.descriptor = 5;
+    const knhv::NestedResult unsupported_type_result =
+        knhv::DispatchNestedInstruction(&all_only_vcpu,
+                                        &individual_invvpid);
+    Check(state, "INVVPID type admission is enforced independently",
+          all_only_bound &&
+              all_only_vmxon_result.status == knhv::HvStatus::Success &&
+              all_only_vmptrld_result.status == knhv::HvStatus::Success &&
+              unsupported_type_result.status == knhv::HvStatus::VmfailValid &&
+              unsupported_type_result.instruction_error == 1);
 }
 
 }  // namespace knhv_tests

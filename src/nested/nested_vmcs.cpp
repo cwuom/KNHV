@@ -190,6 +190,15 @@ NestedResult MakeVmfail(NestedVcpu* vcpu, HvStatus status,
                       instruction_length, rflags, 0);
 }
 
+NestedResult MakeVmfailByCurrentVmcs(NestedVcpu* vcpu,
+                                     u32 instruction_error,
+                                     u32 instruction_length) {
+    const HvStatus status = CurrentVmcs(vcpu) == nullptr
+                                ? HvStatus::VmfailInvalid
+                                : HvStatus::VmfailValid;
+    return MakeVmfail(vcpu, status, instruction_error, instruction_length);
+}
+
 NestedVmcs12* FindVmcs(NestedVcpu* vcpu, u64 region_gpa) {
     if (vcpu == nullptr) return nullptr;
     for (u32 index = 0; index < kNestedVmcsSlots; ++index) {

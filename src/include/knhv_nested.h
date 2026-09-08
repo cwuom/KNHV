@@ -18,6 +18,12 @@ constexpr u32 kDescriptorIsInline = 1U << 1;
 constexpr u32 kNestedSecondaryEnableEpt = 1U << 1;
 constexpr u32 kNestedSecondaryEnableVpid = 1U << 5;
 constexpr u32 kNestedSecondaryEnableVmfunc = 1U << 13;
+constexpr u32 kNestedInveptSingleContext = 1U;
+constexpr u32 kNestedInveptAllContexts = 2U;
+constexpr u32 kNestedInvvpidIndividualAddress = 0U;
+constexpr u32 kNestedInvvpidSingleContext = 1U;
+constexpr u32 kNestedInvvpidAllContexts = 2U;
+constexpr u32 kNestedInvvpidSingleContextRetainGlobals = 3U;
 
 enum class VmxOpcode : u32 {
     Vmxon = 1,
