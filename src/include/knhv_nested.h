@@ -13,8 +13,11 @@ constexpr u32 kNestedVmxRevisionMask = 0x7FFFFFFFU;
 
 constexpr u64 kRflagsCarry = 1ULL;
 constexpr u64 kRflagsZero = 1ULL << 6;
+// bit zero selects a register destination or source where the instruction
+// permits it; bit two selects the VMWRITE memory source form
 constexpr u32 kInstructionOperandIsRegister = 1U << 0;
 constexpr u32 kDescriptorIsInline = 1U << 1;
+constexpr u32 kInstructionSourceIsMemory = 1U << 2;
 constexpr u32 kNestedSecondaryEnableEpt = 1U << 1;
 constexpr u32 kNestedSecondaryEnableVpid = 1U << 5;
 constexpr u32 kNestedSecondaryEnableVmfunc = 1U << 13;
@@ -105,7 +108,7 @@ struct VmxInstruction {
     u32 reserved;
     u32 encoding;
     u32 reserved2;
-    // for VMXON, VMCLEAR and VMPTRLD this is the guest linear m64 operand
+    // for memory forms this is the guest linear operand
     u64 linear_operand;
     u64 destination;
     u64 source;
@@ -240,6 +243,7 @@ bool IsNestedAdmissionActive(const NestedVcpu* vcpu);
 
 NestedResult DispatchNestedInstruction(NestedVcpu* vcpu,
                                         const VmxInstruction* instruction);
+bool IsVmxInstructionShapeValid(const VmxInstruction* instruction);
 NestedResult ReflectNestedExit(NestedVcpu* vcpu,
                                const NestedExitRecord* exit_record);
 

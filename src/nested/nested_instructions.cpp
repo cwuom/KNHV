@@ -78,14 +78,106 @@ u32 InstructionLength(const VmxInstruction& instruction) {
                : instruction.instruction_length;
 }
 
+bool HasOnlyFlags(const VmxInstruction& instruction, u32 allowed) {
+    return (instruction.flags & ~allowed) == 0;
+}
+
+bool HasOnlyLinearOperand(const VmxInstruction& instruction) {
+    return instruction.flags == 0 && instruction.descriptor_type == 0 &&
+           instruction.encoding == 0 && instruction.destination == 0 &&
+           instruction.source == 0 && instruction.descriptor == 0;
+}
+
+bool HasOnlyDestinationOperand(const VmxInstruction& instruction) {
+    return instruction.flags == 0 && instruction.descriptor_type == 0 &&
+           instruction.encoding == 0 && instruction.linear_operand == 0 &&
+           instruction.source == 0 && instruction.descriptor == 0;
+}
+
+bool HasNoOperands(const VmxInstruction& instruction, bool allow_source) {
+    return instruction.flags == 0 && instruction.descriptor_type == 0 &&
+           instruction.encoding == 0 && instruction.linear_operand == 0 &&
+           instruction.destination == 0 && instruction.descriptor == 0 &&
+           (allow_source || instruction.source == 0);
+}
+
+bool IsDescriptorOperandShapeValid(const VmxInstruction& instruction) {
+    if (!HasOnlyFlags(instruction, kDescriptorIsInline) ||
+        instruction.encoding != 0 || instruction.source != 0) {
+        return false;
+    }
+    if ((instruction.flags & kDescriptorIsInline) != 0) {
+        return instruction.linear_operand == 0;
+    }
+    return instruction.destination == 0 && instruction.descriptor == 0;
+}
+
+bool IsVmwriteOperandShapeValid(const VmxInstruction& instruction) {
+    constexpr u32 kVmwriteFlags = kInstructionOperandIsRegister |
+                                  kInstructionSourceIsMemory;
+    if (!HasOnlyFlags(instruction, kVmwriteFlags) ||
+        ((instruction.flags & kInstructionOperandIsRegister) != 0 &&
+         (instruction.flags & kInstructionSourceIsMemory) != 0) ||
+        instruction.descriptor_type != 0 || instruction.destination != 0 ||
+        instruction.descriptor != 0) {
+        return false;
+    }
+    if ((instruction.flags & kInstructionSourceIsMemory) != 0) {
+        return instruction.source == 0;
+    }
+    return instruction.linear_operand == 0;
+}
+
+bool IsVmreadOperandShapeValid(const VmxInstruction& instruction) {
+    if (!HasOnlyFlags(instruction, kInstructionOperandIsRegister) ||
+        instruction.descriptor_type != 0 || instruction.linear_operand != 0 ||
+        instruction.source != 0 || instruction.descriptor != 0) {
+        return false;
+    }
+    return (instruction.flags & kInstructionOperandIsRegister) == 0 ||
+           instruction.destination == 0;
+}
+
+bool IsVmxInstructionShapeValidInternal(const VmxInstruction& instruction) {
+    switch (instruction.opcode) {
+        case VmxOpcode::Vmxon:
+        case VmxOpcode::Vmclear:
+        case VmxOpcode::Vmptrld:
+            return HasOnlyLinearOperand(instruction);
+        case VmxOpcode::Vmptrst:
+            return HasOnlyDestinationOperand(instruction);
+        case VmxOpcode::Vmread:
+            return IsVmreadOperandShapeValid(instruction);
+        case VmxOpcode::Vmwrite:
+            return IsVmwriteOperandShapeValid(instruction);
+        case VmxOpcode::Invept:
+        case VmxOpcode::Invvpid:
+            return IsDescriptorOperandShapeValid(instruction);
+        case VmxOpcode::Vmfunc:
+            return HasNoOperands(instruction, false);
+        case VmxOpcode::Vmxoff:
+        case VmxOpcode::Vmlaunch:
+        case VmxOpcode::Vmresume:
+            return HasNoOperands(instruction, false);
+        case VmxOpcode::Vmcall:
+            return HasNoOperands(instruction, true);
+        default:
+            // unknown opcodes are kept available for the architectural #UD
+            // path after the common ABI checks
+            return true;
+    }
+}
+
 bool InstructionIsValid(const VmxInstruction& instruction) {
     return instruction.version == kNestedModelVersion &&
            instruction.size >= sizeof(VmxInstruction) &&
            instruction.size <= sizeof(VmxInstruction) + 64U &&
            instruction.reserved == 0 && instruction.reserved2 == 0 &&
            (instruction.flags &
-            ~(kInstructionOperandIsRegister | kDescriptorIsInline)) == 0 &&
-           InstructionLength(instruction) <= 15U;
+            ~(kInstructionOperandIsRegister | kDescriptorIsInline |
+              kInstructionSourceIsMemory)) == 0 &&
+           InstructionLength(instruction) <= 15U &&
+           IsVmxInstructionShapeValidInternal(instruction);
 }
 
 NestedResult InvalidInstruction(const VmxInstruction& instruction) {
@@ -323,7 +415,17 @@ NestedResult EmulateVmwrite(NestedVcpu* vcpu,
         return nested_internal::MakeVmfail(
             vcpu, HvStatus::VmfailInvalid, kErrorVmwriteNoCurrent, length);
     }
-    if (!WriteNestedVmcsField(vcpu, instruction.encoding, instruction.source)) {
+    u64 value = instruction.source;
+    if ((instruction.flags & kInstructionSourceIsMemory) != 0 &&
+        (!nested_internal::IsLinearRangeCanonical(
+             vcpu, instruction.linear_operand, sizeof(value)) ||
+         !nested_internal::ReadLinear(
+             vcpu->memory, instruction.linear_operand, &value, sizeof(value),
+             static_cast<u32>(NestedMemoryAccess::Read)))) {
+        return nested_internal::MakeVmfail(
+            vcpu, HvStatus::VmfailInvalid, kErrorInvalidOperand, length);
+    }
+    if (!WriteNestedVmcsField(vcpu, instruction.encoding, value)) {
         return nested_internal::MakeVmfail(
             vcpu, HvStatus::VmfailValid, kErrorVmEntryInvalidControl, length);
     }
@@ -448,6 +550,14 @@ NestedResult EmulateVmfunc(NestedVcpu* vcpu,
 }
 
 }  // namespace
+
+bool IsVmxInstructionShapeValid(const VmxInstruction* instruction) {
+    return instruction != nullptr &&
+           (instruction->flags &
+            ~(kInstructionOperandIsRegister | kDescriptorIsInline |
+              kInstructionSourceIsMemory)) == 0 &&
+           IsVmxInstructionShapeValidInternal(*instruction);
+}
 
 NestedResult DispatchNestedInstruction(NestedVcpu* vcpu,
                                        const VmxInstruction* instruction) {

@@ -163,6 +163,11 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
           Contains(instructions, "Vmxon") &&
               Contains(instructions, "InjectUndefinedInstruction") &&
               Contains(instructions, "ReflectNestedExit"));
+    Check(state, "nested instruction ABI validates opcode operand shapes",
+          Contains(nested, "kInstructionSourceIsMemory") &&
+              Contains(instructions, "IsVmxInstructionShapeValid") &&
+              Contains(instructions, "IsVmwriteOperandShapeValid") &&
+              Contains(nested_model_test, "register destination form"));
     Check(state, "nested instruction execution has an admission gate",
           Contains(nested, "BindNestedAdmission") &&
               Contains(nested, "IsNestedAdmissionActive") &&

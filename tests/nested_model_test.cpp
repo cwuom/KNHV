@@ -201,12 +201,90 @@ void CheckBootContract(TestState& state) {
               contract.state == knhv::BootL0State::Recovery);
 }
 
+void CheckInstructionOperandShapes(TestState& state) {
+    knhv::VmxInstruction instruction = Instruction(knhv::VmxOpcode::Vmptrst);
+    instruction.flags = knhv::kInstructionOperandIsRegister;
+    Check(state, "VMPTRST rejects a register destination form",
+          !knhv::IsVmxInstructionShapeValid(&instruction));
+
+    instruction = Instruction(knhv::VmxOpcode::Vmxon);
+    instruction.flags = knhv::kDescriptorIsInline;
+    Check(state, "VMXON rejects an inline descriptor form",
+          !knhv::IsVmxInstructionShapeValid(&instruction));
+
+    instruction = Instruction(knhv::VmxOpcode::Vmread);
+    instruction.flags = knhv::kInstructionOperandIsRegister;
+    instruction.destination = 1;
+    Check(state, "VMREAD register form does not carry a memory destination",
+          !knhv::IsVmxInstructionShapeValid(&instruction));
+
+    instruction = Instruction(knhv::VmxOpcode::Vmwrite);
+    instruction.flags = knhv::kInstructionOperandIsRegister |
+                        knhv::kInstructionSourceIsMemory;
+    Check(state, "VMWRITE rejects simultaneous register and memory sources",
+          !knhv::IsVmxInstructionShapeValid(&instruction));
+
+    instruction = Instruction(knhv::VmxOpcode::Invept);
+    instruction.flags = knhv::kInstructionOperandIsRegister;
+    Check(state, "INVEPT rejects a register descriptor form",
+          !knhv::IsVmxInstructionShapeValid(&instruction));
+
+    instruction = Instruction(knhv::VmxOpcode::Vmfunc);
+    instruction.source = 1;
+    Check(state, "VMFUNC rejects an auxiliary operand",
+          !knhv::IsVmxInstructionShapeValid(&instruction));
+
+    instruction = Instruction(knhv::VmxOpcode::Vmcall);
+    instruction.source = 0x42;
+    Check(state, "VMCALL preserves its modeled register payload",
+          knhv::IsVmxInstructionShapeValid(&instruction));
+
+    TestMemory memory;
+    InitializeVmxOperands(memory, kVmxonRegionGpa, kVmcsRegionGpa);
+    const std::uint64_t source_value = 0x12345678;
+    WriteU64(memory, 0x600, source_value);
+    knhv::NestedMemory callbacks = {};
+    callbacks.context = &memory;
+    callbacks.translate = Translate;
+    callbacks.read = Read;
+    callbacks.write = Write;
+    knhv::NestedCapabilities capabilities = {};
+    knhv::InitializeNestedCapabilities(&capabilities);
+    knhv::NestedVcpu vcpu = {};
+    knhv::InitializeNestedVcpu(&vcpu, &capabilities, &callbacks);
+    const bool admitted = EnableSyntheticAdmission(vcpu);
+    vcpu.vmxe_enabled = 1;
+    auto vmxon = Instruction(knhv::VmxOpcode::Vmxon);
+    vmxon.linear_operand = kVmxonOperandLinear;
+    auto vmptrld = Instruction(knhv::VmxOpcode::Vmptrld);
+    vmptrld.linear_operand = kVmcsOperandLinear;
+    auto vmwrite = Instruction(knhv::VmxOpcode::Vmwrite);
+    vmwrite.flags = knhv::kInstructionSourceIsMemory;
+    vmwrite.encoding = knhv::kVmcsFieldGuestRip;
+    vmwrite.linear_operand = 0x600;
+    const knhv::NestedResult vmxon_result =
+        knhv::DispatchNestedInstruction(&vcpu, &vmxon);
+    const knhv::NestedResult vmptrld_result =
+        knhv::DispatchNestedInstruction(&vcpu, &vmptrld);
+    const knhv::NestedResult vmwrite_result =
+        knhv::DispatchNestedInstruction(&vcpu, &vmwrite);
+    std::uint64_t stored = 0;
+    Check(state, "VMWRITE reads a validated memory source operand",
+          admitted && vmxon_result.status == knhv::HvStatus::Success &&
+              vmptrld_result.status == knhv::HvStatus::Success &&
+              vmwrite_result.status == knhv::HvStatus::Success &&
+              knhv::ReadNestedVmcsField(&vcpu, knhv::kVmcsFieldGuestRip,
+                                         &stored) &&
+              stored == source_value);
+}
+
 }  // namespace
 
 void RunNestedModelContract(const fs::path& root, TestState& state) {
     (void)root;
     CheckProviderSelection(state);
     CheckBootContract(state);
+    CheckInstructionOperandShapes(state);
 
     TestMemory memory;
     InitializeVmxOperands(memory, kVmxonRegionGpa, kVmcsRegionGpa);
