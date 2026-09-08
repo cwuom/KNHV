@@ -138,6 +138,8 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
         Source(root, "src/nested/nested_admission.cpp", state);
     const std::string admission_test =
         Source(root, "tests/nested_admission_test.cpp", state);
+    const std::string nested_model_test =
+        Source(root, "tests/nested_model_test.cpp", state);
     const std::string vmcs = Source(root, "src/nested/nested_vmcs.cpp", state);
     const std::string instructions =
         Source(root, "src/nested/nested_instructions.cpp", state);
@@ -166,6 +168,12 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               Contains(nested, "IsNestedAdmissionActive") &&
               Contains(instructions, "HvStatus::NestedUnavailable") &&
               Contains(control, "BuildSyntheticNestedAdmission"));
+    Check(state, "nested instructions honor per-feature admission masks",
+          Contains(admission_header, "IsNestedAdmissionFeatureGranted") &&
+              Contains(admission_source, "required_ept_vpid_caps") &&
+              Contains(vmcs, "IsAdmissionFeatureGranted") &&
+              Contains(instructions, "kVmxFeatureInvept") &&
+              Contains(nested_model_test, "masks EPT invalidation"));
     Check(state, "nested layer admission is explicit and fail-closed",
           Contains(admission_header, "NestedLayerOffer") &&
               Contains(admission_header, "NestedAdmissionRequest") &&

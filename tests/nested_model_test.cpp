@@ -451,6 +451,57 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
     Check(state, "independent vCPU state does not leak across clients",
           second_admitted && result.status == knhv::HvStatus::Success &&
               second_vcpu.vmxon_active != 0 && vcpu.vmxon_active == 0);
+
+    TestMemory limited_memory;
+    InitializeVmxOperands(limited_memory, kVmxonRegionGpa, kVmcsRegionGpa);
+    knhv::NestedMemory limited_callbacks = {};
+    limited_callbacks.context = &limited_memory;
+    limited_callbacks.translate = Translate;
+    limited_callbacks.read = Read;
+    limited_callbacks.write = Write;
+    knhv::NestedVcpu limited_vcpu = {};
+    knhv::InitializeNestedVcpu(&limited_vcpu, &capabilities,
+                               &limited_callbacks);
+    knhv::NestedAdmissionDecision limited_admission = {};
+    limited_admission.size = sizeof(limited_admission);
+    limited_admission.version = knhv::kNestedLayerContractVersion;
+    limited_admission.state = static_cast<std::uint32_t>(
+        knhv::NestedAdmissionState::Admitted);
+    limited_admission.reason = static_cast<std::uint32_t>(
+        knhv::NestedAdmissionReason::None);
+    limited_admission.child_layer = 1;
+    limited_admission.generation = 1;
+    limited_admission.effective_features = knhv::kVmxFeatureVmx;
+    const bool limited_bound =
+        knhv::BindNestedAdmission(&limited_vcpu, &limited_admission);
+    limited_vcpu.vmxe_enabled = 1;
+    auto limited_vmxon = Instruction(knhv::VmxOpcode::Vmxon);
+    limited_vmxon.linear_operand = kVmxonOperandLinear;
+    const knhv::NestedResult limited_vmxon_result =
+        knhv::DispatchNestedInstruction(&limited_vcpu, &limited_vmxon);
+    auto limited_invept = Instruction(knhv::VmxOpcode::Invept);
+    limited_invept.flags = knhv::kDescriptorIsInline;
+    limited_invept.descriptor_type = 2;
+    const knhv::NestedResult limited_invept_result =
+        knhv::DispatchNestedInstruction(&limited_vcpu, &limited_invept);
+    Check(state, "admission masks EPT invalidation independently",
+          limited_bound &&
+              limited_vmxon_result.status == knhv::HvStatus::Success &&
+              limited_invept_result.status ==
+                  knhv::HvStatus::VirtualUnsupported);
+
+    auto limited_vmptrld = Instruction(knhv::VmxOpcode::Vmptrld);
+    limited_vmptrld.linear_operand = kVmcsOperandLinear;
+    const knhv::NestedResult limited_vmptrld_result =
+        knhv::DispatchNestedInstruction(&limited_vcpu, &limited_vmptrld);
+    SetEntryState(limited_vcpu);
+    const auto limited_launch = Instruction(knhv::VmxOpcode::Vmlaunch);
+    const knhv::NestedResult limited_launch_result =
+        knhv::DispatchNestedInstruction(&limited_vcpu, &limited_launch);
+    Check(state, "admission blocks an ungranted EPT VM entry",
+          limited_vmptrld_result.status == knhv::HvStatus::Success &&
+              limited_launch_result.status == knhv::HvStatus::VmfailValid &&
+              limited_vcpu.l2_running == 0);
 }
 
 }  // namespace knhv_tests

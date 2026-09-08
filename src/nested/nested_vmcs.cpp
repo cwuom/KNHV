@@ -259,6 +259,34 @@ bool ValidateControlValue(const NestedVcpu* vcpu, const FieldRule& rule,
     return adjusted == requested;
 }
 
+bool IsAdmissionFeatureGranted(const NestedVcpu* vcpu, u64 required_features,
+                               u64 required_ept_vpid_caps) {
+    if (vcpu == nullptr ||
+        !IsNestedAdmissionFeatureGranted(&vcpu->admission, required_features,
+                                         required_ept_vpid_caps)) {
+        return false;
+    }
+    const u64 capabilities = vcpu->capabilities.feature_bits;
+    if ((required_features & kVmxFeatureVmx) != 0 &&
+        (capabilities & (kCapVmx | kCapNestedVmx)) !=
+            (kCapVmx | kCapNestedVmx)) {
+        return false;
+    }
+    if ((required_features & kVmxFeatureEpt) != 0 &&
+        (capabilities & kCapEpt) == 0) {
+        return false;
+    }
+    if ((required_features & kVmxFeatureVpid) != 0 &&
+        (capabilities & kCapVpid) == 0) {
+        return false;
+    }
+    if ((required_features & kVmxFeatureControlReady) != 0 &&
+        (capabilities & kCapVmx) == 0) {
+        return false;
+    }
+    return true;
+}
+
 bool ValidateEntryState(const NestedVcpu* vcpu, const NestedVmcs12& vmcs) {
     if (vcpu == nullptr) return false;
     const FieldRule* pin_rule = FindFieldRule(kVmcsFieldPinControls);
@@ -334,7 +362,11 @@ bool ValidateEntryState(const NestedVcpu* vcpu, const NestedVmcs12& vmcs) {
     const u64 rflags = ReadStoredField(vmcs, *guest_rflags_rule);
     if ((rflags & 2ULL) == 0) return false;
     if ((secondary & kNestedSecondaryEnableEpt) != 0) {
-        if ((vcpu->capabilities.feature_bits & kCapEpt) == 0) return false;
+        if (!IsAdmissionFeatureGranted(
+                vcpu, kVmxFeatureEpt,
+                kVmxEptVpidCapBasicEpt)) {
+            return false;
+        }
         const u64 eptp = ReadStoredField(vmcs, *ept_pointer_rule);
         if (!IsAlignedPage(eptp) ||
             !IsPhysicalAddress(eptp,
@@ -343,12 +375,15 @@ bool ValidateEntryState(const NestedVcpu* vcpu, const NestedVmcs12& vmcs) {
         }
     }
     if ((secondary & kNestedSecondaryEnableVpid) != 0) {
-        if ((vcpu->capabilities.feature_bits & kCapVpid) == 0) return false;
+        if (!IsAdmissionFeatureGranted(vcpu, kVmxFeatureVpid, 0)) {
+            return false;
+        }
         const u64 vpid = ReadStoredField(vmcs, *vpid_rule);
         if (vpid == 0 || vpid > vcpu->capabilities.vpid_count) return false;
     }
     if ((secondary & kNestedSecondaryEnableVmfunc) != 0 &&
-        (vcpu->capabilities.feature_bits & kCapVirtualTlbFlush) == 0) {
+        (!IsAdmissionFeatureGranted(vcpu, kVmxFeatureSecondaryControls, 0) ||
+         (vcpu->capabilities.feature_bits & kCapVirtualTlbFlush) == 0)) {
         return false;
     }
     return true;

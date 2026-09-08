@@ -83,6 +83,9 @@ struct NestedAdmissionDecision {
 bool IsNestedLayerOfferValid(const NestedLayerOffer* offer);
 bool IsNestedAdmissionRequestValid(const NestedAdmissionRequest* request);
 bool IsNestedAdmissionDecisionValid(const NestedAdmissionDecision* decision);
+bool IsNestedAdmissionFeatureGranted(
+    const NestedAdmissionDecision* decision, u64 required_features,
+    u64 required_ept_vpid_caps);
 
 bool BuildNestedLayerOfferFromProfile(const NestedRuntimeProfile* profile,
                                       u32 layer, bool forwards_nested,

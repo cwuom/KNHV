@@ -176,6 +176,23 @@ void CheckAdmissionFailures(TestState& state) {
               knhv::IsNestedAdmissionDecisionValid(&decision) &&
               (decision.flags & knhv::kNestedAdmissionDecisionSynthetic) != 0);
 
+    knhv::NestedAdmissionDecision limited = {};
+    limited.size = sizeof(limited);
+    limited.version = knhv::kNestedLayerContractVersion;
+    limited.state = static_cast<std::uint32_t>(
+        knhv::NestedAdmissionState::Admitted);
+    limited.reason = static_cast<std::uint32_t>(
+        knhv::NestedAdmissionReason::None);
+    limited.child_layer = 1;
+    limited.generation = candidate.generation;
+    limited.effective_features = knhv::kVmxFeatureVmx;
+    Check(state, "admission feature queries enforce the granted intersection",
+          knhv::IsNestedAdmissionFeatureGranted(
+              &limited, knhv::kVmxFeatureVmx, 0) &&
+              !knhv::IsNestedAdmissionFeatureGranted(
+                  &limited, knhv::kVmxFeatureEpt,
+                  knhv::kVmxEptVpidCapBasicEpt));
+
     auto malformed = offer;
     malformed.flags &= ~knhv::kNestedLayerForwardsNested;
     Check(state, "offer validation rejects hidden forwarded capabilities",

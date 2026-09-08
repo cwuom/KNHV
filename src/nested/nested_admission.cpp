@@ -150,6 +150,19 @@ bool IsNestedAdmissionDecisionValid(const NestedAdmissionDecision* decision) {
            decision->effective_ept_vpid_caps == 0;
 }
 
+bool IsNestedAdmissionFeatureGranted(
+    const NestedAdmissionDecision* decision, u64 required_features,
+    u64 required_ept_vpid_caps) {
+    return IsNestedAdmissionDecisionValid(decision) &&
+           decision->state ==
+               static_cast<u32>(NestedAdmissionState::Admitted) &&
+           IsKnownFeatures(required_features) &&
+           IsKnownEptVpidCaps(required_ept_vpid_caps) &&
+           (required_features & ~decision->effective_features) == 0 &&
+           (required_ept_vpid_caps &
+            ~decision->effective_ept_vpid_caps) == 0;
+}
+
 bool BuildNestedLayerOfferFromProfile(const NestedRuntimeProfile* profile,
                                       u32 layer, bool forwards_nested,
                                       bool synthetic,

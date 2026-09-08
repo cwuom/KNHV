@@ -83,7 +83,8 @@ NestedResult EmulateVmxon(NestedVcpu* vcpu,
         return nested_internal::MakeVmfail(
             vcpu, HvStatus::VmfailValid, kErrorVmxonInVmxOperation, length);
     }
-    if ((vcpu->capabilities.feature_bits & kCapNestedVmx) == 0 ||
+    if (!nested_internal::IsAdmissionFeatureGranted(
+            vcpu, kVmxFeatureVmx, 0) ||
         vcpu->vmxe_enabled == 0) {
         return nested_internal::MakeResult(
             HvStatus::NestedUnavailable, NestedAction::ResumeL1, 0U, length,
@@ -310,7 +311,9 @@ NestedResult EmulateVmEntry(NestedVcpu* vcpu,
 NestedResult EmulateInvept(NestedVcpu* vcpu,
                            const VmxInstruction& instruction) {
     const u32 length = InstructionLength(instruction);
-    if ((vcpu->capabilities.feature_bits & kCapEpt) == 0) {
+    if (!nested_internal::IsAdmissionFeatureGranted(
+            vcpu, kVmxFeatureEpt | kVmxFeatureInvept,
+            kVmxEptVpidCapFullInvept)) {
         return nested_internal::MakeResult(
             HvStatus::VirtualUnsupported, NestedAction::VirtualUnsupported,
             0U, length, 0, 0);
@@ -335,7 +338,9 @@ NestedResult EmulateInvept(NestedVcpu* vcpu,
 NestedResult EmulateInvvpid(NestedVcpu* vcpu,
                             const VmxInstruction& instruction) {
     const u32 length = InstructionLength(instruction);
-    if ((vcpu->capabilities.feature_bits & kCapVpid) == 0) {
+    if (!nested_internal::IsAdmissionFeatureGranted(
+            vcpu, kVmxFeatureVpid | kVmxFeatureInvvpid,
+            kVmxEptVpidCapFullInvvpid)) {
         return nested_internal::MakeResult(
             HvStatus::VirtualUnsupported, NestedAction::VirtualUnsupported,
             0U, length, 0, 0);
@@ -360,6 +365,12 @@ NestedResult EmulateInvvpid(NestedVcpu* vcpu,
 NestedResult EmulateVmfunc(NestedVcpu* vcpu,
                            const VmxInstruction& instruction) {
     const u32 length = InstructionLength(instruction);
+    if (!nested_internal::IsAdmissionFeatureGranted(
+            vcpu, kVmxFeatureSecondaryControls, 0)) {
+        return nested_internal::MakeResult(
+            HvStatus::VirtualUnsupported, NestedAction::VirtualUnsupported,
+            0U, length, 0, 0);
+    }
     const NestedVmcs12* vmcs = nested_internal::CurrentVmcs(vcpu);
     u64 secondary = 0;
     if (vmcs == nullptr ||

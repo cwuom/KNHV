@@ -55,6 +55,8 @@ bool ValidateVmxRegion(NestedVcpu* vcpu, u64 operand_linear,
                        u64* region_gpa);
 bool ValidateControlValue(const NestedVcpu* vcpu, const FieldRule& rule,
                           u64 value);
+bool IsAdmissionFeatureGranted(const NestedVcpu* vcpu, u64 required_features,
+                               u64 required_ept_vpid_caps);
 bool ValidateEntryState(const NestedVcpu* vcpu, const NestedVmcs12& vmcs);
 void SetVmcsReadOnly(NestedVmcs12* vmcs, u32 encoding, u64 value);
 
