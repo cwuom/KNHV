@@ -615,7 +615,10 @@ void CheckEptTimeContract(const fs::path& root, TestState& state) {
               Contains(time_header, "ComposeTscTransforms") &&
               Contains(time_source, "_umul128") &&
               Contains(time_source, "DriftExceeded") &&
-              Contains(time_source, "kTimeFlagMonotonicClamp"));
+              Contains(time_source, "kTimeFlagMonotonicClamp") &&
+              Contains(time_header, "NestedTimeState") &&
+              Contains(time_source, "ReadNestedTime") &&
+              Contains(ept_test, "generation-bound deadline"));
     Check(state, "EPT and time models are shared by the build graph",
           Contains(cmake, "src/ept/ept_model.cpp") &&
               Contains(cmake, "src/time/time_contract.cpp") &&

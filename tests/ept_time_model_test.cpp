@@ -439,6 +439,62 @@ void CheckTimeCompositionContract(TestState& state) {
           !knhv::NextTimeGeneration(~0ULL, &next));
 }
 
+void CheckNestedTimeStateContract(TestState& state) {
+    knhv::NestedTimeState nested = {};
+    knhv::InitializeNestedTimeState(8, &nested);
+    knhv::TscTransform outer = MakeTransform(8);
+    knhv::TscTransform inner = MakeTransform(8);
+    inner.scale_q32_32 = 2ULL * knhv::kTimeScaleOneQ32_32;
+    std::uint64_t value = 0;
+    Check(state, "nested time state binds transforms to one generation",
+          knhv::IsNestedTimeStateValid(&nested) &&
+              knhv::ReadNestedTime(&nested, &outer, &inner, 100, &value) ==
+                  knhv::NestedTimeResultCode::Success &&
+              value == 200 && nested.last_virtual_tsc == 200);
+    Check(state, "nested time state arms a generation-bound deadline",
+          knhv::ArmNestedTimeDeadline(&nested, 8, 200, 250) ==
+                  knhv::NestedTimeResultCode::Success &&
+              knhv::CheckNestedTimeDeadline(&nested, 8, 249) ==
+                  knhv::NestedTimeResultCode::Success);
+    Check(state, "nested time state reports an expired virtual deadline",
+          knhv::ReadNestedTime(&nested, &outer, &inner, 130, &value) ==
+                  knhv::NestedTimeResultCode::DeadlineExpired &&
+              value == 260 &&
+              knhv::CheckNestedTimeDeadline(&nested, 8, value) ==
+                  knhv::NestedTimeResultCode::DeadlineExpired);
+    inner.generation = 9;
+    Check(state, "nested time state rejects stale transform generations",
+          knhv::ReadNestedTime(&nested, &outer, &inner, 140, &value) ==
+              knhv::NestedTimeResultCode::Invalid);
+    inner.generation = 8;
+
+    Check(state, "nested time state can enforce strict monotonicity",
+          knhv::DisarmNestedTimeDeadline(&nested, 8) &&
+              (nested.last_virtual_tsc = 300, outer.flags = 0,
+               inner.flags = 0,
+               knhv::ReadNestedTime(&nested, &outer, &inner, 100, &value)) ==
+              knhv::NestedTimeResultCode::NonMonotonic);
+    outer.flags = knhv::kTimeFlagMonotonicClamp;
+    inner.flags = knhv::kTimeFlagMonotonicClamp;
+    Check(state, "nested time state clamps a permitted backward sample",
+          knhv::ReadNestedTime(&nested, &outer, &inner, 100, &value) ==
+                  knhv::NestedTimeResultCode::Success &&
+              value == 300);
+    Check(state, "nested time state distinguishes an unarmed deadline",
+          knhv::CheckNestedTimeDeadline(&nested, 8, value) ==
+              knhv::NestedTimeResultCode::DeadlineNotArmed);
+    Check(state, "nested time state advances and clears old deadline state",
+          knhv::AdvanceNestedTimeGeneration(&nested, 8) &&
+              nested.generation == 9 && nested.last_virtual_tsc == 0 &&
+              nested.deadline_virtual_tsc == 0 && nested.flags == 0);
+    Check(state, "nested time state rejects a stale deadline update",
+          knhv::ArmNestedTimeDeadline(&nested, 8, 1, 10) ==
+              knhv::NestedTimeResultCode::Invalid);
+    Check(state, "nested time state rejects an already expired deadline",
+          knhv::ArmNestedTimeDeadline(&nested, 9, 20, 19) ==
+              knhv::NestedTimeResultCode::DeadlineExpired);
+}
+
 }  // namespace
 
 void RunEptTimeModelContract(TestState& state) {
@@ -450,6 +506,7 @@ void RunEptTimeModelContract(TestState& state) {
     CheckEptGenerationContract(state);
     CheckTimeContract(state);
     CheckTimeCompositionContract(state);
+    CheckNestedTimeStateContract(state);
 }
 
 }  // namespace knhv_tests

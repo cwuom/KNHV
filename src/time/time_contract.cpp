@@ -58,6 +58,21 @@ bool DifferenceToSigned(u64 value, u64 reference, i64* result) {
     return true;
 }
 
+NestedTimeResultCode MapNestedTimeResult(TimeResultCode status) {
+    switch (status) {
+        case TimeResultCode::Success:
+            return NestedTimeResultCode::Success;
+        case TimeResultCode::GenerationMismatch:
+            return NestedTimeResultCode::GenerationMismatch;
+        case TimeResultCode::NonMonotonic:
+            return NestedTimeResultCode::NonMonotonic;
+        case TimeResultCode::Overflow:
+            return NestedTimeResultCode::Overflow;
+        default:
+            return NestedTimeResultCode::Invalid;
+    }
+}
+
 TimeResultCode ProjectTscTransform(const TscTransform* transform,
                                    u64 source_tsc, u64* virtual_tsc) {
     if (source_tsc < transform->base_tsc) {
@@ -222,6 +237,116 @@ bool NextTimeGeneration(u64 current_generation, u64* next_generation) {
         return false;
     }
     *next_generation = current_generation == 0 ? 1ULL : current_generation + 1ULL;
+    return true;
+}
+
+bool IsNestedTimeStateValid(const NestedTimeState* state) {
+    if (state == nullptr ||
+        !IsVersionedSizeValid(state->version, state->size,
+                              sizeof(NestedTimeState)) ||
+        state->generation == 0 ||
+        (state->flags & ~kNestedTimeKnownFlagMask) != 0 ||
+        state->reserved != 0) {
+        return false;
+    }
+    const bool armed = (state->flags & kNestedTimeDeadlineArmed) != 0;
+    return armed ? state->deadline_virtual_tsc != 0
+                 : state->deadline_virtual_tsc == 0;
+}
+
+void InitializeNestedTimeState(u64 generation, NestedTimeState* state) {
+    if (state == nullptr) return;
+    *state = {};
+    state->size = sizeof(*state);
+    state->version = kTimeContractVersion;
+    state->generation = generation;
+}
+
+NestedTimeResultCode ReadNestedTime(
+    NestedTimeState* state, const TscTransform* outer,
+    const TscTransform* inner, u64 source_tsc, u64* virtual_tsc) {
+    if (virtual_tsc == nullptr || !IsNestedTimeStateValid(state) ||
+        !IsTscTransformValid(outer) || !IsTscTransformValid(inner) ||
+        outer->generation != state->generation ||
+        inner->generation != state->generation) {
+        return NestedTimeResultCode::Invalid;
+    }
+    u64 candidate = 0;
+    const NestedTimeResultCode status = MapNestedTimeResult(
+        ComposeTscTransforms(outer, inner, source_tsc, &candidate));
+    if (status != NestedTimeResultCode::Success) return status;
+    if (state->last_virtual_tsc != 0 &&
+        candidate < state->last_virtual_tsc) {
+        if ((outer->flags & kTimeFlagMonotonicClamp) == 0 ||
+            (inner->flags & kTimeFlagMonotonicClamp) == 0) {
+            return NestedTimeResultCode::NonMonotonic;
+        }
+        candidate = state->last_virtual_tsc;
+    }
+    state->last_virtual_tsc = candidate;
+    *virtual_tsc = candidate;
+    if ((state->flags & kNestedTimeDeadlineArmed) != 0 &&
+        candidate >= state->deadline_virtual_tsc) {
+        return NestedTimeResultCode::DeadlineExpired;
+    }
+    return NestedTimeResultCode::Success;
+}
+
+NestedTimeResultCode ArmNestedTimeDeadline(NestedTimeState* state,
+                                           u64 expected_generation,
+                                           u64 now_virtual_tsc,
+                                           u64 deadline_virtual_tsc) {
+    if (!IsNestedTimeStateValid(state) ||
+        expected_generation != state->generation ||
+        deadline_virtual_tsc == 0) {
+        return NestedTimeResultCode::Invalid;
+    }
+    if (deadline_virtual_tsc < now_virtual_tsc) {
+        return NestedTimeResultCode::DeadlineExpired;
+    }
+    state->deadline_virtual_tsc = deadline_virtual_tsc;
+    state->flags |= kNestedTimeDeadlineArmed;
+    return NestedTimeResultCode::Success;
+}
+
+bool DisarmNestedTimeDeadline(NestedTimeState* state,
+                              u64 expected_generation) {
+    if (!IsNestedTimeStateValid(state) ||
+        expected_generation != state->generation) {
+        return false;
+    }
+    state->deadline_virtual_tsc = 0;
+    state->flags &= ~kNestedTimeDeadlineArmed;
+    return true;
+}
+
+NestedTimeResultCode CheckNestedTimeDeadline(const NestedTimeState* state,
+                                             u64 expected_generation,
+                                             u64 virtual_tsc) {
+    if (!IsNestedTimeStateValid(state) ||
+        expected_generation != state->generation) {
+        return NestedTimeResultCode::Invalid;
+    }
+    if ((state->flags & kNestedTimeDeadlineArmed) == 0) {
+        return NestedTimeResultCode::DeadlineNotArmed;
+    }
+    return virtual_tsc >= state->deadline_virtual_tsc
+               ? NestedTimeResultCode::DeadlineExpired
+               : NestedTimeResultCode::Success;
+}
+
+bool AdvanceNestedTimeGeneration(NestedTimeState* state,
+                                 u64 expected_generation) {
+    if (!IsNestedTimeStateValid(state) ||
+        expected_generation != state->generation) {
+        return false;
+    }
+    u64 next_generation = 0;
+    if (!NextTimeGeneration(state->generation, &next_generation)) return false;
+    state->generation = next_generation;
+    state->last_virtual_tsc = 0;
+    state->deadline_virtual_tsc = 0;
+    state->flags = 0;
     return true;
 }
 

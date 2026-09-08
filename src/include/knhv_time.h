@@ -15,6 +15,8 @@ constexpr u32 kTimeFlagPaused = 1U << 2;
 constexpr u32 kTimeKnownFlagMask = kTimeFlagInvariantTsc |
                                     kTimeFlagMonotonicClamp |
                                     kTimeFlagPaused;
+constexpr u32 kNestedTimeDeadlineArmed = 1U << 0;
+constexpr u32 kNestedTimeKnownFlagMask = kNestedTimeDeadlineArmed;
 
 enum class TimeResultCode : u32 {
     Success = 0,
@@ -24,6 +26,16 @@ enum class TimeResultCode : u32 {
     DriftExceeded = 4,
     GenerationMismatch = 5,
     Paused = 6,
+};
+
+enum class NestedTimeResultCode : u32 {
+    Success = 0,
+    Invalid = 1,
+    GenerationMismatch = 2,
+    NonMonotonic = 3,
+    Overflow = 4,
+    DeadlineExpired = 5,
+    DeadlineNotArmed = 6,
 };
 
 #pragma pack(push, 8)
@@ -58,6 +70,16 @@ struct TimeObservation {
     u32 reserved;
 };
 
+struct NestedTimeState {
+    u32 size;
+    u32 version;
+    u64 generation;
+    u64 last_virtual_tsc;
+    u64 deadline_virtual_tsc;
+    u32 flags;
+    u32 reserved;
+};
+
 #pragma pack(pop)
 
 bool IsTscTransformValid(const TscTransform* transform);
@@ -75,6 +97,22 @@ bool CalibrateTscTransform(const TscQpcSample* first,
 bool RebaseTscTransform(TscTransform* transform, u64 source_tsc,
                         u64 minimum_virtual_tsc);
 bool NextTimeGeneration(u64 current_generation, u64* next_generation);
+bool IsNestedTimeStateValid(const NestedTimeState* state);
+void InitializeNestedTimeState(u64 generation, NestedTimeState* state);
+NestedTimeResultCode ReadNestedTime(
+    NestedTimeState* state, const TscTransform* outer,
+    const TscTransform* inner, u64 source_tsc, u64* virtual_tsc);
+NestedTimeResultCode ArmNestedTimeDeadline(NestedTimeState* state,
+                                           u64 expected_generation,
+                                           u64 now_virtual_tsc,
+                                           u64 deadline_virtual_tsc);
+bool DisarmNestedTimeDeadline(NestedTimeState* state,
+                              u64 expected_generation);
+NestedTimeResultCode CheckNestedTimeDeadline(const NestedTimeState* state,
+                                             u64 expected_generation,
+                                             u64 virtual_tsc);
+bool AdvanceNestedTimeGeneration(NestedTimeState* state,
+                                 u64 expected_generation);
 
 }  // namespace knhv
 
@@ -85,4 +123,6 @@ static_assert(sizeof(knhv::TscQpcSample) == 16,
               "TSC sample ABI changed");
 static_assert(sizeof(knhv::TimeObservation) == 48,
               "time observation ABI changed");
+static_assert(sizeof(knhv::NestedTimeState) == 40,
+              "nested time state ABI changed");
 #endif
