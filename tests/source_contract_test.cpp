@@ -669,6 +669,43 @@ void CheckVmcs02Contract(const fs::path& root, TestState& state) {
               Contains(test, "pointer outside the vCPU table"));
 }
 
+void CheckNestedExecutionContract(const fs::path& root, TestState& state) {
+    const std::string header =
+        Source(root, "src/include/knhv_nested_execution.h", state);
+    const std::string source =
+        Source(root, "src/nested/nested_execution.cpp", state);
+    const std::string test =
+        Source(root, "tests/nested_execution_test.cpp", state);
+    const std::string cmake = Source(root, "CMakeLists.txt", state);
+    Check(state, "nested execution exposes an explicit lifecycle context",
+          Contains(header, "NestedExecutionContext") &&
+              Contains(header, "NestedExecutionState") &&
+              Contains(source, "PrepareNestedExecution") &&
+              Contains(source, "RecordNestedExecutionExit") &&
+              Contains(test, "binds all generations"));
+    Check(state, "nested execution binds EPT, VPID, time, and interrupt state",
+          Contains(header, "kNestedExecutionFlagEptBound") &&
+              Contains(header, "kNestedExecutionFlagVpidBound") &&
+              Contains(header, "kNestedExecutionFlagTimeBound") &&
+              Contains(header, "kNestedExecutionFlagInterruptBound") &&
+              Contains(source, "IsVmcs02EptBindingCompatible") &&
+              Contains(source, "IsVmcs02VpidBindingCompatible") &&
+              Contains(source, "IsNestedTimeStateValid") &&
+              Contains(source, "IsInterruptStateValid"));
+    Check(state, "nested execution rejects stale and quarantined transitions",
+          Contains(source, "GenerationMismatch") &&
+              Contains(source, "QuarantineRequired") &&
+              Contains(test, "stale lifecycle generations") &&
+              Contains(test, "quarantines a live context"));
+    Check(state, "nested execution model is included in every pure target",
+          Contains(cmake, "src/nested/nested_execution.cpp") &&
+              Contains(cmake, "src/include/knhv_nested_execution.h") &&
+              Contains(cmake, "tests/nested_execution_test.cpp"));
+    Check(state, "nested execution model cannot execute physical VMX",
+          !Contains(source, "__vmx") && !Contains(source, "__writemsr") &&
+              !Contains(source, "VMWRITE") && !Contains(source, "VMLAUNCH"));
+}
+
 void CheckVmcsShadowContract(const fs::path& root, TestState& state) {
     const std::string header =
         Source(root, "src/include/knhv_vmcs_shadow.h", state);
@@ -1445,6 +1482,7 @@ void RunSourceContract(const fs::path& root, TestState& state) {
     CheckTargetEvidenceCollectorContract(root, state);
     CheckEptTimeContract(root, state);
     CheckVmcs02Contract(root, state);
+    CheckNestedExecutionContract(root, state);
     CheckVmcsShadowContract(root, state);
     CheckIommuContract(root, state);
     CheckExitContract(root, state);
