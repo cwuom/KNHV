@@ -181,6 +181,10 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               Contains(instructions, "kVmxFeatureInvept") &&
               Contains(instructions, "kNestedInvvpidAllContexts") &&
               Contains(nested_model_test, "masks EPT invalidation"));
+    Check(state, "nested EPT paths validate the complete EPTP encoding",
+          Contains(instructions, "DecodeEptPointer") &&
+              Contains(vmcs, "IsEptPointerValid") &&
+              Contains(nested_model_test, "invalid EPTP encoding"));
     Check(state, "nested layer admission is explicit and fail-closed",
           Contains(admission_header, "NestedLayerOffer") &&
               Contains(admission_header, "NestedAdmissionRequest") &&

@@ -1,5 +1,7 @@
 #include "nested_internal.h"
 
+#include "knhv_ept.h"
+
 namespace knhv {
 namespace nested_internal {
 namespace {
@@ -14,7 +16,8 @@ constexpr FieldRule kFieldRules[] = {
     {kVmcsFieldIoBitmapA, 8, 1, FieldControlNone, 1, 0, 0},
     {kVmcsFieldIoBitmapB, 8, 1, FieldControlNone, 1, 0, 0},
     {kVmcsFieldMsrBitmap, 8, 1, FieldControlNone, 1, 0, 0},
-    {kVmcsFieldEptPointer, 8, 1, FieldControlNone, 1, 0xFFFULL, 0},
+    // eptp low bits carry the memory type, walk length, and access dirty flag
+    {kVmcsFieldEptPointer, 8, 1, FieldControlNone, 1, 0, 0},
     {kVmcsFieldVpidAddress, 8, 1, FieldControlNone, 1, 0xFFFULL, 0},
     {kVmcsFieldPinControls, 4, 1, FieldControlPin, 0, kMask32, 0},
     {kVmcsFieldPrimaryControls, 4, 1, FieldControlPrimary, 0, kMask32, 0},
@@ -96,6 +99,13 @@ bool IsFixedCrValid(u64 value, u64 fixed0, u64 fixed1) {
     if ((value & fixed0) != fixed0) return false;
     if (fixed1 != 0 && (value & ~fixed1) != 0) return false;
     return true;
+}
+
+bool IsEptPointerValid(u64 raw, u32 physical_bits) {
+    EptpConfig config = {};
+    if (!DecodeEptPointer(raw, &config)) return false;
+    config.generation = 1;
+    return IsEptpConfigValid(&config, physical_bits);
 }
 
 }  // namespace
@@ -392,9 +402,8 @@ bool ValidateEntryState(const NestedVcpu* vcpu, const NestedVmcs12& vmcs) {
             return false;
         }
         const u64 eptp = ReadStoredField(vmcs, *ept_pointer_rule);
-        if (!IsAlignedPage(eptp) ||
-            !IsPhysicalAddress(eptp,
-                               vcpu->capabilities.max_physical_address_bits)) {
+        if (!IsEptPointerValid(
+                eptp, vcpu->capabilities.max_physical_address_bits)) {
             return false;
         }
     }

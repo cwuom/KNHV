@@ -1,5 +1,7 @@
 #include "nested_internal.h"
 
+#include "knhv_ept.h"
+
 namespace knhv {
 namespace {
 
@@ -70,6 +72,14 @@ bool IsInvvpidDescriptorValid(const NestedVcpu& vcpu,
         default:
             return false;
     }
+}
+
+bool IsEptPointerValid(const NestedVcpu& vcpu, u64 raw) {
+    EptpConfig config = {};
+    if (!DecodeEptPointer(raw, &config)) return false;
+    config.generation = 1;
+    return IsEptpConfigValid(&config,
+                             vcpu.capabilities.max_physical_address_bits);
 }
 
 u32 InstructionLength(const VmxInstruction& instruction) {
@@ -482,10 +492,7 @@ NestedResult EmulateInvept(NestedVcpu* vcpu,
             vcpu, kVmxFeatureEpt | kVmxFeatureInvept,
             kVmxEptVpidCapInvept | type_capability) ||
         (instruction.descriptor_type == kNestedInveptSingleContext &&
-         (!nested_internal::IsAlignedPage(descriptor.ept_pointer) ||
-          !nested_internal::IsPhysicalAddress(
-              descriptor.ept_pointer,
-              vcpu->capabilities.max_physical_address_bits)))) {
+         !IsEptPointerValid(*vcpu, descriptor.ept_pointer))) {
         return nested_internal::MakeVmfailByCurrentVmcs(
             vcpu, kErrorInvalidOperand, length);
     }

@@ -377,7 +377,8 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
         {"VMWRITE host RIP", knhv::kVmcsFieldHostRip, 0x3000U},
         {"VMWRITE host RSP", knhv::kVmcsFieldHostRsp, 0x4000U},
         {"VMWRITE guest RFLAGS", knhv::kVmcsFieldGuestRflags, 2U},
-        {"VMWRITE EPTP", knhv::kVmcsFieldEptPointer, 0x5000U},
+        {"VMWRITE EPTP", knhv::kVmcsFieldEptPointer,
+         0x5000U | 6ULL | (3ULL << 3)},
     };
     for (const VmcsWrite& write : entry_state) {
         if (!WriteVmcsField(device, request_id, session, write, state)) {

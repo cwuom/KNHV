@@ -118,7 +118,8 @@ void SetEntryState(knhv::NestedVcpu& vcpu) {
     knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldHostRip, 0x3000);
     knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldHostRsp, 0x4000);
     knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldGuestRflags, 2);
-    knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldEptPointer, 0x5000);
+    knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldEptPointer,
+                               0x5000 | 6ULL | (3ULL << 3));
 }
 
 bool EnableSyntheticAdmission(knhv::NestedVcpu& vcpu) {
@@ -414,6 +415,29 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
               knhv::ReadNestedVmcsField(&vcpu, knhv::kVmcsFieldExitReason,
                                         &exit_reason) &&
               exit_reason == 10 && vcpu.l2_running == 0);
+
+    knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldEptPointer, 0x5000);
+    instruction = Instruction(knhv::VmxOpcode::Vmresume);
+    result = knhv::DispatchNestedInstruction(&vcpu, &instruction);
+    Check(state, "VMRESUME rejects an invalid EPTP encoding",
+          result.status == knhv::HvStatus::VmfailValid &&
+              result.instruction_error == 7 && vcpu.l2_running == 0);
+    knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldEptPointer,
+                               0x5000 | 6ULL | (3ULL << 3));
+
+    instruction = Instruction(knhv::VmxOpcode::Invept);
+    instruction.flags = knhv::kDescriptorIsInline;
+    instruction.descriptor_type = knhv::kNestedInveptSingleContext;
+    instruction.descriptor = 0x5000;
+    result = knhv::DispatchNestedInstruction(&vcpu, &instruction);
+    Check(state, "INVEPT rejects an invalid single-context EPTP",
+          result.status == knhv::HvStatus::VmfailValid &&
+              result.instruction_error == 1);
+
+    instruction.descriptor = 0x5000 | 6ULL | (3ULL << 3);
+    result = knhv::DispatchNestedInstruction(&vcpu, &instruction);
+    Check(state, "INVEPT accepts a fully encoded single-context EPTP",
+          result.status == knhv::HvStatus::Success);
 
     instruction = Instruction(knhv::VmxOpcode::Vmresume);
     result = knhv::DispatchNestedInstruction(&vcpu, &instruction);
