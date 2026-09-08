@@ -117,7 +117,7 @@ bool IsNestedAdmissionDecisionValid(const NestedAdmissionDecision* decision) {
         !IsVersionedSizeValid(decision->version, decision->size,
                               sizeof(NestedAdmissionDecision)) ||
         !IsStateValid(decision->state) || !IsReasonValid(decision->reason) ||
-        decision->reserved0 != 0 ||
+        (decision->flags & ~kNestedAdmissionDecisionKnownFlagMask) != 0 ||
         !IsKnownFeatures(decision->effective_features) ||
         !IsKnownEptVpidCaps(decision->effective_ept_vpid_caps)) {
         return false;
@@ -130,7 +130,8 @@ bool IsNestedAdmissionDecisionValid(const NestedAdmissionDecision* decision) {
     const auto reason = static_cast<NestedAdmissionReason>(decision->reason);
     if (state == NestedAdmissionState::Invalid) {
         return reason == NestedAdmissionReason::InvalidParameter &&
-               decision->child_layer == 0 && decision->generation == 0 &&
+               decision->child_layer == 0 && decision->flags == 0 &&
+               decision->generation == 0 &&
                decision->effective_features == 0 &&
                decision->effective_ept_vpid_caps == 0;
     }
@@ -144,6 +145,7 @@ bool IsNestedAdmissionDecisionValid(const NestedAdmissionDecision* decision) {
                (decision->effective_features & kVmxFeatureVmx) != 0;
     }
     return reason != NestedAdmissionReason::None &&
+           decision->flags == 0 &&
            decision->effective_features == 0 &&
            decision->effective_ept_vpid_caps == 0;
 }
@@ -177,6 +179,40 @@ bool BuildNestedLayerOfferFromProfile(const NestedRuntimeProfile* profile,
         offer->forwarded_ept_vpid_caps = offer->exposed_ept_vpid_caps;
     }
     return IsNestedLayerOfferValid(offer);
+}
+
+bool BuildSyntheticNestedAdmission(u64 generation,
+                                   NestedAdmissionDecision* decision) {
+    if (decision == nullptr) return false;
+    InitializeDecision(decision);
+    if (generation == 0) return false;
+
+    NestedLayerOffer offer = {};
+    offer.size = sizeof(offer);
+    offer.version = kNestedLayerContractVersion;
+    offer.layer = 0;
+    offer.flags = kNestedLayerEngineReady | kNestedLayerSynthetic;
+    offer.generation = generation;
+    offer.exposed_features = kNestedRuntimeRequiredFeatures;
+    offer.exposed_ept_vpid_caps = kNestedRuntimeRequiredEptVpidCaps;
+    if (!IsNestedLayerOfferValid(&offer)) return false;
+
+    NestedAdmissionRequest request = {};
+    request.size = sizeof(request);
+    request.version = kNestedLayerContractVersion;
+    request.child_layer = 1;
+    request.flags = kNestedAdmissionAllowSynthetic;
+    request.expected_generation = generation;
+    request.required_features = kNestedRuntimeRequiredFeatures;
+    request.required_ept_vpid_caps = kNestedRuntimeRequiredEptVpidCaps;
+    if (EvaluateNestedAdmission(&offer, &request, decision) !=
+            NestedAdmissionState::Admitted ||
+        !IsNestedAdmissionDecisionValid(decision) ||
+        (decision->flags & kNestedAdmissionDecisionSynthetic) == 0) {
+        InitializeDecision(decision);
+        return false;
+    }
+    return true;
 }
 
 NestedAdmissionState EvaluateNestedAdmission(
@@ -232,6 +268,9 @@ NestedAdmissionState EvaluateNestedAdmission(
 
     decision->state = static_cast<u32>(NestedAdmissionState::Admitted);
     decision->reason = static_cast<u32>(NestedAdmissionReason::None);
+    decision->flags = (offer->flags & kNestedLayerSynthetic) != 0
+                          ? kNestedAdmissionDecisionSynthetic
+                          : 0U;
     decision->effective_features = available_features;
     decision->effective_ept_vpid_caps = available_ept_vpid_caps;
     return NestedAdmissionState::Admitted;

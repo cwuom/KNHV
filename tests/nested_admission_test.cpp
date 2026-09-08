@@ -168,7 +168,13 @@ void CheckAdmissionFailures(TestState& state) {
     request.flags = knhv::kNestedAdmissionAllowSynthetic;
     Check(state, "explicit lab opt-in admits the synthetic model",
           knhv::EvaluateNestedAdmission(&offer, &request, &decision) ==
-              knhv::NestedAdmissionState::Admitted);
+              knhv::NestedAdmissionState::Admitted &&
+              (decision.flags & knhv::kNestedAdmissionDecisionSynthetic) != 0);
+
+    Check(state, "synthetic admission builder preserves the laboratory flag",
+          knhv::BuildSyntheticNestedAdmission(candidate.generation, &decision) &&
+              knhv::IsNestedAdmissionDecisionValid(&decision) &&
+              (decision.flags & knhv::kNestedAdmissionDecisionSynthetic) != 0);
 
     auto malformed = offer;
     malformed.flags &= ~knhv::kNestedLayerForwardsNested;

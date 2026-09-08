@@ -1,6 +1,7 @@
 #pragma once
 
 #include "knhv_abi.h"
+#include "knhv_nested_admission.h"
 
 namespace knhv {
 
@@ -147,6 +148,7 @@ struct NestedVcpu {
     u32 vmcs_count;
     u32 eptp_index;
     NestedVmcs12 vmcs[kNestedVmcsSlots];
+    NestedAdmissionDecision admission;
 };
 
 struct NestedExitRecord {
@@ -224,6 +226,11 @@ void InitializeNestedCapabilities(NestedCapabilities* capabilities);
 void InitializeNestedVcpu(NestedVcpu* vcpu,
                           const NestedCapabilities* capabilities,
                           const NestedMemory* memory);
+
+bool BindNestedAdmission(NestedVcpu* vcpu,
+                         const NestedAdmissionDecision* decision);
+void ResetNestedAdmission(NestedVcpu* vcpu);
+bool IsNestedAdmissionActive(const NestedVcpu* vcpu);
 
 NestedResult DispatchNestedInstruction(NestedVcpu* vcpu,
                                         const VmxInstruction* instruction);

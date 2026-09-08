@@ -121,8 +121,8 @@ KnHvClientSession* AllocateSession(KnHvDeviceExtension* extension,
     return nullptr;
 }
 
-void InitializeNestedSession(KnHvClientSession* session) {
-    if (session == nullptr) return;
+bool InitializeNestedSession(KnHvClientSession* session) {
+    if (session == nullptr) return false;
     NestedMemory memory = {};
     memory.context = session;
     memory.translate = GuestTranslate;
@@ -131,6 +131,12 @@ void InitializeNestedSession(KnHvClientSession* session) {
     NestedCapabilities capabilities = {};
     InitializeNestedCapabilities(&capabilities);
     InitializeNestedVcpu(&session->nested_vcpu, &capabilities, &memory);
+    // this auxiliary device is a laboratory model, never a hardware owner
+    NestedAdmissionDecision admission = {};
+    if (!BuildSyntheticNestedAdmission(1U, &admission) ||
+        !BindNestedAdmission(&session->nested_vcpu, &admission)) {
+        return false;
+    }
     session->nested_vcpu.vmxe_enabled = 1U;
     const u32 revision = capabilities.vmx_revision;
     RtlCopyMemory(session->guest_memory + kSyntheticVmxonOperandLinear,
@@ -142,6 +148,7 @@ void InitializeNestedSession(KnHvClientSession* session) {
     RtlCopyMemory(session->guest_memory + kSyntheticVmcsRegionGpa, &revision,
                   sizeof(revision));
     session->nested_ready = 1;
+    return true;
 }
 
 void ReleaseAllSessions(KnHvDeviceExtension* extension) {
@@ -535,7 +542,14 @@ NTSTATUS HandleRegisterClient(KnHvDeviceExtension* extension,
                         response.provider, synthetic_model);
             if (extension->nested_test_driver != 0 &&
                 response.status == HvStatus::Success) {
-                InitializeNestedSession(session);
+                if (!InitializeNestedSession(session)) {
+                    RtlZeroMemory(session, sizeof(*session));
+                    if (extension->active_sessions != 0) {
+                        --extension->active_sessions;
+                    }
+                    response.status = HvStatus::NestedUnavailable;
+                    response.provider = HvProviderKind::None;
+                }
             }
             response.registration_ready = session->status.registration_ready;
             response.virtualization_ready =

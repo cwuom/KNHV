@@ -471,6 +471,8 @@ void InitializeNestedVcpu(NestedVcpu* vcpu,
     if (memory != nullptr) vcpu->memory = *memory;
     vcpu->current_vmcs_gpa = ~0ULL;
     vcpu->generation = 1U;
+    // a caller must bind a profile before the model can emulate VMX
+    ResetNestedAdmission(vcpu);
     for (u32 index = 0; index < kNestedVmcsSlots; ++index) {
         vcpu->vmcs[index].region_gpa = 0;
         vcpu->vmcs[index].revision =
@@ -491,6 +493,28 @@ void InitializeNestedVcpu(NestedVcpu* vcpu,
                           const NestedCapabilities* capabilities,
                           const NestedMemory* memory) {
     nested_internal::InitializeNestedVcpu(vcpu, capabilities, memory);
+}
+
+bool BindNestedAdmission(NestedVcpu* vcpu,
+                         const NestedAdmissionDecision* decision) {
+    if (vcpu == nullptr || decision == nullptr ||
+        !IsNestedAdmissionDecisionValid(decision)) {
+        return false;
+    }
+    vcpu->admission = *decision;
+    return true;
+}
+
+void ResetNestedAdmission(NestedVcpu* vcpu) {
+    if (vcpu == nullptr) return;
+    vcpu->admission = {};
+}
+
+bool IsNestedAdmissionActive(const NestedVcpu* vcpu) {
+    return vcpu != nullptr &&
+           IsNestedAdmissionDecisionValid(&vcpu->admission) &&
+           vcpu->admission.state ==
+               static_cast<u32>(NestedAdmissionState::Admitted);
 }
 
 bool ReadNestedVmcsField(const NestedVcpu* vcpu, u32 encoding, u64* value) {

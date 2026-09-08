@@ -393,6 +393,12 @@ NestedResult DispatchNestedInstruction(NestedVcpu* vcpu,
         return InvalidInstruction(*instruction);
     }
     const u32 length = InstructionLength(*instruction);
+    // an unbound or blocked profile must not reach VMX emulation
+    if (!IsNestedAdmissionActive(vcpu)) {
+        return nested_internal::MakeResult(
+            HvStatus::NestedUnavailable, NestedAction::VirtualUnsupported,
+            0U, length, 0, 0);
+    }
     if (instruction->opcode == VmxOpcode::Vmxon) {
         return EmulateVmxon(vcpu, *instruction);
     }
@@ -449,6 +455,11 @@ NestedResult ReflectNestedExit(NestedVcpu* vcpu,
         return nested_internal::MakeResult(
             HvStatus::InvalidParameter, NestedAction::QuarantineSession, 0U,
             0U, 0, 0);
+    }
+    if (!IsNestedAdmissionActive(vcpu)) {
+        return nested_internal::MakeResult(
+            HvStatus::NestedUnavailable, NestedAction::VirtualUnsupported,
+            0U, exit_record->instruction_length, 0, 0);
     }
     NestedVmcs12* vmcs = nested_internal::CurrentVmcs(vcpu);
     if (vmcs == nullptr) {

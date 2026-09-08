@@ -121,6 +121,13 @@ void SetEntryState(knhv::NestedVcpu& vcpu) {
     knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldEptPointer, 0x5000);
 }
 
+bool EnableSyntheticAdmission(knhv::NestedVcpu& vcpu) {
+    knhv::NestedAdmissionDecision decision = {};
+    return knhv::BuildSyntheticNestedAdmission(1U, &decision) &&
+           knhv::BindNestedAdmission(&vcpu, &decision) &&
+           knhv::IsNestedAdmissionActive(&vcpu);
+}
+
 void CheckProviderSelection(TestState& state) {
     knhv::HvCapabilitySnapshot snapshot = {};
     snapshot.version = knhv::kAbiVersion;
@@ -212,7 +219,34 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
     knhv::InitializeNestedCapabilities(&capabilities);
     knhv::NestedVcpu vcpu = {};
     knhv::InitializeNestedVcpu(&vcpu, &capabilities, &callbacks);
+    Check(state, "nested execution requires an explicit admission",
+          !knhv::IsNestedAdmissionActive(&vcpu));
+    Check(state, "the synthetic model binds an explicit lab admission",
+          EnableSyntheticAdmission(vcpu));
     vcpu.vmxe_enabled = 1;
+
+    knhv::NestedAdmissionDecision blocked_admission = {};
+    blocked_admission.size = sizeof(blocked_admission);
+    blocked_admission.version = knhv::kNestedLayerContractVersion;
+    blocked_admission.state = static_cast<std::uint32_t>(
+        knhv::NestedAdmissionState::Blocked);
+    blocked_admission.reason = static_cast<std::uint32_t>(
+        knhv::NestedAdmissionReason::EngineNotIntegrated);
+    blocked_admission.child_layer = 1;
+    blocked_admission.generation = 1;
+    const bool blocked_bound =
+        knhv::BindNestedAdmission(&vcpu, &blocked_admission);
+    knhv::VmxInstruction blocked_instruction =
+        Instruction(knhv::VmxOpcode::Vmxon);
+    blocked_instruction.linear_operand = kVmxonOperandLinear;
+    const knhv::NestedResult blocked_result =
+        knhv::DispatchNestedInstruction(&vcpu, &blocked_instruction);
+    Check(state, "blocked admission prevents nested instruction execution",
+          blocked_bound &&
+              blocked_result.status == knhv::HvStatus::NestedUnavailable &&
+              blocked_result.action == knhv::NestedAction::VirtualUnsupported);
+    Check(state, "the lab admission can be rebound after a block",
+          EnableSyntheticAdmission(vcpu));
 
     std::uint32_t invalid_revision = 0x80000001U;
     std::memcpy(memory.bytes.data() + kVmxonRegionGpa, &invalid_revision,
@@ -249,6 +283,7 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
     knhv::NestedVcpu partial_vcpu = {};
     knhv::InitializeNestedVcpu(&partial_vcpu, &capabilities,
                                &partial_callbacks);
+    const bool partial_admitted = EnableSyntheticAdmission(partial_vcpu);
     partial_vcpu.vmxe_enabled = 1;
     knhv::VmxInstruction partial_instruction =
         Instruction(knhv::VmxOpcode::Vmxon);
@@ -256,7 +291,8 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
     const knhv::NestedResult partial_result =
         knhv::DispatchNestedInstruction(&partial_vcpu, &partial_instruction);
     Check(state, "nested VMXON rejects a partially unreadable region",
-          partial_result.status == knhv::HvStatus::VmfailInvalid &&
+          partial_admitted &&
+              partial_result.status == knhv::HvStatus::VmfailInvalid &&
               partial_vcpu.vmxon_active == 0);
 
     result = knhv::DispatchNestedInstruction(&vcpu, &instruction);
@@ -377,6 +413,7 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
     knhv::NestedVcpu remapped_vcpu = {};
     knhv::InitializeNestedVcpu(&remapped_vcpu, &capabilities,
                                &remapped_callbacks);
+    const bool remapped_admitted = EnableSyntheticAdmission(remapped_vcpu);
     remapped_vcpu.vmxe_enabled = 1;
     instruction = Instruction(knhv::VmxOpcode::Vmxon);
     instruction.linear_operand = kVmxonOperandLinear;
@@ -393,7 +430,7 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
     std::memcpy(reinterpret_cast<std::uint8_t*>(&stored_pointer) + 4,
                 remapped_memory.bytes.data() + 0x9000, sizeof(std::uint32_t));
     Check(state, "linear page crossings preserve translated GPA semantics",
-          result.status == knhv::HvStatus::Success &&
+          remapped_admitted && result.status == knhv::HvStatus::Success &&
               stored_pointer == vmcs_physical);
 
     TestMemory second_memory;
@@ -406,12 +443,13 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
     knhv::NestedVcpu second_vcpu = {};
     knhv::InitializeNestedVcpu(&second_vcpu, &capabilities,
                                &second_callbacks);
+    const bool second_admitted = EnableSyntheticAdmission(second_vcpu);
     second_vcpu.vmxe_enabled = 1;
     instruction = Instruction(knhv::VmxOpcode::Vmxon);
     instruction.linear_operand = kVmxonOperandLinear;
     result = knhv::DispatchNestedInstruction(&second_vcpu, &instruction);
     Check(state, "independent vCPU state does not leak across clients",
-          result.status == knhv::HvStatus::Success &&
+          second_admitted && result.status == knhv::HvStatus::Success &&
               second_vcpu.vmxon_active != 0 && vcpu.vmxon_active == 0);
 }
 

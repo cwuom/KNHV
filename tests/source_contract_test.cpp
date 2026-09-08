@@ -161,6 +161,11 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
           Contains(instructions, "Vmxon") &&
               Contains(instructions, "InjectUndefinedInstruction") &&
               Contains(instructions, "ReflectNestedExit"));
+    Check(state, "nested instruction execution has an admission gate",
+          Contains(nested, "BindNestedAdmission") &&
+              Contains(nested, "IsNestedAdmissionActive") &&
+              Contains(instructions, "HvStatus::NestedUnavailable") &&
+              Contains(control, "BuildSyntheticNestedAdmission"));
     Check(state, "nested layer admission is explicit and fail-closed",
           Contains(admission_header, "NestedLayerOffer") &&
               Contains(admission_header, "NestedAdmissionRequest") &&

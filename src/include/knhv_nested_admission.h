@@ -17,6 +17,9 @@ constexpr u32 kNestedLayerKnownFlagMask =
 
 constexpr u32 kNestedAdmissionAllowSynthetic = 1U << 0;
 constexpr u32 kNestedAdmissionKnownFlagMask = kNestedAdmissionAllowSynthetic;
+constexpr u32 kNestedAdmissionDecisionSynthetic = 1U << 0;
+constexpr u32 kNestedAdmissionDecisionKnownFlagMask =
+    kNestedAdmissionDecisionSynthetic;
 
 enum class NestedAdmissionState : u32 {
     Invalid = 0,
@@ -68,7 +71,7 @@ struct NestedAdmissionDecision {
     u32 state;
     u32 reason;
     u32 child_layer;
-    u32 reserved0;
+    u32 flags;
     u64 generation;
     u64 effective_features;
     u64 effective_ept_vpid_caps;
@@ -85,6 +88,10 @@ bool BuildNestedLayerOfferFromProfile(const NestedRuntimeProfile* profile,
                                       u32 layer, bool forwards_nested,
                                       bool synthetic,
                                       NestedLayerOffer* offer);
+
+// this marks a software-only laboratory path and cannot grant hardware VMX
+bool BuildSyntheticNestedAdmission(u64 generation,
+                                   NestedAdmissionDecision* decision);
 
 NestedAdmissionState EvaluateNestedAdmission(
     const NestedLayerOffer* offer, const NestedAdmissionRequest* request,
