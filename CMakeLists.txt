@@ -345,6 +345,7 @@ set(KNHV_NESTED_MODEL_SOURCES
         src/nested/nested_memory.cpp
         src/nested/nested_instructions.cpp
         src/nested/nested_execution.cpp
+        src/nested/nested_exit.cpp
         src/boot/boot_contract.cpp
         src/include/knhv_boot_contract.h
         src/include/knhv_abi.h
@@ -367,6 +368,7 @@ set(KNHV_NESTED_MODEL_SOURCES
         src/include/knhv_whp.h
         src/include/knhv_interrupt.h
         src/include/knhv_nested_execution.h
+        src/include/knhv_nested_exit.h
         src/include/knhv_control_ioctl.h
 )
 
@@ -475,6 +477,7 @@ if(KNHV_BUILD_TESTS)
             tests/whp_model_test.cpp
             tests/interrupt_model_test.cpp
             tests/nested_execution_test.cpp
+            tests/nested_exit_test.cpp
             src/provider/provider_selection.cpp
             src/provider/provider_v2.cpp
             src/provider/owner_observation.cpp
@@ -510,6 +513,7 @@ if(KNHV_BUILD_TESTS)
             src/nested/nested_memory.cpp
             src/nested/nested_instructions.cpp
             src/nested/nested_execution.cpp
+            src/nested/nested_exit.cpp
             src/boot/boot_contract.cpp)
     knhv_set_artifact_layout(KNHV_ContractTests program)
     if(_knhv_toolchain_includes)

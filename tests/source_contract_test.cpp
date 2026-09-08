@@ -712,6 +712,40 @@ void CheckNestedExecutionContract(const fs::path& root, TestState& state) {
               !Contains(source, "VMWRITE") && !Contains(source, "VMLAUNCH"));
 }
 
+void CheckNestedExitPacketContract(const fs::path& root, TestState& state) {
+    const std::string header =
+        Source(root, "src/include/knhv_nested_exit.h", state);
+    const std::string source =
+        Source(root, "src/nested/nested_exit.cpp", state);
+    const std::string test =
+        Source(root, "tests/nested_exit_test.cpp", state);
+    const std::string cmake = Source(root, "CMakeLists.txt", state);
+    Check(state, "nested exit packet carries VMCS and generation identity",
+          Contains(header, "NestedExitPacketV2") &&
+              Contains(header, "l0_generation") &&
+              Contains(header, "vmcs02_id") &&
+              Contains(source, "IsNestedExitPacketV2Valid") &&
+              Contains(test, "copies bounded VM-exit metadata"));
+    Check(state, "nested exit packet validates optional architectural fields",
+          Contains(header, "kNestedExitPacketFlagHasInterruption") &&
+              Contains(header, "kNestedExitPacketFlagHasGuestPhysical") &&
+              Contains(source, "IsInterruptionInfoValid") &&
+              Contains(source, "reserved_tail") &&
+              Contains(test, "interruption reserved bits"));
+    Check(state, "nested exit packet reuses the exit policy gate",
+          Contains(header, "EvaluateNestedExitPacketV2") &&
+              Contains(source, "EvaluateExit") &&
+              Contains(source, "GenerationMismatch") &&
+              Contains(test, "quarantined before reflection"));
+    Check(state, "nested exit packet is wired into pure build targets",
+          Contains(cmake, "src/nested/nested_exit.cpp") &&
+              Contains(cmake, "src/include/knhv_nested_exit.h") &&
+              Contains(cmake, "tests/nested_exit_test.cpp"));
+    Check(state, "nested exit packet performs no physical VMX operation",
+          !Contains(source, "__vmx") && !Contains(source, "__writemsr") &&
+              !Contains(source, "VMWRITE") && !Contains(source, "VMLAUNCH"));
+}
+
 void CheckVmcsShadowContract(const fs::path& root, TestState& state) {
     const std::string header =
         Source(root, "src/include/knhv_vmcs_shadow.h", state);
@@ -1490,6 +1524,7 @@ void RunSourceContract(const fs::path& root, TestState& state) {
     CheckEptTimeContract(root, state);
     CheckVmcs02Contract(root, state);
     CheckNestedExecutionContract(root, state);
+    CheckNestedExitPacketContract(root, state);
     CheckVmcsShadowContract(root, state);
     CheckIommuContract(root, state);
     CheckExitContract(root, state);
