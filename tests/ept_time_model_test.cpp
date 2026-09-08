@@ -453,9 +453,15 @@ void CheckNestedTimeStateContract(TestState& state) {
               value == 200 && nested.last_virtual_tsc == 200);
     Check(state, "nested time state arms a generation-bound deadline",
           knhv::ArmNestedTimeDeadline(&nested, 8, 200, 250) ==
-                  knhv::NestedTimeResultCode::Success &&
+              knhv::NestedTimeResultCode::Success &&
               knhv::CheckNestedTimeDeadline(&nested, 8, 249) ==
-                  knhv::NestedTimeResultCode::Success);
+              knhv::NestedTimeResultCode::Success);
+    Check(state, "nested time state rejects a deadline at the current sample",
+          knhv::ArmNestedTimeDeadline(&nested, 8, 250, 250) ==
+              knhv::NestedTimeResultCode::DeadlineExpired);
+    Check(state, "nested time deadline rejects a backwards check",
+          knhv::CheckNestedTimeDeadline(&nested, 8, 199) ==
+              knhv::NestedTimeResultCode::NonMonotonic);
     Check(state, "nested time state reports an expired virtual deadline",
           knhv::ReadNestedTime(&nested, &outer, &inner, 130, &value) ==
                   knhv::NestedTimeResultCode::DeadlineExpired &&
@@ -483,6 +489,9 @@ void CheckNestedTimeStateContract(TestState& state) {
     Check(state, "nested time state distinguishes an unarmed deadline",
           knhv::CheckNestedTimeDeadline(&nested, 8, value) ==
               knhv::NestedTimeResultCode::DeadlineNotArmed);
+    Check(state, "nested time state rejects a deadline behind its last sample",
+          knhv::ArmNestedTimeDeadline(&nested, 8, 300, 299) ==
+              knhv::NestedTimeResultCode::DeadlineExpired);
     Check(state, "nested time state advances and clears old deadline state",
           knhv::AdvanceNestedTimeGeneration(&nested, 8) &&
               nested.generation == 9 && nested.last_virtual_tsc == 0 &&

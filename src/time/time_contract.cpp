@@ -250,8 +250,8 @@ bool IsNestedTimeStateValid(const NestedTimeState* state) {
         return false;
     }
     const bool armed = (state->flags & kNestedTimeDeadlineArmed) != 0;
-    return armed ? state->deadline_virtual_tsc != 0
-                 : state->deadline_virtual_tsc == 0;
+    if (!armed) return state->deadline_virtual_tsc == 0;
+    return state->deadline_virtual_tsc != 0;
 }
 
 void InitializeNestedTimeState(u64 generation, NestedTimeState* state) {
@@ -301,7 +301,12 @@ NestedTimeResultCode ArmNestedTimeDeadline(NestedTimeState* state,
         deadline_virtual_tsc == 0) {
         return NestedTimeResultCode::Invalid;
     }
-    if (deadline_virtual_tsc < now_virtual_tsc) {
+    if (now_virtual_tsc < state->last_virtual_tsc) {
+        return NestedTimeResultCode::NonMonotonic;
+    }
+    if (deadline_virtual_tsc <= now_virtual_tsc ||
+        (state->last_virtual_tsc != 0 &&
+         deadline_virtual_tsc <= state->last_virtual_tsc)) {
         return NestedTimeResultCode::DeadlineExpired;
     }
     state->deadline_virtual_tsc = deadline_virtual_tsc;
@@ -329,6 +334,10 @@ NestedTimeResultCode CheckNestedTimeDeadline(const NestedTimeState* state,
     }
     if ((state->flags & kNestedTimeDeadlineArmed) == 0) {
         return NestedTimeResultCode::DeadlineNotArmed;
+    }
+    if (state->last_virtual_tsc != 0 &&
+        virtual_tsc < state->last_virtual_tsc) {
+        return NestedTimeResultCode::NonMonotonic;
     }
     return virtual_tsc >= state->deadline_virtual_tsc
                ? NestedTimeResultCode::DeadlineExpired

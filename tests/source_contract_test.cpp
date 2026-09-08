@@ -628,6 +628,8 @@ void CheckEptTimeContract(const fs::path& root, TestState& state) {
               Contains(time_source, "_umul128") &&
               Contains(time_source, "DriftExceeded") &&
               Contains(time_source, "kTimeFlagMonotonicClamp") &&
+              Contains(time_source, "deadline_virtual_tsc <= now_virtual_tsc") &&
+              Contains(time_source, "virtual_tsc < state->last_virtual_tsc") &&
               Contains(time_header, "NestedTimeState") &&
               Contains(time_source, "ReadNestedTime") &&
               Contains(ept_test, "generation-bound deadline"));
