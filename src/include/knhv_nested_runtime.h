@@ -62,6 +62,8 @@ struct NestedRuntimeProfile {
 #pragma pack(pop)
 
 bool IsNestedRuntimeProfileValid(const NestedRuntimeProfile* profile);
+void InitializeNestedRuntimeProfile(NestedRuntimeProfile* profile);
+HvStatus ClassifyNestedRuntimeProfile(const NestedRuntimeProfile* profile);
 bool BuildNestedRuntimeProfile(const VmxCapabilityMatrix* matrix,
                                bool engine_integrated,
                                NestedRuntimeProfile* profile);

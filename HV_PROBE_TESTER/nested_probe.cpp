@@ -93,6 +93,31 @@ bool QueryCapsV2(HANDLE device, knhv::u64 request_id,
            response->request_id == request_id;
 }
 
+bool QueryNestedRuntime(HANDLE device, knhv::u64 request_id,
+                        knhv::HvQueryNestedRuntimeOut* response) {
+    if (response == nullptr) return false;
+    knhv::HvQueryNestedRuntimeIn request = {};
+    request.version = knhv::kAbiVersion;
+    request.size = static_cast<knhv::u32>(sizeof(request));
+    request.request_id = request_id;
+    DWORD returned = 0;
+    if (DeviceIoControl(device, IOCTL_KNHV_QUERY_NESTED_RUNTIME, &request,
+                        static_cast<DWORD>(sizeof(request)), response,
+                        static_cast<DWORD>(sizeof(*response)), &returned,
+                        nullptr) == FALSE) {
+        PrintWin32Failure("IOCTL_KNHV_QUERY_NESTED_RUNTIME");
+        return false;
+    }
+    return returned == sizeof(*response) &&
+           response->version == knhv::kAbiVersion &&
+           response->size == sizeof(*response) &&
+           response->request_id == request_id && response->reserved == 0 &&
+           response->profile.size == sizeof(response->profile) &&
+           response->profile.version == knhv::kNestedRuntimeContractVersion &&
+           response->profile.state <= static_cast<knhv::u32>(
+               knhv::NestedRuntimeState::Blocked);
+}
+
 bool RegisterClient(HANDLE device, knhv::u64 request_id,
                     knhv::HvRegisterClientOut* response) {
     if (response == nullptr) return false;
@@ -515,6 +540,15 @@ int wmain(int argc, wchar_t** argv) {
                       knhv::HvOwnerKindV2::SyntheticLab) &&
                   caps_v2.capabilities.state == static_cast<knhv::u32>(
                       knhv::HvProviderStateV2::Available));
+        knhv::HvQueryNestedRuntimeOut runtime = {};
+        if (!QueryNestedRuntime(device, request_id++, &runtime)) {
+            Check(&state, "query nested runtime profile", false);
+            break;
+        }
+        Check(&state, "synthetic driver reports nested runtime unavailable",
+              runtime.status == knhv::HvStatus::NestedUnavailable &&
+                  runtime.profile.state == static_cast<knhv::u32>(
+                      knhv::NestedRuntimeState::NotCollected));
         std::printf("caps: features=0x%llX flags=0x%X evmcs=%u\n",
                     static_cast<unsigned long long>(caps.snapshot.feature_bits),
                     caps.snapshot.status_flags, caps.snapshot.e_vmcs_version);

@@ -114,6 +114,22 @@ bool IsNestedRuntimeProfileValid(const NestedRuntimeProfile* profile) {
     return true;
 }
 
+void InitializeNestedRuntimeProfile(NestedRuntimeProfile* profile) {
+    if (profile == nullptr) return;
+    InitializeProfile(profile);
+}
+
+HvStatus ClassifyNestedRuntimeProfile(const NestedRuntimeProfile* profile) {
+    if (profile == nullptr) return HvStatus::InvalidParameter;
+    if (!IsNestedRuntimeProfileValid(profile)) {
+        return HvStatus::RecoveryRequired;
+    }
+    return profile->state ==
+                   static_cast<u32>(NestedRuntimeState::ExecutableCandidate)
+               ? HvStatus::Success
+               : HvStatus::NestedUnavailable;
+}
+
 bool BuildNestedRuntimeProfile(const VmxCapabilityMatrix* matrix,
                                bool engine_integrated,
                                NestedRuntimeProfile* profile) {

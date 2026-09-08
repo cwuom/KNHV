@@ -9,6 +9,7 @@
 
 #include "knhv_abi.h"
 #include "knhv_nested.h"
+#include "knhv_nested_runtime.h"
 
 #define KNHV_CONTROL_DEVICE_NAME L"\\Device\\KNHVControl"
 #define KNHV_CONTROL_DOS_NAME L"\\DosDevices\\KNHVControl"
@@ -35,3 +36,35 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define IOCTL_KNHV_RELEASE_LEASE_V2 \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x808, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_KNHV_QUERY_NESTED_RUNTIME \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_READ_DATA)
+
+namespace knhv {
+
+#pragma pack(push, 8)
+
+struct HvQueryNestedRuntimeIn {
+    u32 version;
+    u32 size;
+    u64 request_id;
+};
+
+struct HvQueryNestedRuntimeOut {
+    u32 version;
+    u32 size;
+    u64 request_id;
+    HvStatus status;
+    u32 reserved;
+    NestedRuntimeProfile profile;
+};
+
+#pragma pack(pop)
+
+}  // namespace knhv
+
+#ifdef __cplusplus
+static_assert(sizeof(knhv::HvQueryNestedRuntimeIn) == 16,
+              "nested runtime query input ABI changed");
+static_assert(sizeof(knhv::HvQueryNestedRuntimeOut) == 136,
+              "nested runtime query output ABI changed");
+#endif

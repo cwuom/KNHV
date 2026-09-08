@@ -350,6 +350,35 @@ NTSTATUS HandleQueryCaps(KnHvDeviceExtension* extension, PIRP irp,
     return SetIrpResult(irp, STATUS_SUCCESS, sizeof(*output));
 }
 
+NTSTATUS HandleQueryNestedRuntime(KnHvDeviceExtension* extension, PIRP irp,
+                                  ULONG input_length, ULONG output_length) {
+    if (input_length < sizeof(HvQueryNestedRuntimeIn) ||
+        output_length < sizeof(HvQueryNestedRuntimeOut)) {
+        return SetIrpResult(irp, STATUS_BUFFER_TOO_SMALL, 0);
+    }
+    const HvQueryNestedRuntimeIn* input =
+        static_cast<const HvQueryNestedRuntimeIn*>(
+            irp->AssociatedIrp.SystemBuffer);
+    HvQueryNestedRuntimeOut* output =
+        static_cast<HvQueryNestedRuntimeOut*>(irp->AssociatedIrp.SystemBuffer);
+    if (input == nullptr || output == nullptr ||
+        !VersionedInputFits(input->version, input->size,
+                            sizeof(HvQueryNestedRuntimeIn), input_length)) {
+        return SetIrpResult(irp, STATUS_INVALID_PARAMETER, 0);
+    }
+    const u64 request_id = input->request_id;
+    KIRQL old_irql = PASSIVE_LEVEL;
+    KeAcquireSpinLock(&extension->state_lock, &old_irql);
+    *output = {};
+    output->version = kAbiVersion;
+    output->size = sizeof(*output);
+    output->request_id = request_id;
+    output->profile = extension->nested_runtime;
+    output->status = ClassifyNestedRuntimeProfile(&output->profile);
+    KeReleaseSpinLock(&extension->state_lock, old_irql);
+    return SetIrpResult(irp, STATUS_SUCCESS, sizeof(*output));
+}
+
 NTSTATUS HandleQueryCapsV2(KnHvDeviceExtension* extension, PIRP irp,
                            ULONG input_length, ULONG output_length) {
     if (input_length < sizeof(HvQueryCapsV2In) ||
@@ -744,6 +773,8 @@ extern "C" NTSTATUS KnHvInitializeControlDriver(
         MakeFallbackCapabilitySnapshot(DetectOuterL0(), FALSE);
     extension->capabilities.owner_generation = 1U;
     extension->capabilities.boot_generation = 1U;
+    // auxiliary images never collect a physical VMX matrix
+    InitializeNestedRuntimeProfile(&extension->nested_runtime);
     if (nested_test_driver != FALSE) {
         extension->capabilities.feature_bits |=
             kCapEpt | kCapVpid | kCapNestedVmx | kCapVirtualTlbFlush;
@@ -897,6 +928,10 @@ extern "C" NTSTATUS KnHvDispatchDeviceControl(PDEVICE_OBJECT device_object,
     switch (stack->Parameters.DeviceIoControl.IoControlCode) {
         case IOCTL_KNHV_QUERY_CAPS:
             result = HandleQueryCaps(extension, irp, input_length, output_length);
+            break;
+        case IOCTL_KNHV_QUERY_NESTED_RUNTIME:
+            result = HandleQueryNestedRuntime(extension, irp, input_length,
+                                               output_length);
             break;
         case IOCTL_KNHV_QUERY_CAPS_V2:
             result = HandleQueryCapsV2(extension, irp, input_length,

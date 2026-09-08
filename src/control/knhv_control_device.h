@@ -34,6 +34,7 @@ struct KnHvDeviceExtension {
     u32 active_sessions;
     u32 reserved2;
     HvCapabilitySnapshot capabilities;
+    NestedRuntimeProfile nested_runtime;
     KnHvClientSession sessions[kMaxClientSessions];
 };
 

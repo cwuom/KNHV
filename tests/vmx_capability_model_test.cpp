@@ -221,6 +221,11 @@ void CheckNestedRuntimeProfile(TestState& state) {
     knhv::VmxCapabilitySample samples[2] = {MakeSample(0), MakeSample(1)};
     knhv::VmxCapabilityMatrix matrix = {};
     knhv::NestedRuntimeProfile profile = {};
+    knhv::InitializeNestedRuntimeProfile(&profile);
+    Check(state, "nested runtime query starts as unavailable",
+          knhv::IsNestedRuntimeProfileValid(&profile) &&
+              knhv::ClassifyNestedRuntimeProfile(&profile) ==
+                  knhv::HvStatus::NestedUnavailable);
     Check(state, "nested runtime profile observes a complete physical contract",
           knhv::BuildVmxCapabilityMatrix(samples, 2, 2, &matrix) &&
               knhv::BuildNestedRuntimeProfile(&matrix, false, &profile) &&
@@ -233,6 +238,8 @@ void CheckNestedRuntimeProfile(TestState& state) {
           knhv::BuildNestedRuntimeProfile(&matrix, true, &profile) &&
               profile.state == static_cast<std::uint32_t>(
                   knhv::NestedRuntimeState::ExecutableCandidate) &&
+              knhv::ClassifyNestedRuntimeProfile(&profile) ==
+                  knhv::HvStatus::Success &&
               knhv::IsNestedRuntimeProfileValid(&profile));
 
     samples[0].secondary_controls.allowed_one &=
@@ -276,6 +283,14 @@ void CheckNestedRuntimeProfile(TestState& state) {
               profile.reason == static_cast<std::uint32_t>(
                   knhv::NestedRuntimeReason::InvalidParameter) &&
               knhv::IsNestedRuntimeProfileValid(&profile));
+
+    profile.reserved[0] = 1U;
+    Check(state, "nested runtime query rejects a corrupted profile",
+          knhv::ClassifyNestedRuntimeProfile(&profile) ==
+              knhv::HvStatus::RecoveryRequired);
+    Check(state, "nested runtime query rejects a null profile",
+          knhv::ClassifyNestedRuntimeProfile(nullptr) ==
+              knhv::HvStatus::InvalidParameter);
 }
 
 }  // namespace

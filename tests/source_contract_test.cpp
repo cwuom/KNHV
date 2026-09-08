@@ -204,6 +204,12 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               Contains(control, "owner_file") &&
               Contains(control, "ReleaseSessionsForFile") &&
               Contains(control, "owner_file->FsContext != owner_file"));
+    Check(state, "nested runtime status is exposed as a read-only contract",
+          Contains(ioctl, "IOCTL_KNHV_QUERY_NESTED_RUNTIME") &&
+              Contains(ioctl, "HvQueryNestedRuntimeOut") &&
+              Contains(control, "HandleQueryNestedRuntime") &&
+              Contains(control, "ClassifyNestedRuntimeProfile") &&
+              Contains(control, "InitializeNestedRuntimeProfile"));
     Check(state, "large session cleanup avoids stack temporaries",
           Contains(control, "RtlZeroMemory(session, sizeof(*session));") &&
               !Contains(control, "extension->sessions[index] = {};") &&
@@ -1066,6 +1072,7 @@ void CheckAbiV2Contract(const fs::path& root, TestState& state) {
               !Contains(control, "output->request_id = input->request_id;"));
     Check(state, "nested probe exercises the v2 lease lifecycle",
           Contains(probe, "QueryCapsV2") &&
+              Contains(probe, "QueryNestedRuntime") &&
               Contains(probe, "AcquireSyntheticLease") &&
               Contains(probe, "ReleaseLeaseV2") &&
               Contains(probe, "IOCTL_KNHV_ACQUIRE_LEASE_V2"));
