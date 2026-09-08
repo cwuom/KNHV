@@ -69,6 +69,19 @@ knhv::EptMapping MakeMapping(std::uint64_t guest, std::uint64_t host,
     return mapping;
 }
 
+knhv::VpidLease MakeL2Lease(const knhv::Vmcs02Policy& policy) {
+    knhv::VpidLease lease = {};
+    lease.size = sizeof(lease);
+    lease.version = knhv::kVpidContractVersion;
+    lease.vpid = 7;
+    lease.kind = static_cast<std::uint32_t>(knhv::VpidKind::L2);
+    lease.state = static_cast<std::uint32_t>(knhv::VpidLeaseState::Active);
+    lease.owner_id = 0x55;
+    lease.generation = policy.generation;
+    lease.allocation_sequence = 7;
+    return lease;
+}
+
 void CheckVmcs02Build(TestState& state) {
     knhv::NestedCapabilities capabilities = {};
     knhv::InitializeNestedCapabilities(&capabilities);
@@ -127,6 +140,22 @@ void CheckVmcs02Build(TestState& state) {
                                  &query)
                   .status == static_cast<std::uint32_t>(
                   knhv::EptCompositionStatus::Stale));
+
+    const knhv::VpidLease lease = MakeL2Lease(policy);
+    knhv::Vmcs02VpidBinding vpid_binding = {};
+    Check(state, "VMCS02 VPID binding creates a distinct L0 namespace",
+          knhv::BindVmcs02Vpid(&vmcs12, &lease, &capabilities, &vpid_binding) &&
+              knhv::IsVmcs02VpidBindingValid(&vpid_binding, &capabilities) &&
+              vpid_binding.l1_vpid == vmcs12.vpid &&
+              vpid_binding.l0_vpid == lease.vpid);
+    std::uint32_t mapped_vpid = 0;
+    Check(state, "VMCS02 VPID lookup honors generation and L1 identity",
+          knhv::ResolveVmcs02Vpid(&vpid_binding, &capabilities,
+                                  static_cast<std::uint32_t>(vmcs12.vpid),
+                                  policy.generation, &mapped_vpid) &&
+              mapped_vpid == lease.vpid &&
+              knhv::IsVmcs02VpidBindingCompatible(
+                  &vmcs12, &lease, &vpid_binding, &capabilities));
 }
 
 void CheckVmcs02Failures(TestState& state) {
@@ -236,6 +265,22 @@ void CheckVmcs02InputBoundaries(TestState& state) {
           knhv::BuildVmcs02ModelWithEpt(&vmcs12, &capabilities, &policy,
                                         &alias, &image) ==
               knhv::Vmcs02BuildStatus::GenerationMismatch);
+
+    const knhv::VpidLease lease = MakeL2Lease(policy);
+    knhv::Vmcs02VpidBinding binding = {};
+    Check(state, "VMCS02 VPID binding rejects a shared numeric namespace",
+          knhv::BindVmcs02Vpid(&vmcs12, &lease, &capabilities, &binding));
+    binding.l0_vpid = binding.l1_vpid;
+    Check(state, "VMCS02 VPID validator rejects an aliased L0 identifier",
+          !knhv::IsVmcs02VpidBindingValid(&binding, &capabilities));
+    binding = {};
+    Check(state, "VMCS02 VPID lookup rejects a stale generation",
+          knhv::BindVmcs02Vpid(&vmcs12, &lease, &capabilities, &binding));
+    std::uint32_t mapped_vpid = 0;
+    Check(state, "stale VMCS02 VPID lookup does not publish an identifier",
+          !knhv::ResolveVmcs02Vpid(&binding, &capabilities,
+                                   static_cast<std::uint32_t>(vmcs12.vpid),
+                                   policy.generation + 1U, &mapped_vpid));
 }
 
 }  // namespace

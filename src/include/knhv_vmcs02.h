@@ -2,6 +2,7 @@
 
 #include "knhv_ept.h"
 #include "knhv_nested.h"
+#include "knhv_vpid.h"
 
 namespace knhv {
 
@@ -12,6 +13,7 @@ constexpr u32 kVmcs02EptBindingContractVersion = 1U;
 constexpr u32 kVmcs02EptBindingRequireMemoryTypeMatch = 1U << 0;
 constexpr u32 kVmcs02EptBindingKnownFlagMask =
     kVmcs02EptBindingRequireMemoryTypeMatch;
+constexpr u32 kVmcs02VpidBindingContractVersion = 1U;
 
 enum class Vmcs02BuildStatus : u32 {
     Success = 0,
@@ -114,6 +116,18 @@ struct Vmcs02EptBinding {
     u32 reserved;
 };
 
+struct Vmcs02VpidBinding {
+    u32 size;
+    u32 version;
+    u32 l1_vpid;
+    u32 l0_vpid;
+    u64 owner_id;
+    u64 generation;
+    u64 allocation_sequence;
+    u32 reserved;
+    u32 reserved2;
+};
+
 #pragma pack(pop)
 
 bool ReadVmcs12Model(const NestedVcpu* vcpu, const NestedVmcs12* vmcs,
@@ -139,6 +153,18 @@ EptCompositionResult ResolveVmcs02Ept(
     const EptMapping* ept12_mappings, u32 ept12_count,
     const EptMapping* ept01_mappings, u32 ept01_count,
     const EptCompositionQuery* query);
+bool IsVmcs02VpidBindingValid(const Vmcs02VpidBinding* binding,
+                              const NestedCapabilities* capabilities);
+bool BindVmcs02Vpid(const Vmcs12Model* vmcs12, const VpidLease* lease,
+                    const NestedCapabilities* capabilities,
+                    Vmcs02VpidBinding* binding);
+bool IsVmcs02VpidBindingCompatible(const Vmcs12Model* vmcs12,
+                                   const VpidLease* lease,
+                                   const Vmcs02VpidBinding* binding,
+                                   const NestedCapabilities* capabilities);
+bool ResolveVmcs02Vpid(const Vmcs02VpidBinding* binding,
+                       const NestedCapabilities* capabilities, u32 l1_vpid,
+                       u64 generation, u32* l0_vpid);
 bool IsVmcs02ImageValid(const Vmcs02Image* image,
                         const NestedCapabilities* capabilities,
                         const Vmcs02Policy* policy);
@@ -154,4 +180,6 @@ static_assert(sizeof(knhv::Vmcs02Image) == 176,
               "VMCS02 image ABI changed");
 static_assert(sizeof(knhv::Vmcs02EptBinding) == 40,
               "VMCS02 EPT binding ABI changed");
+static_assert(sizeof(knhv::Vmcs02VpidBinding) == 48,
+              "VMCS02 VPID binding ABI changed");
 #endif

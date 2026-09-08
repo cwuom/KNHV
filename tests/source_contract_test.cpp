@@ -640,6 +640,11 @@ void CheckVmcs02Contract(const fs::path& root, TestState& state) {
               Contains(source, "BuildVmcs02ModelWithEpt") &&
               Contains(source, "ResolveVmcs02Ept") &&
               Contains(test, "separates L1 and composed roots"));
+    Check(state, "VMCS02 exposes a generation-bound VPID namespace",
+          Contains(header, "Vmcs02VpidBinding") &&
+              Contains(source, "BindVmcs02Vpid") &&
+              Contains(source, "ResolveVmcs02Vpid") &&
+              Contains(test, "distinct L0 namespace"));
     Check(state, "VMCS02 model applies allowed masks and fixed CR checks",
           Contains(source, "AdjustControl") &&
               Contains(source, "IsFixedCrValid") &&

@@ -453,6 +453,85 @@ EptCompositionResult ResolveVmcs02Ept(
     return result;
 }
 
+bool IsVmcs02VpidBindingValid(const Vmcs02VpidBinding* binding,
+                              const NestedCapabilities* capabilities) {
+    if (binding == nullptr || !IsCapabilitiesContractValid(capabilities) ||
+        binding->version != kVmcs02VpidBindingContractVersion ||
+        binding->size < sizeof(Vmcs02VpidBinding) ||
+        binding->size > kVmcs02MaxStructSize || binding->l1_vpid == 0 ||
+        binding->l0_vpid == 0 || binding->l1_vpid > kVpidMaximum ||
+        binding->l0_vpid > kVpidMaximum ||
+        binding->l1_vpid > capabilities->vpid_count ||
+        binding->l0_vpid > capabilities->vpid_count ||
+        binding->l1_vpid == binding->l0_vpid || binding->owner_id == 0 ||
+        binding->generation == 0 || binding->allocation_sequence == 0 ||
+        binding->reserved != 0 || binding->reserved2 != 0) {
+        return false;
+    }
+    return true;
+}
+
+bool BindVmcs02Vpid(const Vmcs12Model* vmcs12, const VpidLease* lease,
+                    const NestedCapabilities* capabilities,
+                    Vmcs02VpidBinding* binding) {
+    if (binding == nullptr) return false;
+    *binding = {};
+    if (vmcs12 == nullptr || lease == nullptr ||
+        !IsCapabilitiesContractValid(capabilities) ||
+        !IsVmcs12ModelValid(vmcs12, capabilities) ||
+        !IsVpidLeaseValid(lease) ||
+        lease->kind != static_cast<u32>(VpidKind::L2) ||
+        lease->state != static_cast<u32>(VpidLeaseState::Active) ||
+        (vmcs12->secondary_controls & kNestedSecondaryEnableVpid) == 0 ||
+        vmcs12->vpid == 0 || vmcs12->vpid > capabilities->vpid_count ||
+        lease->vpid > capabilities->vpid_count ||
+        static_cast<u32>(vmcs12->vpid) == lease->vpid ||
+        lease->generation == 0 || lease->owner_id == 0) {
+        return false;
+    }
+    binding->size = sizeof(*binding);
+    binding->version = kVmcs02VpidBindingContractVersion;
+    binding->l1_vpid = static_cast<u32>(vmcs12->vpid);
+    binding->l0_vpid = lease->vpid;
+    binding->owner_id = lease->owner_id;
+    binding->generation = lease->generation;
+    binding->allocation_sequence = lease->allocation_sequence;
+    return IsVmcs02VpidBindingValid(binding, capabilities);
+}
+
+bool IsVmcs02VpidBindingCompatible(const Vmcs12Model* vmcs12,
+                                   const VpidLease* lease,
+                                   const Vmcs02VpidBinding* binding,
+                                   const NestedCapabilities* capabilities) {
+    if (!IsVmcs02VpidBindingValid(binding, capabilities) ||
+        vmcs12 == nullptr || lease == nullptr ||
+        !IsVmcs12ModelValid(vmcs12, capabilities) ||
+        !IsVpidLeaseValid(lease) ||
+        lease->kind != static_cast<u32>(VpidKind::L2) ||
+        lease->state != static_cast<u32>(VpidLeaseState::Active) ||
+        (vmcs12->secondary_controls & kNestedSecondaryEnableVpid) == 0) {
+        return false;
+    }
+    return binding->l1_vpid == static_cast<u32>(vmcs12->vpid) &&
+           binding->l0_vpid == lease->vpid &&
+           binding->owner_id == lease->owner_id &&
+           binding->generation == lease->generation &&
+           binding->allocation_sequence == lease->allocation_sequence;
+}
+
+bool ResolveVmcs02Vpid(const Vmcs02VpidBinding* binding,
+                       const NestedCapabilities* capabilities, u32 l1_vpid,
+                       u64 generation, u32* l0_vpid) {
+    if (l0_vpid == nullptr || binding == nullptr ||
+        !IsVmcs02VpidBindingValid(binding, capabilities) || l1_vpid == 0 ||
+        generation == 0 || generation != binding->generation ||
+        l1_vpid != binding->l1_vpid) {
+        return false;
+    }
+    *l0_vpid = binding->l0_vpid;
+    return true;
+}
+
 bool IsVmcs02ImageValid(const Vmcs02Image* image,
                         const NestedCapabilities* capabilities,
                         const Vmcs02Policy* policy) {
