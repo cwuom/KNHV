@@ -12,6 +12,8 @@ constexpr u32 kErrorVmptrldInvalidAddress = 9U;
 constexpr u32 kErrorVmptrldVmxonPointer = 10U;
 constexpr u32 kErrorVmreadNoCurrent = 12U;
 constexpr u32 kErrorVmwriteNoCurrent = 13U;
+constexpr u32 kErrorUnsupportedVmcsComponent = 12U;
+constexpr u32 kErrorVmwriteReadOnlyVmcsComponent = 13U;
 constexpr u32 kErrorVmlaunchNonclear = 4U;
 constexpr u32 kErrorVmresumeNonlaunched = 5U;
 constexpr u32 kErrorVmEntryInvalidControl = 7U;
@@ -421,9 +423,13 @@ NestedResult EmulateVmwrite(NestedVcpu* vcpu,
     }
     const nested_internal::FieldRule* rule =
         nested_internal::FindFieldRule(instruction.encoding);
-    if (rule == nullptr || rule->writable == 0) {
-        return nested_internal::MakeVmfail(
-            vcpu, HvStatus::VmfailInvalid, kErrorVmwriteNoCurrent, length);
+    if (rule == nullptr) {
+        return nested_internal::MakeVmfailByCurrentVmcs(
+            vcpu, kErrorUnsupportedVmcsComponent, length);
+    }
+    if (rule->writable == 0) {
+        return nested_internal::MakeVmfailByCurrentVmcs(
+            vcpu, kErrorVmwriteReadOnlyVmcsComponent, length);
     }
     u64 value = instruction.source;
     if ((instruction.flags & kInstructionSourceIsMemory) != 0 &&
@@ -435,9 +441,10 @@ NestedResult EmulateVmwrite(NestedVcpu* vcpu,
         return nested_internal::MakeVmfail(
             vcpu, HvStatus::VmfailInvalid, kErrorInvalidOperand, length);
     }
-    if (!WriteNestedVmcsField(vcpu, instruction.encoding, value)) {
-        return nested_internal::MakeVmfail(
-            vcpu, HvStatus::VmfailValid, kErrorVmEntryInvalidControl, length);
+    if (!nested_internal::WriteNestedVmcsFieldRaw(
+            vcpu, instruction.encoding, value)) {
+        return nested_internal::MakeVmfailByCurrentVmcs(
+            vcpu, kErrorUnsupportedVmcsComponent, length);
     }
     nested_internal::ClearVmInstructionError(vcpu);
     return nested_internal::MakeSuccess(NestedAction::ResumeL1, length);

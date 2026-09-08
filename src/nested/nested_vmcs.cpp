@@ -496,6 +496,18 @@ bool WriteNestedVmcsField(NestedVcpu* vcpu, u32 encoding, u64 value) {
     return true;
 }
 
+bool WriteNestedVmcsFieldRaw(NestedVcpu* vcpu, u32 encoding, u64 value) {
+    if (vcpu == nullptr) return false;
+    NestedVmcs12* vmcs = CurrentVmcs(vcpu);
+    const FieldRule* rule = FindFieldRule(encoding);
+    if (vmcs == nullptr || rule == nullptr || rule->writable == 0 ||
+        FieldIndex(rule) >= kNestedVmcsFields) {
+        return false;
+    }
+    WriteStoredField(*vmcs, *rule, value);
+    return true;
+}
+
 void InitializeCapabilitiesInternal(NestedCapabilities* capabilities) {
     if (capabilities == nullptr) return;
     *capabilities = {};

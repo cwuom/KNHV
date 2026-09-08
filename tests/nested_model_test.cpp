@@ -388,6 +388,41 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
               vcpu.current_vmcs_gpa == kVmcsRegionGpa);
     SetEntryState(vcpu);
 
+    instruction = Instruction(knhv::VmxOpcode::Vmwrite);
+    instruction.encoding = knhv::kVmcsFieldPrimaryControls;
+    instruction.source = 1U << 29;
+    result = knhv::DispatchNestedInstruction(&vcpu, &instruction);
+    std::uint64_t raw_primary = 0;
+    Check(state, "VMWRITE stores invalid controls for entry-time validation",
+          result.status == knhv::HvStatus::Success &&
+              knhv::ReadNestedVmcsField(&vcpu,
+                                         knhv::kVmcsFieldPrimaryControls,
+                                         &raw_primary) &&
+              (raw_primary & (1U << 29)) != 0);
+
+    instruction = Instruction(knhv::VmxOpcode::Vmlaunch);
+    result = knhv::DispatchNestedInstruction(&vcpu, &instruction);
+    Check(state, "VMLAUNCH reports invalid controls after VMWRITE",
+          result.status == knhv::HvStatus::VmfailValid &&
+              result.instruction_error == 7 && vcpu.l2_running == 0);
+
+    knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldPrimaryControls,
+                               1U << 31);
+
+    instruction = Instruction(knhv::VmxOpcode::Vmwrite);
+    instruction.encoding = 0x7FFFU;
+    instruction.source = 1;
+    result = knhv::DispatchNestedInstruction(&vcpu, &instruction);
+    Check(state, "VMWRITE reports an unsupported VMCS component",
+          result.status == knhv::HvStatus::VmfailValid &&
+              result.instruction_error == 12);
+
+    instruction.encoding = knhv::kVmcsFieldExitReason;
+    result = knhv::DispatchNestedInstruction(&vcpu, &instruction);
+    Check(state, "VMWRITE reports a read-only VMCS component",
+          result.status == knhv::HvStatus::VmfailValid &&
+              result.instruction_error == 13);
+
     instruction = Instruction(knhv::VmxOpcode::Vmlaunch);
     result = knhv::DispatchNestedInstruction(&vcpu, &instruction);
     Check(state, "VMLAUNCH enters the modeled L2 state",

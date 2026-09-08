@@ -64,6 +64,7 @@ bool IsAdmissionFeatureGranted(const NestedVcpu* vcpu, u64 required_features,
                                u64 required_ept_vpid_caps);
 bool ValidateEntryState(const NestedVcpu* vcpu, const NestedVmcs12& vmcs);
 void SetVmcsReadOnly(NestedVmcs12* vmcs, u32 encoding, u64 value);
+bool WriteNestedVmcsFieldRaw(NestedVcpu* vcpu, u32 encoding, u64 value);
 
 }  // namespace nested_internal
 }  // namespace knhv

@@ -158,7 +158,9 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
     Check(state, "VMCS12 field rules enforce control masks",
           Contains(vmcs, "reserved_zero_mask") &&
               Contains(vmcs, "(requested | allowed0) & allowed1") &&
-              Contains(vmcs, "ValidateEntryState"));
+              Contains(vmcs, "ValidateEntryState") &&
+              Contains(vmcs, "WriteNestedVmcsFieldRaw") &&
+              Contains(nested_model_test, "entry-time validation"));
     Check(state, "nested instruction dispatch separates VMfail and #UD",
           Contains(instructions, "Vmxon") &&
               Contains(instructions, "InjectUndefinedInstruction") &&
