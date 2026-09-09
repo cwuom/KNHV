@@ -129,6 +129,10 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
     WriteHvTrace(vcpu, id, HvTraceEventContractBegin);
     InterlockedExchange(&vcpu->LaunchStage, 1);
     InterlockedExchange(&vcpu->LaunchCheckStage, LaunchCheckEntry);
+    InterlockedExchange(&vcpu->LaunchRejectReason, LaunchRejectNone);
+    vcpu->LaunchRejectReserved = 0;
+    vcpu->LaunchRejectArg0 = 0;
+    vcpu->LaunchRejectArg1 = 0;
     InterlockedExchange(&vcpu->TeardownQuiesced, 0);
     InterlockedExchange(&vcpu->TeardownRequest, 0);
     InterlockedExchange(&vcpu->LastEventSnapshotValid, 0);
@@ -414,6 +418,7 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             }
         }
         bool localPtEnumerated = false;
+        u32 localCpuid7Ebx = 0;
         bool localWaitpkgEnumerated = false;
         bool localCetEnumerated = false;
         bool localCetShadowStackEnumerated = false;
@@ -421,8 +426,9 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
         if (localMaxBasicLeaf >= 7) {
             __cpuidex(localCpuid, 7, 0);
             const u32 localCpuid7MaxSubleaf = static_cast<u32>(localCpuid[0]);
+            localCpuid7Ebx = static_cast<u32>(localCpuid[1]);
             localPtEnumerated =
-                (static_cast<u32>(localCpuid[1]) & CPUID_7_EBX_INTEL_PT) != 0;
+                (localCpuid7Ebx & CPUID_7_EBX_INTEL_PT) != 0;
             localWaitpkgEnumerated =
                 (static_cast<u32>(localCpuid[2]) & CPUID_7_ECX_WAITPKG) != 0;
             localCetShadowStackEnumerated =
@@ -477,8 +483,28 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
         }
         if (localPtEnumerated) {
             u64 localPtControl = 0;
-            if (!ReadMsrSafe(MSR_IA32_RTIT_CTL, &localPtControl) ||
-                (localPtControl & IA32_RTIT_CTL_TRACEEN) != 0) {
+            if (!ReadMsrSafe(MSR_IA32_RTIT_CTL, &localPtControl)) {
+                vcpu->LaunchRejectArg0 = localCpuid7Ebx;
+                vcpu->LaunchRejectArg1 = MSR_IA32_RTIT_CTL;
+                InterlockedExchange(&vcpu->LaunchRejectReason,
+                                    LaunchRejectPtMsrRead);
+                KNHV_VERBOSE_PRINT(
+                    "[KNHV] CPU %u Intel PT contract rejected: "
+                    "IA32_RTIT_CTL read failed cpuid7_ebx=0x%08X\n",
+                    id, localCpuid7Ebx);
+                InterlockedExchange(&vcpu->State, VcpuFailed);
+                return 0;
+            }
+            if ((localPtControl & IA32_RTIT_CTL_TRACEEN) != 0) {
+                vcpu->LaunchRejectArg0 = localPtControl;
+                vcpu->LaunchRejectArg1 = localCpuid7Ebx;
+                InterlockedExchange(&vcpu->LaunchRejectReason,
+                                    LaunchRejectPtTraceActive);
+                KNHV_VERBOSE_PRINT(
+                    "[KNHV] CPU %u Intel PT contract rejected: "
+                    "TraceEn is active rtit_ctl=0x%llX "
+                    "cpuid7_ebx=0x%08X\n",
+                    id, localPtControl, localCpuid7Ebx);
                 InterlockedExchange(&vcpu->State, VcpuFailed);
                 return 0;
             }

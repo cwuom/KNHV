@@ -583,7 +583,9 @@ extern "C" NTSTATUS StartHypervisor() {
                     ReadLaunchCr3Field(&g_VcpuData[i].LaunchCr3Metadata);
                 KNHV_PASSIVE_PRINT(
                     "[KNHV] CPU %u staged launch: status=0x%08X state=%ld "
-                    "stage=%ld check=%ld vmexits=%ld raw_reason=0x%08X "
+                    "stage=%ld check=%ld reject=%ld "
+                    "reject_arg0=0x%llX reject_arg1=0x%llX vmexits=%ld "
+                    "raw_reason=0x%08X "
                     "basic=%u msr=0x%08X msr_value=0x%llX exit_len=%llu "
                     "probe=%ld probe_exits=%ld probe_resumes=%ld "
                     "probe_reason=%ld probe_action=%ld action=%ld "
@@ -591,7 +593,10 @@ extern "C" NTSTATUS StartHypervisor() {
                     "flags=0x%llX instrerr=0x%llX "
                     "cr3_guest=0x%llX cr3_host=0x%llX cr3_meta=0x%llX\n",
                     i, static_cast<ULONG>(waitStatus), state, stage, checkStage,
-                    vmExitCount,
+                    InterlockedCompareExchange(&g_VcpuData[i].LaunchRejectReason,
+                                                0, 0),
+                    g_VcpuData[i].LaunchRejectArg0,
+                    g_VcpuData[i].LaunchRejectArg1, vmExitCount,
                     g_VcpuData[i].LastExitReasonRaw,
                     g_VcpuData[i].LastExitReasonBasic,
                     g_VcpuData[i].LastExitMsrIndex,

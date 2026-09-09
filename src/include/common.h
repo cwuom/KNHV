@@ -566,6 +566,12 @@ struct VcpuContext {
     // This checkpoint identifies the last local contract block reached before
     // a launch failure. It is separate from the lifecycle stage used by stop.
     volatile long LaunchCheckStage;
+    // this reason identifies a rejection that happens before VMXON. The
+    // arguments preserve the local CPUID or MSR evidence for postmortem use
+    volatile long LaunchRejectReason;
+    u32 LaunchRejectReserved;
+    u64 LaunchRejectArg0;
+    u64 LaunchRejectArg1;
     volatile long LastExitReason;
     volatile u32 LastExitReasonRaw;
     volatile u32 LastExitReasonBasic;

@@ -936,6 +936,8 @@ void PrintLaunchResult(u32 processorIndex, const VcpuContext& vcpu) {
         const_cast<volatile LONG*>(&vcpu.LaunchStage), 0, 0);
     const long checkStage = InterlockedCompareExchange(
         const_cast<volatile LONG*>(&vcpu.LaunchCheckStage), 0, 0);
+    const long rejectReason = InterlockedCompareExchange(
+        const_cast<volatile LONG*>(&vcpu.LaunchRejectReason), 0, 0);
     const long vmExitCount = InterlockedCompareExchange(
         const_cast<volatile LONG*>(&vcpu.VmExitCount), 0, 0);
     const long firstExitProbeState = ReadFirstExitProbeState(&vcpu);
@@ -999,10 +1001,12 @@ void PrintLaunchResult(u32 processorIndex, const VcpuContext& vcpu) {
 
     KNHV_PASSIVE_PRINT(
         "[KNHV] CPU %u launch failure: state=%ld stage=%ld check=%ld "
+        "reject=%ld reject_arg0=0x%llX reject_arg1=0x%llX "
         "vmexits=%ld launch_flags=0x%llX raw_reason=0x%08X basic=%u "
         "entry_failure=%u probe=%ld probe_exits=%ld probe_resumes=%ld "
         "probe_reason=%ld probe_action=%ld action=%ld resumes=%ld\n",
-        processorIndex, state, stage, checkStage, vmExitCount,
+        processorIndex, state, stage, checkStage, rejectReason,
+        vcpu.LaunchRejectArg0, vcpu.LaunchRejectArg1, vmExitCount,
         vcpu.LastLaunchFlags, vcpu.LastExitReasonRaw,
         vcpu.LastExitReasonBasic, vcpu.LastExitEntryFailure,
         firstExitProbeState, firstExitProbeExits, firstExitProbeResumes,

@@ -253,6 +253,12 @@ enum LaunchCheckStage : long {
     LaunchCheckException = 0x7FFF,
 };
 
+enum LaunchRejectReason : long {
+    LaunchRejectNone = 0,
+    LaunchRejectPtMsrRead = 1,
+    LaunchRejectPtTraceActive = 2,
+};
+
 enum LaunchLifecycleStage : long {
     LaunchStageNone = 0,
     LaunchStageEntry = 1,
