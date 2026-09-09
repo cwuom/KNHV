@@ -1186,7 +1186,18 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
         ExitReason == VM_EXIT_REASON_RDMSR ||
         ExitReason == VM_EXIT_REASON_WRMSR ||
         ExitReason == VM_EXIT_REASON_CR_ACCESS ||
-        ExitReason == VM_EXIT_REASON_XSETBV;
+        ExitReason == VM_EXIT_REASON_XSETBV ||
+        ExitReason == VM_EXIT_REASON_INVEPT ||
+        ExitReason == VM_EXIT_REASON_INVVPID ||
+        ExitReason == VM_EXIT_REASON_VMCLEAR ||
+        ExitReason == VM_EXIT_REASON_VMLAUNCH ||
+        ExitReason == VM_EXIT_REASON_VMPTRLD ||
+        ExitReason == VM_EXIT_REASON_VMPTRST ||
+        ExitReason == VM_EXIT_REASON_VMREAD ||
+        ExitReason == VM_EXIT_REASON_VMWRITE ||
+        ExitReason == VM_EXIT_REASON_VMRESUME ||
+        ExitReason == VM_EXIT_REASON_VMXOFF ||
+        ExitReason == VM_EXIT_REASON_VMXON;
     if (requiresRipAdvance &&
         (ExitLen == 0 || ExitLen > 15 || !IsCanonical(Ctx->GuestRip))) {
         WriteHvTrace(vcpu, cpuId, HvTraceEventContractFail,
@@ -1254,6 +1265,8 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
         }
 
         case VM_EXIT_REASON_VMCALL: // VMCALL
+            // vmcall remains the native driver hypercall boundary until a
+            // physical VMCS02 path can distinguish L1 and L2 callers.
             AdvanceRip = HandleVmCall(Ctx);
             break;
 
@@ -1284,6 +1297,10 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
 
         case VM_EXIT_REASON_GETSEC:
         case VM_EXIT_REASON_INVD:
+            InjectGuestException(Ctx, 6, false);
+            AdvanceRip = false;
+            break;
+
         case VM_EXIT_REASON_INVEPT:
         case VM_EXIT_REASON_INVVPID:
         case VM_EXIT_REASON_VMCLEAR:
@@ -1295,11 +1312,9 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
         case VM_EXIT_REASON_VMRESUME:
         case VM_EXIT_REASON_VMXOFF:
         case VM_EXIT_REASON_VMXON:
-            // treat these unconditional non-root exits as unsupported
-            // instructions. Inject #UD at the original RIP instead of parking
-            // a processor on an instruction this monitor does not emulate.
-            InjectGuestException(Ctx, 6, false);
-            AdvanceRip = false;
+            AdvanceRip = HandleNativeNestedVmexit(
+                vcpu, Ctx, static_cast<u32>(ExitReason),
+                static_cast<u32>(ExitLen));
             break;
 
         case VM_EXIT_REASON_XSETBV:

@@ -1,6 +1,7 @@
 // public start and stop lifecycle
 
 #include "vmm_internal.h"
+#include "knhv_nested.h"
 
 extern "C" PDRIVER_OBJECT g_HvDriverObject;
 extern "C" NTSTATUS StartHypervisor() {
@@ -200,18 +201,28 @@ extern "C" NTSTATUS StartHypervisor() {
             RtlZeroMemory(g_VcpuData[i].TraceRing,
                           sizeof(HvTraceRecord) * HV_TRACE_RECORDS_PER_CPU);
         }
+        g_VcpuData[i].NestedState =
+            static_cast<knhv::NestedVcpu*>(ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, sizeof(knhv::NestedVcpu), TAG_HV00));
+        if (g_VcpuData[i].NestedState != nullptr) {
+            RtlZeroMemory(g_VcpuData[i].NestedState,
+                          sizeof(knhv::NestedVcpu));
+        }
 
         if (!g_VcpuData[i].VmxOnVirt || !g_VcpuData[i].VmcsVirt ||
             !g_VcpuData[i].MsrBitmapVirt || !g_VcpuData[i].HostStack ||
-            !g_VcpuData[i].VmxHostIdt || !g_VcpuData[i].TraceRing) {
-                KNHV_PASSIVE_PRINT("[KNHV] CPU %u allocation failed: vmxon=%u vmcs=%u "
-                          "msr_bitmap=%u host_stack=%u host_idt=%u trace_ring=%u\n", i,
+            !g_VcpuData[i].VmxHostIdt || !g_VcpuData[i].TraceRing ||
+            !g_VcpuData[i].NestedState) {
+            KNHV_PASSIVE_PRINT("[KNHV] CPU %u allocation failed: vmxon=%u vmcs=%u "
+                          "msr_bitmap=%u host_stack=%u host_idt=%u trace_ring=%u "
+                          "nested_state=%u\n", i,
                           g_VcpuData[i].VmxOnVirt ? 1U : 0U,
                           g_VcpuData[i].VmcsVirt ? 1U : 0U,
                           g_VcpuData[i].MsrBitmapVirt ? 1U : 0U,
                           g_VcpuData[i].HostStack ? 1U : 0U,
                           g_VcpuData[i].VmxHostIdt ? 1U : 0U,
-                          g_VcpuData[i].TraceRing ? 1U : 0U);
+                          g_VcpuData[i].TraceRing ? 1U : 0U,
+                          g_VcpuData[i].NestedState ? 1U : 0U);
                 StopHypervisorInternal(true);
                 ReleaseHvCrashBlob();
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -1138,6 +1149,10 @@ void StopHypervisorInternal(bool startRollback) {
         }
         if (g_VcpuData[i].TraceRing) {
             ExFreePoolWithTag(g_VcpuData[i].TraceRing, TAG_HVTR);
+        }
+        if (g_VcpuData[i].NestedState) {
+            ExFreePoolWithTag(g_VcpuData[i].NestedState, TAG_HV00);
+            g_VcpuData[i].NestedState = nullptr;
         }
     }
     if (g_HvTargetCpuWork) {

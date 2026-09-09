@@ -9,6 +9,10 @@ using u32 = unsigned __int32;
 using u16 = unsigned __int16;
 using u8  = unsigned __int8;
 
+namespace knhv {
+struct NestedVcpu;
+}
+
 // constants
 constexpr u64 HYPERVISOR_MAGIC = 0x13371337;
 constexpr u64 VMCALL_UNLOAD    = 0xDEADBEEF;
@@ -458,6 +462,19 @@ struct VcpuContext {
     // The sample is collected before VMXON and is never used to enable a
     // nested path. It records the physical contract for later VMCS02 work.
     knhv::VmxCapabilitySample NestedCapabilitySample;
+    // management-only nested state is allocated in nonpaged memory and is
+    // initialized after the per-CPU capability sample has been collected
+    knhv::NestedVcpu* NestedState;
+    volatile long NestedStateReady;
+    volatile long NestedExitCount;
+    volatile long NestedEntryBlockedCount;
+    volatile long NestedLastStatus;
+    volatile long NestedLastAction;
+    volatile long NestedLastOpcode;
+    u32 NestedLastInstructionError;
+    u32 NestedReserved;
+    u64 NestedLastRflags;
+    u64 NestedLastOperand;
     u32   RevisionId;
     // Capability profile selected for this logical processor.  The assembly
     // save contract is global, while optional VMX controls are local so

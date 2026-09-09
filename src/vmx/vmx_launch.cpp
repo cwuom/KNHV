@@ -217,6 +217,13 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
     // Collect the physical VMX contract before VMXON. The sample is
     // diagnostic evidence only and cannot change the native launch policy.
     CaptureNestedCapabilitySample(vcpu);
+    ResetNativeNestedVcpu(vcpu);
+    if (!InitializeNativeNestedVcpu(vcpu)) {
+        KNHV_VERBOSE_PRINT(
+            "[KNHV] CPU %u nested management bridge unavailable; "
+            "native VMX baseline remains active\n",
+            id);
+    }
 
     volatile bool vmxActive = false;
     volatile bool cr4Prepared = false;

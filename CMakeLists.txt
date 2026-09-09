@@ -206,6 +206,12 @@ set(SOURCES
         src/vmx/vmx_stop.cpp
         src/vmx/vmx_capability_model.cpp
         src/vmx/nested_capability_probe.cpp
+        src/vmx/nested_vmx_decoder.cpp
+        src/vmx/nested_vmx_bridge.cpp
+        src/nested/nested_vmcs.cpp
+        src/nested/nested_memory.cpp
+        src/nested/nested_instructions.cpp
+        src/ept/ept_model.cpp
         src/nested/nested_runtime.cpp
         src/nested/nested_admission.cpp
         src/asm/vmx_entry.asm
@@ -219,8 +225,10 @@ set(SOURCES
         src/include/vmx.h
         src/include/vmx_contract.h
         src/include/knhv_vmx_capability.h
+        src/include/knhv_nested.h
         src/include/knhv_nested_runtime.h
         src/include/knhv_nested_admission.h
+        src/vmx/nested_vmx_internal.h
 )
 
 # MASM does not always emit include dependencies for Ninja. Keep the shared

@@ -527,6 +527,10 @@ bool IsCanonical(u64 value);
 bool ReadMsrSafe(u32 msr, u64* value);
 bool WriteMsrSafe(u32 msr, u64 value);
 void CaptureNestedCapabilitySample(VcpuContext* vcpu);
+bool InitializeNativeNestedVcpu(VcpuContext* vcpu);
+void ResetNativeNestedVcpu(VcpuContext* vcpu);
+bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
+                              u32 exit_reason, u32 instruction_length);
 void BeginNestedCapabilityObservation();
 void ResetNestedCapabilityObservation();
 bool PublishNestedCapabilityObservation();

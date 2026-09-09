@@ -150,6 +150,28 @@ bool IsNestedAdmissionDecisionValid(const NestedAdmissionDecision* decision) {
            decision->effective_ept_vpid_caps == 0;
 }
 
+bool BuildManagementNestedAdmission(
+    u64 generation, u64 effective_features,
+    u64 effective_ept_vpid_caps, NestedAdmissionDecision* decision) {
+    if (decision == nullptr) return false;
+    InitializeDecision(decision);
+    if (generation == 0 ||
+        !IsKnownFeatures(effective_features) ||
+        !IsKnownEptVpidCaps(effective_ept_vpid_caps) ||
+        (effective_features & kVmxFeatureVmx) == 0) {
+        return false;
+    }
+
+    decision->state = static_cast<u32>(NestedAdmissionState::Admitted);
+    decision->reason = static_cast<u32>(NestedAdmissionReason::None);
+    decision->child_layer = 1;
+    decision->flags = kNestedAdmissionDecisionManagementOnly;
+    decision->generation = generation;
+    decision->effective_features = effective_features;
+    decision->effective_ept_vpid_caps = effective_ept_vpid_caps;
+    return IsNestedAdmissionDecisionValid(decision);
+}
+
 bool IsNestedAdmissionFeatureGranted(
     const NestedAdmissionDecision* decision, u64 required_features,
     u64 required_ept_vpid_caps) {

@@ -129,6 +129,15 @@ bool EnableSyntheticAdmission(knhv::NestedVcpu& vcpu) {
            knhv::IsNestedAdmissionActive(&vcpu);
 }
 
+bool EnableManagementAdmission(knhv::NestedVcpu& vcpu) {
+    knhv::NestedAdmissionDecision decision = {};
+    return knhv::BuildManagementNestedAdmission(
+               1U, knhv::kNestedRuntimeRequiredFeatures,
+               knhv::kNestedRuntimeRequiredEptVpidCaps, &decision) &&
+           knhv::BindNestedAdmission(&vcpu, &decision) &&
+           knhv::IsNestedAdmissionActive(&vcpu);
+}
+
 void CheckProviderSelection(TestState& state) {
     knhv::HvCapabilitySnapshot snapshot = {};
     snapshot.version = knhv::kAbiVersion;
@@ -277,6 +286,29 @@ void CheckInstructionOperandShapes(TestState& state) {
               knhv::ReadNestedVmcsField(&vcpu, knhv::kVmcsFieldGuestRip,
                                          &stored) &&
               stored == source_value);
+
+    knhv::NestedVcpu management_vcpu = {};
+    knhv::InitializeNestedVcpu(&management_vcpu, &capabilities, &callbacks);
+    management_vcpu.vmxe_enabled = 1;
+    const bool management_admitted = EnableManagementAdmission(management_vcpu);
+    const knhv::NestedResult management_vmxon =
+        knhv::DispatchNestedInstruction(&management_vcpu, &vmxon);
+    const knhv::NestedResult management_vmptrld =
+        knhv::DispatchNestedInstruction(&management_vcpu, &vmptrld);
+    auto management_launch_instruction =
+        Instruction(knhv::VmxOpcode::Vmlaunch);
+    const knhv::NestedResult management_launch =
+        knhv::DispatchNestedInstruction(
+            &management_vcpu, &management_launch_instruction);
+    Check(state, "management admission blocks VMLAUNCH before VMCS02",
+          management_admitted &&
+              management_vmxon.status == knhv::HvStatus::Success &&
+              management_vmptrld.status == knhv::HvStatus::Success &&
+              management_launch.status == knhv::HvStatus::NestedUnavailable &&
+              management_launch.action ==
+                  knhv::NestedAction::VirtualUnsupported &&
+              (management_launch.rflags & knhv::kRflagsCarry) != 0 &&
+              management_vcpu.l2_running == 0);
 }
 
 }  // namespace

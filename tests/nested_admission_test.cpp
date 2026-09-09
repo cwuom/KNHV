@@ -206,6 +206,26 @@ void CheckAdmissionFailures(TestState& state) {
                knhv::NestedAdmissionState::Blocked) &&
               decision.reason == static_cast<std::uint32_t>(
                                      knhv::NestedAdmissionReason::DepthInvalid));
+
+    const std::uint64_t management_features =
+        knhv::kNestedRuntimeRequiredFeatures;
+    const std::uint64_t management_caps =
+        knhv::kNestedRuntimeRequiredEptVpidCaps;
+    Check(state, "management admission exposes the observed VMX contract",
+          knhv::BuildManagementNestedAdmission(
+              candidate.generation, management_features, management_caps,
+              &decision) &&
+              knhv::IsNestedAdmissionDecisionValid(&decision) &&
+              (decision.flags &
+               knhv::kNestedAdmissionDecisionManagementOnly) != 0 &&
+              decision.effective_features == management_features &&
+              decision.effective_ept_vpid_caps == management_caps);
+
+    Check(state, "management admission rejects a missing VMX feature",
+          !knhv::BuildManagementNestedAdmission(
+              candidate.generation,
+              management_features & ~knhv::kVmxFeatureVmx, management_caps,
+              &decision));
 }
 
 }  // namespace

@@ -469,6 +469,12 @@ NestedResult EmulateVmEntry(NestedVcpu* vcpu,
         return nested_internal::MakeVmfail(
             vcpu, HvStatus::VmfailValid, kErrorVmresumeNonlaunched, length);
     }
+    if ((vcpu->admission.flags &
+         kNestedAdmissionDecisionManagementOnly) != 0) {
+        return nested_internal::MakeResult(
+            HvStatus::NestedUnavailable, NestedAction::VirtualUnsupported,
+            0U, length, kRflagsCarry, 0);
+    }
     if (vcpu->l2_running != 0 ||
         !nested_internal::ValidateEntryState(vcpu, *vmcs)) {
         return nested_internal::MakeVmfail(

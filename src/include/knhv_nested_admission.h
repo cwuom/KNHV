@@ -18,8 +18,12 @@ constexpr u32 kNestedLayerKnownFlagMask =
 constexpr u32 kNestedAdmissionAllowSynthetic = 1U << 0;
 constexpr u32 kNestedAdmissionKnownFlagMask = kNestedAdmissionAllowSynthetic;
 constexpr u32 kNestedAdmissionDecisionSynthetic = 1U << 0;
+// management-only admission exposes VMX state-management operations while
+// VMCS02 entry is still disabled
+constexpr u32 kNestedAdmissionDecisionManagementOnly = 1U << 1;
 constexpr u32 kNestedAdmissionDecisionKnownFlagMask =
-    kNestedAdmissionDecisionSynthetic;
+    kNestedAdmissionDecisionSynthetic |
+    kNestedAdmissionDecisionManagementOnly;
 
 enum class NestedAdmissionState : u32 {
     Invalid = 0,
@@ -95,6 +99,12 @@ bool BuildNestedLayerOfferFromProfile(const NestedRuntimeProfile* profile,
 // this marks a software-only laboratory path and cannot grant hardware VMX
 bool BuildSyntheticNestedAdmission(u64 generation,
                                    NestedAdmissionDecision* decision);
+
+// this grants only the VMX management subset; VMLAUNCH and VMRESUME remain
+// blocked until a physical VMCS02 engine is bound to the vCPU
+bool BuildManagementNestedAdmission(u64 generation, u64 effective_features,
+                                    u64 effective_ept_vpid_caps,
+                                    NestedAdmissionDecision* decision);
 
 NestedAdmissionState EvaluateNestedAdmission(
     const NestedLayerOffer* offer, const NestedAdmissionRequest* request,
