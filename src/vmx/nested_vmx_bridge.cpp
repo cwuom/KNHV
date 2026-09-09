@@ -346,6 +346,14 @@ bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
     constexpr u64 kVmStatusFlags = knhv::kRflagsCarry | knhv::kRflagsZero;
     context->Rflags = (context->Rflags & ~kVmStatusFlags) |
                       (result.rflags & kVmStatusFlags);
+    if (!VmWriteChecked(GUEST_RFLAGS, context->Rflags)) {
+        // VMX status flags are architectural guest state.  Returning with
+        // only the software frame updated would let L1 observe stale CF/ZF
+        // and retry the same transition indefinitely.
+        context->AbortVm = 0;
+        context->HaltVm = 1;
+        return false;
+    }
     vcpu->NestedLastRflags = result.rflags;
     vcpu->LastVmInstructionError = result.instruction_error;
     return true;

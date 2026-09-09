@@ -143,6 +143,8 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
     const std::string vmcs = Source(root, "src/nested/nested_vmcs.cpp", state);
     const std::string instructions =
         Source(root, "src/nested/nested_instructions.cpp", state);
+    const std::string native_bridge =
+        Source(root, "src/vmx/nested_vmx_bridge.cpp", state);
     const std::string boot = Source(root, "src/boot/boot_contract.cpp", state);
     const std::string control =
         Source(root, "src/control/control_device.cpp", state);
@@ -183,6 +185,10 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               Contains(instructions, "kVmxFeatureInvept") &&
               Contains(instructions, "kNestedInvvpidAllContexts") &&
               Contains(nested_model_test, "masks EPT invalidation"));
+    Check(state, "native nested bridge publishes VMX status flags",
+          Contains(native_bridge, "VmWriteChecked(GUEST_RFLAGS,") &&
+              Contains(native_bridge, "context->Rflags") &&
+              Contains(native_bridge, "context->HaltVm = 1"));
     Check(state, "nested EPT paths validate the complete EPTP encoding",
           Contains(instructions, "DecodeEptPointer") &&
               Contains(vmcs, "IsEptPointerValid") &&
