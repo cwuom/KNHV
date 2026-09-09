@@ -292,7 +292,11 @@ bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
     }
     knhv::NestedResult result = knhv::DispatchNestedInstruction(
         vcpu->NestedState, &decoded.model);
-    RecordNestedResult(vcpu, decoded, result);
+    const bool management_entry_blocked =
+        (decoded.model.opcode == knhv::VmxOpcode::Vmlaunch ||
+         decoded.model.opcode == knhv::VmxOpcode::Vmresume) &&
+        (vcpu->NestedState->admission.flags &
+         knhv::kNestedAdmissionDecisionManagementOnly) != 0;
 
     if (result.action == knhv::NestedAction::EnterL2) {
         // the management bridge deliberately has no VMCS02 transition yet
@@ -307,7 +311,26 @@ bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
                             static_cast<LONG>(result.action));
     }
 
+    if (!management_entry_blocked &&
+        (result.status == knhv::HvStatus::NestedUnavailable ||
+         result.status == knhv::HvStatus::VirtualUnsupported ||
+         result.status == knhv::HvStatus::CapabilityMismatch)) {
+        // an unsupported management operation must not look like a successful
+        // instruction merely because the software model has no hardware path
+        result.status = knhv::HvStatus::NestedUnavailable;
+        result.action = knhv::NestedAction::VirtualUnsupported;
+        result.instruction_error = 0;
+        result.rflags = knhv::kRflagsCarry;
+    }
+
+    RecordNestedResult(vcpu, decoded, result);
+
     if (result.action == knhv::NestedAction::InjectUndefinedInstruction) {
+        return InjectUndefinedOrAbort(context, instruction_length);
+    }
+    if (result.status == knhv::HvStatus::InvalidParameter ||
+        result.status == knhv::HvStatus::Busy ||
+        result.status == knhv::HvStatus::ArchUnsupported) {
         return InjectUndefinedOrAbort(context, instruction_length);
     }
     if (result.action == knhv::NestedAction::QuarantineSession) {
