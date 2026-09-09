@@ -311,6 +311,64 @@ void CheckInstructionOperandShapes(TestState& state) {
               management_vcpu.l2_running == 0);
 }
 
+void CheckExpandedVmcsFieldCoverage(TestState& state) {
+    TestMemory memory;
+    InitializeVmxOperands(memory, kVmxonRegionGpa, kVmcsRegionGpa);
+    knhv::NestedMemory callbacks = {};
+    callbacks.context = &memory;
+    callbacks.translate = Translate;
+    callbacks.read = Read;
+    callbacks.write = Write;
+    knhv::NestedCapabilities capabilities = {};
+    knhv::InitializeNestedCapabilities(&capabilities);
+    knhv::NestedVcpu vcpu = {};
+    knhv::InitializeNestedVcpu(&vcpu, &capabilities, &callbacks);
+    const bool admitted = EnableSyntheticAdmission(vcpu);
+    vcpu.vmxe_enabled = 1;
+
+    auto vmxon = Instruction(knhv::VmxOpcode::Vmxon);
+    vmxon.linear_operand = kVmxonOperandLinear;
+    auto vmptrld = Instruction(knhv::VmxOpcode::Vmptrld);
+    vmptrld.linear_operand = kVmcsOperandLinear;
+    const auto vmxon_result =
+        knhv::DispatchNestedInstruction(&vcpu, &vmxon);
+    const auto vmptrld_result =
+        knhv::DispatchNestedInstruction(&vcpu, &vmptrld);
+
+    const bool selectors =
+        knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldGuestCsSelector,
+                                   0x10) &&
+        knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldHostCsSelector,
+                                   0x08);
+    const bool controls =
+        knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldVmentryIntrInfo,
+                                   0x80000000U) &&
+        knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldTscOffset,
+                                   0x123456789ULL);
+    const bool segment_state =
+        knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldGuestFsBase,
+                                   0x100000ULL) &&
+        knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldHostGsBase,
+                                   0x200000ULL);
+    std::uint64_t stored = 0;
+    const bool readback =
+        knhv::ReadNestedVmcsField(&vcpu, knhv::kVmcsFieldGuestFsBase,
+                                  &stored) &&
+        stored == 0x100000ULL;
+    const bool readonly_rejected =
+        !knhv::WriteNestedVmcsField(&vcpu,
+                                    knhv::kVmcsFieldGuestLinearAddress, 1);
+    const bool selector_width_rejected =
+        !knhv::WriteNestedVmcsField(&vcpu, knhv::kVmcsFieldGuestCsSelector,
+                                    0x10000ULL);
+    Check(state, "VMCS12 covers selector, MSR, segment, and control fields",
+          admitted && vmxon_result.status == knhv::HvStatus::Success &&
+              vmptrld_result.status == knhv::HvStatus::Success && selectors &&
+              controls && segment_state && readback);
+    Check(state, "VMCS12 preserves read-only and width validation",
+          readonly_rejected && selector_width_rejected);
+}
+
 }  // namespace
 
 void RunNestedModelContract(const fs::path& root, TestState& state) {
@@ -318,6 +376,7 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
     CheckProviderSelection(state);
     CheckBootContract(state);
     CheckInstructionOperandShapes(state);
+    CheckExpandedVmcsFieldCoverage(state);
 
     TestMemory memory;
     InitializeVmxOperands(memory, kVmxonRegionGpa, kVmcsRegionGpa);

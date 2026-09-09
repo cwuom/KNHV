@@ -7,7 +7,11 @@ namespace knhv {
 
 constexpr u32 kNestedModelVersion = 1U;
 constexpr u32 kNestedVmcsSlots = 16U;
-constexpr u32 kNestedVmcsFields = 96U;
+// Keep the software VMCS12 store large enough for the complete architectural
+// field encoding space used by current Intel VMX guests.  The store is
+// internal state; the versioned IOCTLs expose individual fields instead of
+// this array, so extending it does not change the wire ABI.
+constexpr u32 kNestedVmcsFields = 192U;
 constexpr u32 kNestedPageSize = 4096U;
 constexpr u32 kNestedVmxRevisionMask = 0x7FFFFFFFU;
 
@@ -230,6 +234,133 @@ constexpr u32 kVmcsFieldHostCr3 = 0x6C02U;
 constexpr u32 kVmcsFieldHostCr4 = 0x6C04U;
 constexpr u32 kVmcsFieldHostRsp = 0x6C14U;
 constexpr u32 kVmcsFieldHostRip = 0x6C16U;
+
+// 16-bit guest and host state
+constexpr u32 kVmcsFieldGuestEsSelector = 0x0800U;
+constexpr u32 kVmcsFieldGuestCsSelector = 0x0802U;
+constexpr u32 kVmcsFieldGuestSsSelector = 0x0804U;
+constexpr u32 kVmcsFieldGuestDsSelector = 0x0806U;
+constexpr u32 kVmcsFieldGuestFsSelector = 0x0808U;
+constexpr u32 kVmcsFieldGuestGsSelector = 0x080AU;
+constexpr u32 kVmcsFieldGuestLdtrSelector = 0x080CU;
+constexpr u32 kVmcsFieldGuestTrSelector = 0x080EU;
+constexpr u32 kVmcsFieldHostEsSelector = 0x0C00U;
+constexpr u32 kVmcsFieldHostCsSelector = 0x0C02U;
+constexpr u32 kVmcsFieldHostSsSelector = 0x0C04U;
+constexpr u32 kVmcsFieldHostDsSelector = 0x0C06U;
+constexpr u32 kVmcsFieldHostFsSelector = 0x0C08U;
+constexpr u32 kVmcsFieldHostGsSelector = 0x0C0AU;
+constexpr u32 kVmcsFieldHostTrSelector = 0x0C0CU;
+
+// 64-bit control, guest, and host state
+constexpr u32 kVmcsFieldVmexitMsrStoreAddress = 0x2006U;
+constexpr u32 kVmcsFieldVmexitMsrLoadAddress = 0x2008U;
+constexpr u32 kVmcsFieldVmentryMsrLoadAddress = 0x200AU;
+constexpr u32 kVmcsFieldExecutiveVmcsPointer = 0x200CU;
+constexpr u32 kVmcsFieldTscOffset = 0x2010U;
+constexpr u32 kVmcsFieldVirtualApicAddress = 0x2012U;
+constexpr u32 kVmcsFieldApicAccessAddress = 0x2014U;
+constexpr u32 kVmcsFieldEptpListAddress = 0x2024U;
+constexpr u32 kVmcsFieldVmreadBitmapAddress = 0x2026U;
+constexpr u32 kVmcsFieldVmwriteBitmapAddress = 0x2028U;
+constexpr u32 kVmcsFieldXssExitingBitmap = 0x202CU;
+constexpr u32 kVmcsFieldTscMultiplier = 0x2032U;
+constexpr u32 kVmcsFieldTertiaryControls = 0x2034U;
+constexpr u32 kVmcsFieldGuestVmcsLinkPointer = 0x2800U;
+constexpr u32 kVmcsFieldGuestDebugctl = 0x2802U;
+constexpr u32 kVmcsFieldGuestPat = 0x2804U;
+constexpr u32 kVmcsFieldGuestEfer = 0x2806U;
+constexpr u32 kVmcsFieldGuestPerfGlobalCtrl = 0x2808U;
+constexpr u32 kVmcsFieldGuestPdptr0 = 0x280AU;
+constexpr u32 kVmcsFieldGuestPdptr1 = 0x280CU;
+constexpr u32 kVmcsFieldGuestPdptr2 = 0x280EU;
+constexpr u32 kVmcsFieldGuestPdptr3 = 0x2810U;
+constexpr u32 kVmcsFieldHostPat = 0x2C00U;
+constexpr u32 kVmcsFieldHostEfer = 0x2C02U;
+constexpr u32 kVmcsFieldHostPerfGlobalCtrl = 0x2C04U;
+
+// 32-bit control, read-only, guest, and host state
+constexpr u32 kVmcsFieldPageFaultErrorCodeMask = 0x4006U;
+constexpr u32 kVmcsFieldPageFaultErrorCodeMatch = 0x4008U;
+constexpr u32 kVmcsFieldCr3TargetCount = 0x400AU;
+constexpr u32 kVmcsFieldExitMsrStoreCount = 0x400EU;
+constexpr u32 kVmcsFieldExitMsrLoadCount = 0x4010U;
+constexpr u32 kVmcsFieldVmentryMsrLoadCount = 0x4014U;
+constexpr u32 kVmcsFieldVmentryIntrInfo = 0x4016U;
+constexpr u32 kVmcsFieldVmentryExceptionErrorCode = 0x4018U;
+constexpr u32 kVmcsFieldVmentryInstructionLength = 0x401AU;
+constexpr u32 kVmcsFieldTprThreshold = 0x401CU;
+constexpr u32 kVmcsFieldVmExitIntrInfo = 0x4404U;
+constexpr u32 kVmcsFieldVmExitIntrErrorCode = 0x4406U;
+constexpr u32 kVmcsFieldVmExitIdtVectoringInfo = 0x4408U;
+constexpr u32 kVmcsFieldVmExitIdtVectoringErrorCode = 0x440AU;
+constexpr u32 kVmcsFieldVmExitInstructionLength = 0x440CU;
+constexpr u32 kVmcsFieldVmExitInstructionInfo = 0x440EU;
+constexpr u32 kVmcsFieldGuestEsLimit = 0x4800U;
+constexpr u32 kVmcsFieldGuestCsLimit = 0x4802U;
+constexpr u32 kVmcsFieldGuestSsLimit = 0x4804U;
+constexpr u32 kVmcsFieldGuestDsLimit = 0x4806U;
+constexpr u32 kVmcsFieldGuestFsLimit = 0x4808U;
+constexpr u32 kVmcsFieldGuestGsLimit = 0x480AU;
+constexpr u32 kVmcsFieldGuestLdtrLimit = 0x480CU;
+constexpr u32 kVmcsFieldGuestTrLimit = 0x480EU;
+constexpr u32 kVmcsFieldGuestGdtrLimit = 0x4810U;
+constexpr u32 kVmcsFieldGuestIdtrLimit = 0x4812U;
+constexpr u32 kVmcsFieldGuestEsArBytes = 0x4814U;
+constexpr u32 kVmcsFieldGuestCsArBytes = 0x4816U;
+constexpr u32 kVmcsFieldGuestSsArBytes = 0x4818U;
+constexpr u32 kVmcsFieldGuestDsArBytes = 0x481AU;
+constexpr u32 kVmcsFieldGuestFsArBytes = 0x481CU;
+constexpr u32 kVmcsFieldGuestGsArBytes = 0x481EU;
+constexpr u32 kVmcsFieldGuestLdtrArBytes = 0x4820U;
+constexpr u32 kVmcsFieldGuestTrArBytes = 0x4822U;
+constexpr u32 kVmcsFieldGuestInterruptibilityInfo = 0x4824U;
+constexpr u32 kVmcsFieldGuestActivityState = 0x4826U;
+constexpr u32 kVmcsFieldGuestSmBase = 0x4828U;
+constexpr u32 kVmcsFieldGuestSysenterCs = 0x482AU;
+constexpr u32 kVmcsFieldHostSysenterCs = 0x4C00U;
+
+// Natural-width control and exit information
+constexpr u32 kVmcsFieldCr0GuestHostMask = 0x6000U;
+constexpr u32 kVmcsFieldCr4GuestHostMask = 0x6002U;
+constexpr u32 kVmcsFieldCr0ReadShadow = 0x6004U;
+constexpr u32 kVmcsFieldCr4ReadShadow = 0x6006U;
+constexpr u32 kVmcsFieldCr3TargetValue0 = 0x6008U;
+constexpr u32 kVmcsFieldCr3TargetValue1 = 0x600AU;
+constexpr u32 kVmcsFieldCr3TargetValue2 = 0x600CU;
+constexpr u32 kVmcsFieldCr3TargetValue3 = 0x600EU;
+constexpr u32 kVmcsFieldIoRcx = 0x6402U;
+constexpr u32 kVmcsFieldIoRsi = 0x6404U;
+constexpr u32 kVmcsFieldIoRdi = 0x6406U;
+constexpr u32 kVmcsFieldIoRip = 0x6408U;
+constexpr u32 kVmcsFieldGuestLinearAddress = 0x640AU;
+constexpr u32 kVmcsFieldGuestEsBase = 0x6806U;
+constexpr u32 kVmcsFieldGuestCsBase = 0x6808U;
+constexpr u32 kVmcsFieldGuestSsBase = 0x680AU;
+constexpr u32 kVmcsFieldGuestDsBase = 0x680CU;
+constexpr u32 kVmcsFieldGuestFsBase = 0x680EU;
+constexpr u32 kVmcsFieldGuestGsBase = 0x6810U;
+constexpr u32 kVmcsFieldGuestLdtrBase = 0x6812U;
+constexpr u32 kVmcsFieldGuestTrBase = 0x6814U;
+constexpr u32 kVmcsFieldGuestGdtrBase = 0x6816U;
+constexpr u32 kVmcsFieldGuestIdtrBase = 0x6818U;
+constexpr u32 kVmcsFieldGuestDr7 = 0x681AU;
+constexpr u32 kVmcsFieldGuestPendingDebugExceptions = 0x6822U;
+constexpr u32 kVmcsFieldGuestSysenterEsp = 0x6824U;
+constexpr u32 kVmcsFieldGuestSysenterEip = 0x6826U;
+constexpr u32 kVmcsFieldGuestSCet = 0x6828U;
+constexpr u32 kVmcsFieldGuestSsp = 0x682AU;
+constexpr u32 kVmcsFieldGuestInterruptSspTable = 0x682CU;
+constexpr u32 kVmcsFieldHostFsBase = 0x6C06U;
+constexpr u32 kVmcsFieldHostGsBase = 0x6C08U;
+constexpr u32 kVmcsFieldHostTrBase = 0x6C0AU;
+constexpr u32 kVmcsFieldHostGdtrBase = 0x6C0CU;
+constexpr u32 kVmcsFieldHostIdtrBase = 0x6C0EU;
+constexpr u32 kVmcsFieldHostSysenterEsp = 0x6C10U;
+constexpr u32 kVmcsFieldHostSysenterEip = 0x6C12U;
+constexpr u32 kVmcsFieldHostSCet = 0x6C18U;
+constexpr u32 kVmcsFieldHostSsp = 0x6C1AU;
+constexpr u32 kVmcsFieldHostInterruptSspTable = 0x6C1CU;
 
 void InitializeNestedCapabilities(NestedCapabilities* capabilities);
 void InitializeNestedVcpu(NestedVcpu* vcpu,
