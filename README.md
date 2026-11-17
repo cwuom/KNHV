@@ -43,6 +43,18 @@ compatibility.
 - no physical BootL0 handoff, EPT/VMCS02 acceleration, device passthrough, or
   production support
 
+## 🧩 嵌套硬化状态
+
+本轮实施已修正管理类 VMX 的状态、错误码和 flags，将原生解码改为
+使用 VM-exit metadata，并新增可携带 fault 的 guest 页表检查、EPT12
+快照检查、精确 Q48 TSC 算术和唯一 CPU ACK 集合。基础模块的
+host-only 测试不证明真实嵌套执行或第三方驱动兼容。
+
+Native 入口仍保留 management-only 门禁。物理 VMCS02、EPT02 缓存与
+失效、完整状态传输和时钟事件接入尚未完成；尚无 HyperDbg 共存、
+性能损失不超过 10% 或商用放行证据。本地执行范围及日志记录在
+`.report/nested/11-execution-progress.md`，按仓库惯例不纳入 Git。
+
 ## Repository layout
 
 | Path | Responsibility |
