@@ -11,6 +11,7 @@ constexpr knhv::u64 kNx = 1ULL << 63;
 constexpr knhv::u64 kWp = 1ULL << 16;
 constexpr knhv::u64 kSmep = 1ULL << 20;
 constexpr knhv::u64 kSmap = 1ULL << 21;
+constexpr knhv::u64 kCet = 1ULL << 23;
 constexpr knhv::u64 kAc = 1ULL << 18;
 using Outcome = knhv::GuestMemoryOutcome;
 using Access = knhv::GuestAccess;
@@ -338,12 +339,12 @@ void CheckCanonicalAndInvalid(TestState& state) {
           result.outcome == Outcome::Success);
     space = Space();
     const knhv::u64 unsupported_cr4[] = {
-        1ULL << 22, 1ULL << 23, 1ULL << 24, 1ULL << 27, 1ULL << 28};
+        1ULL << 22, 1ULL << 24, 1ULL << 27, 1ULL << 28};
     for (const auto bit : unsupported_cr4) {
         const auto reads = memory.reads;
         space.cr4 = (1ULL << 5) | bit;
         result = knhv::ReadGuestMemory(space, backing, 0x123, &value, 1);
-        Check(state, "guest memory refuses PKU CET PKS LASS LAM before walk",
+        Check(state, "guest memory refuses PKU PKS LASS LAM before walk",
               result.outcome == Outcome::Unsupported && memory.reads == reads);
     }
     space = Space();
@@ -384,6 +385,51 @@ void CheckCanonicalAndInvalid(TestState& state) {
         Access::Read, Segment::Data, nullptr);
     Check(state, "guest memory rejects null translation outputs",
           result.outcome == Outcome::L0Failure);
+}
+
+void CheckCetInspection(TestState& state) {
+    Memory memory;
+    Tables(memory);
+    auto space = Space();
+    space.cr4 = 0xB52EF8;
+    const auto backing = Backing(memory);
+    knhv::u8 value = 0;
+    const auto read = [&] {
+        return knhv::ReadGuestMemory(space, backing, 0x123, &value, 1);
+    };
+    memory.bytes[0x8123] = 0xA1;
+    Put(memory, 0x4000, 0x8003);
+    Check(state, "CET inspection reads ordinary supervisor data",
+          (space.cr4 & kCet) != 0 && read().outcome == Outcome::Success &&
+              value == 0xA1);
+    Put(memory, 0x4000, 0x8041);
+    value = 0;
+    Check(state, "CET inspection reads shadow-stack pages as ordinary data",
+          read().outcome == Outcome::Success && value == 0xA1);
+    Put(memory, 0x4000, 0x8045);
+    Check(state, "CET inspection still enforces SMAP",
+          Fault(read(), 14, 1, 0x123));
+    space.rflags |= kAc;
+    Check(state, "CET inspection honors AC for explicit reads under SMAP",
+          read().outcome == Outcome::Success);
+
+    const auto reads = memory.reads;
+    Check(state, "CET instruction fetch stays outside inspection",
+          knhv::ReadGuestMemory(space, backing, 0x123, &value, 1,
+                                Access::Execute).outcome == Outcome::Unsupported);
+    space.policy = knhv::GuestAccessPolicy::SoftwareTransferWithoutAd;
+    Check(state, "CET software transfer cannot read or write",
+          read().outcome == Outcome::Unsupported &&
+              knhv::WriteGuestMemory(space, backing, 0x123, &value, 1).outcome ==
+                  Outcome::Unsupported);
+    space.policy = knhv::GuestAccessPolicy::InspectOnly;
+    space.cr4 |= 1ULL << 22;
+    Check(state, "CET inspection still refuses PKU",
+          read().outcome == Outcome::Unsupported);
+    space.cr4 &= ~(1ULL << 22);
+    space.cr0 &= ~kWp;
+    Check(state, "CET inspection rejects snapshots without WP",
+          read().outcome == Outcome::Unsupported && memory.reads == reads);
 }
 
 void CheckProfileBoundaries(TestState& state) {
@@ -471,6 +517,7 @@ void RunGuestMemoryWalkContract(TestState& state) {
     CheckPermissions(state);
     CheckLargePagesAndReserved(state);
     CheckCanonicalAndInvalid(state);
+    CheckCetInspection(state);
     CheckProfileBoundaries(state);
 }
 

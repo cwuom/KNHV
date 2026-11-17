@@ -17,6 +17,7 @@ enum class GuestOperandSegment : u32 { Data, Stack };
 // neither profile updates paging A/D bits or provides CPU-equivalent access
 // callers must supply a stable address-space snapshot and owned GPA backing
 // data accesses represent explicit operands, not implicit descriptor accesses
+// with CET enabled, InspectOnly supports ordinary explicit reads only
 enum class GuestAccessPolicy : u32 {
     InspectOnly,
     SoftwareTransferWithoutAd,

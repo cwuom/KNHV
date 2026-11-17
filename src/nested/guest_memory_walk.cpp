@@ -10,8 +10,9 @@ constexpr u64 kCr4Pae = 1ULL << 5;
 constexpr u64 kCr4La57 = 1ULL << 12;
 constexpr u64 kCr4Smep = 1ULL << 20;
 constexpr u64 kCr4Smap = 1ULL << 21;
-constexpr u64 kUnsupportedCr4 = (1ULL << 22) | (1ULL << 23) |
-    (1ULL << 24) | (1ULL << 27) | (1ULL << 28);
+constexpr u64 kCr4Cet = 1ULL << 23;
+constexpr u64 kUnsupportedCr4 = (1ULL << 22) | (1ULL << 24) |
+    (1ULL << 27) | (1ULL << 28);
 constexpr u64 kCr3Lam = (1ULL << 61) | (1ULL << 62);
 constexpr u64 kEferLme = 1ULL << 8;
 constexpr u64 kEferLma = 1ULL << 10;
@@ -83,9 +84,15 @@ GuestMemoryResult Validate(const GuestAddressSpace& space,
          space.policy != GuestAccessPolicy::SoftwareTransferWithoutAd)) {
         return Result(GuestMemoryOutcome::L0Failure);
     }
+    // ordinary read inspection uses the existing paging checks even with CET
+    // shadow-stack access and CET-aware software transfers need a separate model
+    const bool unsupported_cet = (space.cr4 & kCr4Cet) != 0 &&
+        (space.policy != GuestAccessPolicy::InspectOnly ||
+         access != GuestAccess::Read || (space.cr0 & kCr0Wp) == 0);
     if ((space.cr0 & (kCr0Pe | kCr0Pg)) != (kCr0Pe | kCr0Pg) ||
         (space.cr4 & kCr4Pae) == 0 ||
         (space.efer & (kEferLme | kEferLma)) != (kEferLme | kEferLma) ||
+        unsupported_cet ||
         (space.cr4 & kUnsupportedCr4) != 0 ||
         (space.cr3 & kCr3Lam) != 0 ||
         ((space.cr4 & kCr4La57) != 0 && !space.supports_la57)) {
