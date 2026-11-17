@@ -27,6 +27,7 @@ int wmain(int argc, wchar_t** argv) {
     RunEptTimeModelContract(state);
     RunEptCpuAckContract(state);
     RunEpt12WalkContract(state);
+    RunNestedTscModelContract(state);
     RunVmcs02ModelContract(state);
     RunVmcsShadowModelContract(state);
     RunIommuModelContract(state);

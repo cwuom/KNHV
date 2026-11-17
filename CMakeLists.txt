@@ -343,6 +343,7 @@ set(KNHV_NESTED_MODEL_SOURCES
         src/ept/ept_cpu_ack.cpp
         src/ept/ept12_walk.cpp
         src/time/time_contract.cpp
+        src/time/nested_tsc.cpp
         src/nested/vmcs02_model.cpp
         src/nested/vmcs_shadow_model.cpp
         src/iommu/iommu_model.cpp
@@ -486,6 +487,7 @@ if(KNHV_BUILD_TESTS)
             tests/ept_time_model_test.cpp
             tests/ept_cpu_ack_test.cpp
             tests/ept12_walk_test.cpp
+            tests/nested_tsc_model_test.cpp
             tests/vmcs02_model_test.cpp
             tests/vmcs_shadow_model_test.cpp
             tests/iommu_model_test.cpp
@@ -519,6 +521,7 @@ if(KNHV_BUILD_TESTS)
             src/ept/ept_cpu_ack.cpp
             src/ept/ept12_walk.cpp
             src/time/time_contract.cpp
+            src/time/nested_tsc.cpp
             src/nested/vmcs02_model.cpp
             src/nested/vmcs_shadow_model.cpp
             src/iommu/iommu_model.cpp
