@@ -207,6 +207,7 @@ set(SOURCES
         src/vmx/vmx_capability_model.cpp
         src/vmx/nested_capability_probe.cpp
         src/vmx/nested_vmx_decoder.cpp
+        src/vmx/vmx_decode_model.cpp
         src/vmx/nested_vmx_bridge.cpp
         src/nested/nested_vmcs.cpp
         src/nested/vmx_arch_rules.cpp
@@ -351,6 +352,7 @@ set(KNHV_NESTED_MODEL_SOURCES
         src/vmx/cpu_policy_model.cpp
         src/vmx/cpu_matrix_model.cpp
         src/vmx/vmx_capability_model.cpp
+        src/vmx/vmx_decode_model.cpp
         src/nested/nested_runtime.cpp
         src/nested/nested_admission.cpp
         src/vmx/vpid_model.cpp
@@ -471,6 +473,7 @@ if(KNHV_BUILD_TESTS)
             tests/source_contract_test.cpp
             tests/runtime_contract_test.cpp
             tests/nested_model_test.cpp
+            tests/vmx_decode_model_test.cpp
             tests/guest_memory_walk_test.cpp
             tests/vmx_arch_semantics_test.cpp
             tests/nested_admission_test.cpp
@@ -529,6 +532,7 @@ if(KNHV_BUILD_TESTS)
             src/vmx/cpu_policy_model.cpp
             src/vmx/cpu_matrix_model.cpp
             src/vmx/vmx_capability_model.cpp
+            src/vmx/vmx_decode_model.cpp
             src/nested/nested_runtime.cpp
             src/nested/nested_admission.cpp
             src/vmx/vpid_model.cpp

@@ -314,6 +314,12 @@ bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
     knhv_native::DecodedInstruction decoded = {};
     if (!knhv_native::DecodeInstruction(context, instruction_length,
                                         exit_reason, &decoded)) {
+        if (decoded.metadata_read_failed) {
+            // a failed physical VMREAD is an L0 failure, not a guest fault
+            context->AbortVm = 0;
+            context->HaltVm = 1;
+            return false;
+        }
         return InjectUndefinedOrAbort(context, instruction_length);
     }
     knhv::NestedResult result = knhv::DispatchNestedInstruction(

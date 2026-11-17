@@ -35,6 +35,7 @@ int wmain(int argc, wchar_t** argv) {
     RunCpuPolicyModelContract(state);
     RunCpuMatrixModelContract(state);
     RunVmxCapabilityModelContract(state);
+    RunVmxDecodeModelContract(state);
     RunVpidModelContract(state);
     RunWhpModelContract(state);
     RunInterruptModelContract(state);

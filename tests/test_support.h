@@ -70,6 +70,7 @@ void RunExitModelContract(TestState& state);
 void RunCpuPolicyModelContract(TestState& state);
 void RunCpuMatrixModelContract(TestState& state);
 void RunVmxCapabilityModelContract(TestState& state);
+void RunVmxDecodeModelContract(TestState& state);
 void RunVpidModelContract(TestState& state);
 void RunWhpModelContract(TestState& state);
 void RunInterruptModelContract(TestState& state);
