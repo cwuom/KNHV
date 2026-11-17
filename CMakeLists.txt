@@ -211,6 +211,7 @@ set(SOURCES
         src/nested/nested_vmcs.cpp
         src/nested/vmx_arch_rules.cpp
         src/nested/nested_memory.cpp
+        src/nested/guest_memory_walk.cpp
         src/nested/nested_instructions.cpp
         src/ept/ept_model.cpp
         src/nested/nested_runtime.cpp
@@ -353,6 +354,7 @@ set(KNHV_NESTED_MODEL_SOURCES
         src/nested/nested_vmcs.cpp
         src/nested/vmx_arch_rules.cpp
         src/nested/nested_memory.cpp
+        src/nested/guest_memory_walk.cpp
         src/nested/nested_instructions.cpp
         src/nested/nested_execution.cpp
         src/nested/nested_exit.cpp
@@ -464,6 +466,7 @@ if(KNHV_BUILD_TESTS)
             tests/source_contract_test.cpp
             tests/runtime_contract_test.cpp
             tests/nested_model_test.cpp
+            tests/guest_memory_walk_test.cpp
             tests/vmx_arch_semantics_test.cpp
             tests/nested_admission_test.cpp
             tests/provider_v2_test.cpp
@@ -523,6 +526,7 @@ if(KNHV_BUILD_TESTS)
             src/nested/nested_vmcs.cpp
             src/nested/vmx_arch_rules.cpp
             src/nested/nested_memory.cpp
+            src/nested/guest_memory_walk.cpp
             src/nested/nested_instructions.cpp
             src/nested/nested_execution.cpp
             src/nested/nested_exit.cpp

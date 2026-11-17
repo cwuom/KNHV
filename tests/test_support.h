@@ -47,6 +47,7 @@ void PrintUsage();
 void RunSourceContract(const fs::path& root, TestState& state);
 void RunNestedModelContract(const fs::path& root, TestState& state);
 void RunNestedAdmissionContract(TestState& state);
+void RunGuestMemoryWalkContract(TestState& state);
 void RunVmxArchSemanticsContract(TestState& state);
 void RunProviderV2Contract(TestState& state);
 void RunOwnerObservationModelContract(TestState& state);

@@ -36,6 +36,7 @@ int wmain(int argc, wchar_t** argv) {
     RunWhpModelContract(state);
     RunInterruptModelContract(state);
     RunNestedAdmissionContract(state);
+    RunGuestMemoryWalkContract(state);
     RunVmxArchSemanticsContract(state);
     RunNestedExecutionContract(state);
     RunNestedExitPacketContract(state);
