@@ -420,6 +420,8 @@ void CheckFeatureGates(const fs::path& root, TestState& state) {
     const std::string vmcs = Source(root, "src/vmx/vmx_vmcs.cpp", state);
     const std::string internal = Source(root, "src/include/vmm_internal.h", state);
     const std::string launch = Source(root, "src/vmx/vmx_launch.cpp", state);
+    const std::string launchRejection =
+        Source(root, "src/include/knhv_launch_rejection.h", state);
 
     Check(state, "vendor is checked before VMX capability reads",
           ContainsInOrder(main, {"genuineIntel", "VMX_BASIC"}));
@@ -447,8 +449,8 @@ void CheckFeatureGates(const fs::path& root, TestState& state) {
               Contains(Source(root, "src/core/vmm.cpp", state),
                        "g_VmxGuestOptionalProfileCandidate"));
     Check(state, "per-cpu launch rejects preserve Intel PT evidence",
-          Contains(internal, "LaunchRejectPtMsrRead") &&
-              Contains(internal, "LaunchRejectPtTraceActive") &&
+          Contains(launchRejection, "LaunchRejectPtMsrRead") &&
+              Contains(launchRejection, "LaunchRejectPtTraceActive") &&
               Contains(launch, "LaunchRejectArg0") &&
               Contains(launch, "cpuid7_ebx"));
 }

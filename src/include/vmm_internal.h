@@ -12,6 +12,7 @@
 #include "vmx.h"
 #include "vmx_contract.h"
 #include "knhv_nested_runtime.h"
+#include "knhv_launch_rejection.h"
 
 #ifndef KNHV_BUILD_ID
 #define KNHV_BUILD_ID 0
@@ -251,12 +252,6 @@ enum LaunchCheckStage : long {
     LaunchCheckXss = 10,
     LaunchCheckReady = 11,
     LaunchCheckException = 0x7FFF,
-};
-
-enum LaunchRejectReason : long {
-    LaunchRejectNone = 0,
-    LaunchRejectPtMsrRead = 1,
-    LaunchRejectPtTraceActive = 2,
 };
 
 enum LaunchLifecycleStage : long {

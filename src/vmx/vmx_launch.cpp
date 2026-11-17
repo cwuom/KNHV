@@ -2,6 +2,25 @@
 
 #include "vmm_internal.h"
 
+static_assert(knhv::kLaunchWaitpkgControlMsr == MSR_IA32_VMX_PROCBASED_CTLS2);
+static_assert(knhv::kLaunchWaitpkgEnableMask == SECONDARY_ENABLE_USER_WAIT_PAUSE);
+static_assert(knhv::kLaunchUserCetMsr == MSR_IA32_U_CET);
+static_assert(knhv::kLaunchCetEnableMask == IA32_CET_ENABLE_MASK);
+static_assert(knhv::kLaunchPl3SspMsr == MSR_IA32_PL3_SSP);
+static_assert(knhv::kLaunchFredEnableMask == CR4_FRED);
+
+namespace {
+
+bool RecordLaunchRejection(VcpuContext* vcpu,
+                            const knhv::LaunchRejection& rejection) {
+    return knhv::PublishLaunchRejection(
+        *vcpu, rejection, [](volatile long* reason, long value) {
+            InterlockedExchange(reason, value);
+        });
+}
+
+}  // namespace
+
 extern "C" PDRIVER_OBJECT g_HvDriverObject;
 // Launch Logic
 
@@ -324,6 +343,7 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
         }
         const u64 localCr0 = __readcr0();
         if ((localCr4 & CR4_FRED) != 0) {
+            (void)RecordLaunchRejection(vcpu, knhv::CheckLaunchFred(localCr4));
             KNHV_VERBOSE_PRINT("[KNHV] CPU %u has active unsupported FRED: "
                              "cr4=0x%llX\n", id, localCr4);
             InterlockedExchange(&vcpu->State, VcpuFailed);
@@ -448,29 +468,37 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
                 const bool localFredEnumerated =
                     (static_cast<u32>(localCpuid[0]) & CPUID_7_1_EAX_FRED) != 0;
                 if (localFredEnumerated && (localCr4 & CR4_FRED) != 0) {
+                    (void)RecordLaunchRejection(
+                        vcpu, knhv::CheckLaunchFred(localCr4));
                     KNHV_VERBOSE_PRINT("[KNHV] CPU %u has active unsupported FRED\n", id);
                     InterlockedExchange(&vcpu->State, VcpuFailed);
                     return 0;
                 }
             }
         }
-        if (localWaitpkgEnumerated &&
-            !VmxControlAllows(MSR_IA32_VMX_PROCBASED_CTLS2,
-                              SECONDARY_ENABLE_USER_WAIT_PAUSE)) {
-            KNHV_VERBOSE_PRINT(
-                "[KNHV] CPU %u WAITPKG contract rejected: CPUID.7.0.ECX[5]=1 "
-                "but VMX secondary bit 26 cannot be enabled\n",
-                id);
-            InterlockedExchange(&vcpu->State, VcpuFailed);
-            return 0;
+        if (localWaitpkgEnumerated) {
+            u64 localSecondaryControls = 0;
+            const bool localSecondaryRead = ReadMsrSafe(
+                MSR_IA32_VMX_PROCBASED_CTLS2, &localSecondaryControls);
+            if (RecordLaunchRejection(
+                    vcpu, knhv::CheckLaunchWaitpkg(localSecondaryRead,
+                                                  localSecondaryControls))) {
+                KNHV_VERBOSE_PRINT(
+                    "[KNHV] CPU %u WAITPKG contract rejected: "
+                    "secondary=0x%llX read=%u\n", id,
+                    localSecondaryControls, localSecondaryRead ? 1U : 0U);
+                InterlockedExchange(&vcpu->State, VcpuFailed);
+                return 0;
+            }
         }
         if (localCetEnumerated) {
             // u_cet is per logical processor/thread state, so the boot CPU
             // snapshot cannot prove that this callback is safe. Keep the
             // unsupported active user CET state out of the VMX transition
             u64 localUCet = 0;
-            if (!ReadMsrSafe(MSR_IA32_U_CET, &localUCet) ||
-                (localUCet & IA32_CET_ENABLE_MASK) != 0) {
+            const bool localUCetRead = ReadMsrSafe(MSR_IA32_U_CET, &localUCet);
+            if (RecordLaunchRejection(
+                    vcpu, knhv::CheckLaunchUserCet(localUCetRead, localUCet))) {
                 KNHV_VERBOSE_PRINT("[KNHV] CPU %u has active unsupported U_CET: "
                                  "value=0x%llX\n", id, localUCet);
                 InterlockedExchange(&vcpu->State, VcpuFailed);
@@ -478,8 +506,11 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             }
             if (localCetShadowStackEnumerated) {
                 u64 localPl3Ssp = 0;
-                if (!ReadMsrSafe(MSR_IA32_PL3_SSP, &localPl3Ssp) ||
-                    localPl3Ssp != 0) {
+                const bool localPl3SspRead =
+                    ReadMsrSafe(MSR_IA32_PL3_SSP, &localPl3Ssp);
+                if (RecordLaunchRejection(
+                        vcpu, knhv::CheckLaunchPl3Ssp(localPl3SspRead,
+                                                     localPl3Ssp))) {
                     KNHV_VERBOSE_PRINT("[KNHV] CPU %u has active unsupported "
                                      "PL3_SSP: value=0x%llX\n", id,
                                      localPl3Ssp);

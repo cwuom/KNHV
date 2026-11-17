@@ -476,6 +476,7 @@ if(KNHV_BUILD_TESTS)
             tests/vmx_decode_model_test.cpp
             tests/guest_memory_walk_test.cpp
             tests/vmx_arch_semantics_test.cpp
+            tests/launch_rejection_test.cpp
             tests/nested_admission_test.cpp
             tests/provider_v2_test.cpp
             tests/owner_observation_model_test.cpp
