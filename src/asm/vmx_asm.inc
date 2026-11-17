@@ -103,6 +103,11 @@ CTX_GUEST_DR7   equ 01130h
 CTX_GUEST_DEBUGCTL equ 01138h
 CTX_NATIVE_IDT_BASE equ 01140h
 CTX_NATIVE_IDT_LIMIT equ 01148h
+CTX_NATIVE_RESTORE equ 01150h
+
+NATIVE_GDT_BASE equ 000h
+NATIVE_GDT_LIMIT equ 008h
+NATIVE_DATA_SELECTORS equ 010h
 
 ; The VMX host RSP is HostStackTop. The C++ preparation stores the host
 ; KERNEL_GS_BASE shadow at HostStackTop - 8, which is offset 0x1178 after the
@@ -149,6 +154,13 @@ RST_FRAME_RSP   equ 0B8h
 RST_RING        equ 0C0h
 RST_IDTR_LIMIT  equ 0C8h
 RST_IDTR_BASE   equ 0CAh
+RST_GDTR_LIMIT  equ 0D2h
+RST_GDTR_BASE   equ 0D4h
+RST_DATA_SELECTORS equ 0E0h
+
+.errnz RST_GDTR_BASE - RST_GDTR_LIMIT - 2
+.errnz RST_DATA_SELECTORS - RST_GDTR_BASE - 0Ch
+.errnz CTX_NATIVE_RESTORE + 8 - HOST_DR7_FRAME_SLOT
 
 ; The thunk returns this value in RAX through the normal C++ call return
 ; address.  Bits used by the VMLAUNCH CF/ZF result are deliberately not relied

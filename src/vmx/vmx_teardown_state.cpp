@@ -107,6 +107,56 @@ bool IsNativeTeardownSegmentValid(
            HvGetSegmentAr(selector16) == static_cast<u32>(ar);
 }
 
+static bool ReadNativeDataCaches(
+    const u64 (&selectors)[4], knhv::NativeDataSegmentCache (&caches)[4]) {
+    constexpr u64 bases[] = {
+        GUEST_DS_BASE, GUEST_ES_BASE, GUEST_FS_BASE, GUEST_GS_BASE};
+    constexpr u64 limits[] = {
+        GUEST_DS_LIMIT, GUEST_ES_LIMIT, GUEST_FS_LIMIT, GUEST_GS_LIMIT};
+    constexpr u64 attributes[] = {
+        GUEST_DS_AR_BYTES, GUEST_ES_AR_BYTES, GUEST_FS_AR_BYTES, GUEST_GS_AR_BYTES};
+    for (unsigned index = 0; index < 4; ++index) {
+        caches[index].Selector = selectors[index];
+        if (!VmReadChecked(bases[index], &caches[index].Base) ||
+            !VmReadChecked(limits[index], &caches[index].Limit) ||
+            !VmReadChecked(attributes[index], &caches[index].AccessRights)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ReadNativeDataDescriptor(u64 gdtBase, u64 gdtLimit,
+                                     u64 selector, u64& descriptor) {
+    if (selector > 0xFFFFULL || (selector & 4U) != 0) return false;
+    if ((selector & ~3ULL) == 0) return true;
+    const u64 offset = selector & 0xFFF8ULL;
+    if ((gdtBase & 7U) != 0 || offset > gdtLimit || gdtLimit - offset < 7 ||
+        gdtBase > ~0ULL - offset - 7 || !IsCanonical(gdtBase + offset) ||
+        !IsCanonical(gdtBase + offset + 7)) {
+        return false;
+    }
+    // use one aligned descriptor image since LAR and LSL would resample it
+    descriptor = *reinterpret_cast<const volatile u64*>(gdtBase + offset);
+    return true;
+}
+
+static u32 RejectNativeDataCaches(
+    u64 gdtBase, u64 gdtLimit, const knhv::NativeDataSegmentCache (&caches)[4]) {
+    u32 rejected = 0;
+    for (unsigned index = 0; index < 4; ++index) {
+        const auto& cache = caches[index];
+        u64 descriptor = 0;
+        if (!ReadNativeDataDescriptor(gdtBase, gdtLimit, cache.Selector,
+                                      descriptor) ||
+            !knhv::IsNativeDataSegmentRestorable(
+                cache, descriptor, gdtLimit, index >= 2, g_LinearAddressBits)) {
+            rejected |= 1U << index;
+        }
+    }
+    return rejected;
+}
+
 // VMX restores the host descriptor tables on VM-exit. Native teardown can
 // therefore use IRET only while the guest descriptor environment is unchanged.
 // Windows may expose a transient null host SS while the guest has a valid
@@ -114,6 +164,8 @@ bool IsNativeTeardownSegmentValid(
 // compared with the host snapshot.
 bool UpdateNativeTeardownContract(VcpuContext* vcpu) {
     if (!vcpu) return false;
+    InterlockedExchange(&vcpu->NativeSelectorSnapshotValid, 0);
+    vcpu->NativeDataCacheRejectMask = 0;
 
     u64 guestCs = 0;
     u64 guestSs = 0;
@@ -134,7 +186,7 @@ bool UpdateNativeTeardownContract(VcpuContext* vcpu) {
     u64 guestTrBase = 0;
     u64 guestTrLimit = 0;
     u64 guestTrAr = 0;
-    const bool readOk =
+    bool readOk =
         VmReadChecked(GUEST_CS_SELECTOR, &guestCs) &&
         VmReadChecked(GUEST_SS_SELECTOR, &guestSs) &&
         VmReadChecked(GUEST_DS_SELECTOR, &guestDs) &&
@@ -154,12 +206,23 @@ bool UpdateNativeTeardownContract(VcpuContext* vcpu) {
         VmReadChecked(GUEST_TR_BASE, &guestTrBase) &&
         VmReadChecked(GUEST_TR_LIMIT, &guestTrLimit) &&
         VmReadChecked(GUEST_TR_AR_BYTES, &guestTrAr);
+    knhv::NativeDataSegmentCache dataCaches[4]{};
+    const u64 dataSelectors[4] = {guestDs, guestEs, guestFs, guestGs};
+    readOk = readOk && ReadNativeDataCaches(dataSelectors, dataCaches);
     if (!readOk) {
         InterlockedExchange(&vcpu->NativeTeardownRejectMask,
                             static_cast<LONG>(HvNativeTeardownRejectVmcsRead));
         InterlockedExchange(&vcpu->NativeTeardownSafe, 0);
         return false;
     }
+
+    const std::uint64_t selectors[8] = {
+        guestCs, guestSs, guestDs, guestEs,
+        guestFs, guestGs, guestLdtr, guestTr};
+    const auto snapshot = knhv::CaptureNativeSelectorSnapshot(
+        selectors, vcpu->HostSegmentSelectorsLow, vcpu->HostSegmentSelectorsHigh);
+    vcpu->NativeSelectorSnapshot = snapshot;
+    InterlockedExchange(&vcpu->NativeSelectorSnapshotValid, 1);
 
     const bool guestSelectorsFit =
         guestCs <= 0xFFFFULL && guestSs <= 0xFFFFULL &&
@@ -191,6 +254,9 @@ bool UpdateNativeTeardownContract(VcpuContext* vcpu) {
             (vcpu->HostSegmentSelectorsLow & ~kSsSelectorMask) &&
         guestSelectorsHigh == vcpu->HostSegmentSelectorsHigh;
     const bool selectorsSame = nonSsSelectorsSame && guestSegmentsSafe;
+    const u32 dataCacheRejected = gdtSame ? RejectNativeDataCaches(
+        vcpu->HostGdtBase, vcpu->HostGdtLimit, dataCaches) : 0;
+    vcpu->NativeDataCacheRejectMask = dataCacheRejected;
     const bool csSsSame = guestCsLimit == vcpu->HostCsLimit &&
                           guestCsAr == vcpu->HostCsAr &&
                           guestSegmentsSafe;
@@ -199,13 +265,21 @@ bool UpdateNativeTeardownContract(VcpuContext* vcpu) {
     const bool trSame = guestTrBase == vcpu->HostTrBase &&
                         guestTrLimit == vcpu->HostTrLimit &&
                         guestTrAr == vcpu->HostTrAr;
-    const bool same = selectorsSame && csSsSame && gdtSame && idtSame && trSame;
+    const bool same = selectorsSame && csSsSame && gdtSame && idtSame && trSame &&
+                      dataCacheRejected == 0;
     u32 rejectMask = HvNativeTeardownRejectNone;
     if (!selectorsSame) rejectMask |= HvNativeTeardownRejectSelector;
     if (!csSsSame) rejectMask |= HvNativeTeardownRejectCsSsLimitAr;
     if (!gdtSame) rejectMask |= HvNativeTeardownRejectGdt;
     if (!idtSame) rejectMask |= HvNativeTeardownRejectIdt;
     if (!trSame) rejectMask |= HvNativeTeardownRejectTr;
+    if (dataCacheRejected != 0) rejectMask |= HvNativeTeardownRejectDataCache;
+    if (same) {
+        vcpu->NativeRestoreState = {
+            guestGdtBase, guestGdtLimit,
+            PackSegmentSelectors(static_cast<u16>(guestDs), static_cast<u16>(guestEs),
+                                 static_cast<u16>(guestFs), static_cast<u16>(guestGs))};
+    }
     InterlockedExchange(&vcpu->NativeTeardownRejectMask,
                         static_cast<LONG>(rejectMask));
     InterlockedExchange(&vcpu->NativeTeardownSafe, same ? 1 : 0);

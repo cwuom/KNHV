@@ -3,7 +3,27 @@
 #include "vmm_internal.h"
 
 extern "C" PDRIVER_OBJECT g_HvDriverObject;
-// Stop Logic
+
+static void LogNativeTeardownSelectors(VcpuContext* vcpu, u32 cpu) {
+    long valid = InterlockedCompareExchange(
+        &vcpu->NativeSelectorSnapshotValid, 0, 0);
+    knhv::NativeSelectorSnapshot snapshot{};
+    if (valid != 0) {
+        snapshot = vcpu->NativeSelectorSnapshot;
+        MemoryBarrier();
+        valid = InterlockedCompareExchange(
+            &vcpu->NativeSelectorSnapshotValid, 0, 0);
+        if (valid == 0) snapshot = {};
+    }
+    KNHV_VERBOSE_PRINT(
+        "[KNHV] CPU %u selector_snapshot=%ld "
+        "guest_sel=%016llX/%016llX host_sel=%016llX/%016llX "
+        "mismatch=0x%02X width=0x%02X data_cache=0x%02X\n",
+        cpu, valid, snapshot.GuestLow, snapshot.GuestHigh,
+        vcpu->HostSegmentSelectorsLow, vcpu->HostSegmentSelectorsHigh,
+        snapshot.MismatchMask, snapshot.InvalidWidthMask,
+        valid != 0 ? vcpu->NativeDataCacheRejectMask : 0U);
+}
 
 // this targeted callback must return ULONG_PTR
 ULONG_PTR StopHvCallback(ULONG_PTR Context) {
@@ -89,6 +109,7 @@ ULONG_PTR StopHvCallback(ULONG_PTR Context) {
                 "pending_dbg=0x%llX\n",
                 id, rejectMask, interruptibility, entryInfo, exitInfo,
                 vectoringInfo, pendingDebug);
+            LogNativeTeardownSelectors(vcpu, id);
             return 0;
         }
         if (InterlockedCompareExchange(&vcpu->TeardownRequest, 0, 0) != 0) {
@@ -775,8 +796,8 @@ NTSTATUS StopTargetProcessorWithRetries(u32 processorIndex,
 
         KNHV_PASSIVE_PRINT(
             "[KNHV] CPU %u stop retry: attempt=%u/%u status=0x%08X "
-            "state=%ld stage=%ld reject=0x%08X intr=0x%llX "
-            "entry=0x%llX exit=0x%llX vectoring=0x%llX pending_dbg=0x%llX\n",
+            "state=%ld stage=%ld reject=0x%08X intr=0x%08X "
+            "entry=0x%08X exit=0x%08X vectoring=0x%08X pending_dbg=0x%08X\n",
             processorIndex, attempt, kStopRetryLimit,
             static_cast<ULONG>(status), retryState, retryStage, rejectMask,
             vcpu->LastGuestInterruptibility, vcpu->LastVmEntryIntrInfo,

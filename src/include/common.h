@@ -3,6 +3,8 @@
 #include <cstddef>
 
 #include "knhv_vmx_capability.h"
+#include "knhv_native_selector_snapshot.h"
+#include "knhv_native_restore.h"
 
 using u64 = unsigned __int64;
 using u32 = unsigned __int32;
@@ -314,6 +316,7 @@ enum HvNativeTeardownReject : u32 {
     HvNativeTeardownRejectParameters = 1U << 13,
     HvNativeTeardownRejectVmcsRead = 1U << 14,
     HvNativeTeardownRejectDescriptorContract = 1U << 15,
+    HvNativeTeardownRejectDataCache = 1U << 16,
 };
 
 struct __declspec(align(64)) GuestContext {
@@ -400,17 +403,21 @@ static_assert(offsetof(GuestContext, GuestDr7) == 0x1130,
               "VM-exit DR7 layout changed");
 static_assert(offsetof(GuestContext, GuestDebugctl) == 0x1138,
               "VM-exit DEBUGCTL layout changed");
-// These two slots live in the existing tail padding before the host DR7 slot.
+// these slots live in the existing tail padding before the host DR7 slot
 // They are teardown metadata, not architectural guest state, so keep them out
 // of GuestContext to avoid increasing its 64-byte-aligned sizeof.
 constexpr u64 VMEXIT_NATIVE_IDT_BASE_OFFSET = 0x1140;
 constexpr u64 VMEXIT_NATIVE_IDT_LIMIT_OFFSET = 0x1148;
+constexpr u64 VMEXIT_NATIVE_RESTORE_OFFSET = 0x1150;
 static_assert(offsetof(GuestContext, GuestDebugctl) + sizeof(u64) <=
                   VMEXIT_NATIVE_IDT_BASE_OFFSET,
               "native IDT base overlaps GuestContext fields");
 static_assert(VMEXIT_NATIVE_IDT_LIMIT_OFFSET + sizeof(u64) <=
+                  VMEXIT_NATIVE_RESTORE_OFFSET,
+              "native IDT metadata overlaps restore image pointer");
+static_assert(VMEXIT_NATIVE_RESTORE_OFFSET + sizeof(u64) <=
                   VMEXIT_HOST_DR7_OFFSET,
-              "native IDT metadata overlaps host DR7 slot");
+              "native restore pointer overlaps host DR7 slot");
 // The VM-exit frame is 0x1180 bytes.  Its final eight bytes are reserved for
 // the per-CPU host KERNEL_GS_BASE shadow (HostStackTop - 8).
 static_assert(offsetof(GuestContext, GuestSysenterEip) + sizeof(u64) <= 0x1178,
@@ -683,8 +690,18 @@ struct VcpuContext {
     u64 LastXsetbvRequested;
     u64 LastXssWritePrevious;
     u64 LastXssWriteRequested;
+
+    // publish only a complete unload-boundary read, never a stale retry tuple
+    volatile long NativeSelectorSnapshotValid;
+    knhv::NativeSelectorSnapshot NativeSelectorSnapshot;
+    u32 NativeDataCacheRejectMask;
+    knhv::NativeRestoreImage NativeRestoreState;
 };
 
+static_assert((offsetof(VcpuContext, NativeSelectorSnapshotValid) % alignof(long)) == 0,
+              "selector snapshot validity must be naturally aligned");
+static_assert((offsetof(VcpuContext, NativeSelectorSnapshot) % alignof(u64)) == 0,
+              "selector snapshot must be naturally aligned");
 static_assert((offsetof(VcpuContext, FatalSnapshotCommitState) % alignof(long)) == 0,
               "fatal snapshot commit state must be naturally aligned");
 static_assert((offsetof(VcpuContext, NativeTeardownRejectMask) % alignof(long)) == 0,

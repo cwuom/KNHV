@@ -928,6 +928,7 @@ void RequestAuthenticatedUnload(GuestContext* c,
         static_cast<u32>(HvNativeTeardownRejectGdt) |
         static_cast<u32>(HvNativeTeardownRejectIdt) |
         static_cast<u32>(HvNativeTeardownRejectTr) |
+        static_cast<u32>(HvNativeTeardownRejectDataCache) |
         static_cast<u32>(HvNativeTeardownRejectVmcsRead);
     if (!descriptorContractSafe &&
         (rejectMask & kDescriptorRejectBits) == 0) {
@@ -943,6 +944,9 @@ void RequestAuthenticatedUnload(GuestContext* c,
     }
     if (authenticatedUnload && descriptorContractSafe && noPendingEvent &&
         guestStateValid) {
+        *reinterpret_cast<u64*>(reinterpret_cast<u8*>(c) +
+            VMEXIT_NATIVE_RESTORE_OFFSET) =
+                reinterpret_cast<u64>(&vcpu->NativeRestoreState);
         c->AbortVm = 1;
         c->HaltVm = 0;
     } else if (c && authenticatedUnload) {

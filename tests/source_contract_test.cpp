@@ -480,6 +480,45 @@ void CheckTeardownContract(const fs::path& root, TestState& state) {
     Check(state, "native teardown validates the descriptor contract",
           Contains(teardown, "UpdateNativeTeardownContract") &&
               Contains(teardown, "IsNativeTeardownSegmentValid"));
+    Check(state, "stop retry prints 32-bit event fields at their declared width",
+          ContainsInOrder(stop, {"stop retry: attempt=", "intr=0x%08X",
+                                 "entry=0x%08X exit=0x%08X",
+                                 "vectoring=0x%08X pending_dbg=0x%08X"}));
+    Check(state, "teardown selector evidence is invalidated before VMREAD",
+          ContainsInOrder(teardown, {"bool UpdateNativeTeardownContract",
+              "&vcpu->NativeSelectorSnapshotValid, 0",
+              "VmReadChecked(GUEST_CS_SELECTOR"}));
+    Check(state, "teardown publishes selector evidence after a complete read",
+          ContainsInOrder(teardown, {"if (!readOk)",
+              "CaptureNativeSelectorSnapshot", "vcpu->NativeSelectorSnapshot =",
+              "&vcpu->NativeSelectorSnapshotValid, 1"}));
+    Check(state, "stop records both selector tuples and exact mismatch masks",
+          Contains(stop, "selector_snapshot=%ld") &&
+              Contains(stop, "guest_sel=%016llX/%016llX") &&
+              Contains(stop, "host_sel=%016llX/%016llX") &&
+              Contains(stop, "mismatch=0x%02X width=0x%02X"));
+    const auto restoreBegin = assembly.find("HvRestoreStateAndReturn proc");
+    const auto restoreEnd = assembly.find("HvRestoreStateAndReturn endp", restoreBegin);
+    const auto restore = restoreBegin != std::string::npos && restoreEnd > restoreBegin
+        ? assembly.substr(restoreBegin, restoreEnd - restoreBegin) : std::string{};
+    Check(state, "native restore stages owned descriptor state before VMCLEAR",
+          ContainsInOrder(restore, {"CTX_NATIVE_RESTORE", "RST_GDTR_BASE",
+              "RST_DATA_SELECTORS", "call HvClearCurrentVmcsAndRecord"}));
+    Check(state, "native restore reloads data selectors before FS and GS bases",
+          ContainsInOrder(restore, {"vmxoff", "lgdt fword ptr [r9 + RST_GDTR_LIMIT]",
+              "mov ds, ax", "mov es, ax", "mov ecx, MSR_FS_BASE",
+              "mov fs, r11w\n    wrmsr", "mov ecx, MSR_GS_BASE",
+              "mov gs, r11w\n    wrmsr", "mov dr7, rax"}));
+    Check(state, "teardown checks data descriptor caches before native restore",
+          Contains(teardown, "GUEST_DS_BASE") && Contains(teardown, "GUEST_ES_BASE") &&
+              Contains(teardown, "GUEST_FS_AR_BYTES") &&
+              Contains(teardown, "IsNativeDataSegmentRestorable") &&
+              Contains(teardown, "HvNativeTeardownRejectDataCache"));
+    const auto unload = Source(root, "src/vmx/vmx_diagnostics.cpp", state);
+    Check(state, "only authenticated native unload publishes the restore image",
+          ContainsInOrder(unload, {"authenticatedUnload && descriptorContractSafe",
+              "VMEXIT_NATIVE_RESTORE_OFFSET", "&vcpu->NativeRestoreState",
+              "c->AbortVm = 1"}));
     Check(state, "fatal assembly path records before VMXOFF",
           ContainsInOrder(assembly, {"HvCaptureFatalSnapshotPreVmxoff",
                                      "MarkCurrentVcpuParked", "vmxoff"}));

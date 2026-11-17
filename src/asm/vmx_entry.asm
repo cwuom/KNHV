@@ -220,6 +220,7 @@ vmExitAsmRecorded:
     mov [rsp + 1070h], r15
     mov qword ptr [rsp + CTX_NATIVE_IDT_BASE], 0
     mov qword ptr [rsp + CTX_NATIVE_IDT_LIMIT], 0
+    mov qword ptr [rsp + CTX_NATIVE_RESTORE], 0
     mov qword ptr [rsp + CTX_ABORT_VM], 0
     mov qword ptr [rsp + CTX_HALT_VM], 0
 
@@ -713,6 +714,8 @@ HvRestoreStateAndReturn proc
     mov ecx, MSR_IA32_XSS
     wrmsr
 teardownHostMasksReady:
+    cmp qword ptr [rbx + CTX_NATIVE_RESTORE], 0
+    je restoreInvalid
     sub rsp, 20h
     call MarkCurrentVcpuTearingDown
     add rsp, 20h
@@ -887,6 +890,13 @@ restoreFrameReady:
     mov word ptr [r9 + RST_IDTR_LIMIT], ax
     mov rax, [r10 + CTX_NATIVE_IDT_BASE]
     mov qword ptr [r9 + RST_IDTR_BASE], rax
+    mov rax, [r10 + CTX_NATIVE_RESTORE]
+    mov rdx, [rax + NATIVE_GDT_BASE]
+    mov [r9 + RST_GDTR_BASE], rdx
+    mov rdx, [rax + NATIVE_GDT_LIMIT]
+    mov word ptr [r9 + RST_GDTR_LIMIT], dx
+    mov rdx, [rax + NATIVE_DATA_SELECTORS]
+    mov [r9 + RST_DATA_SELECTORS], rdx
     mov rsi, r8
     mov rbp, r9
 
@@ -912,26 +922,42 @@ restoreFrameReady:
     mov r9, rbp
     mov r8, rsi
 
-    ; Restore VMX-managed MSRs after the lifecycle marker has run.
-    mov rax, [r10 + CTX_GUEST_DR7]
+    ; reload selector caches before the MSR bases they would overwrite
+    ; the descriptor contract retains the native GDT and selector identities
+    lgdt fword ptr [r9 + RST_GDTR_LIMIT]
+    mov rax, [r9 + RST_DATA_SELECTORS]
+    mov ds, ax
+    shr rax, 10h
+    mov es, ax
+    ; keep hardware breakpoints out of the selector and base handoff
+    mov eax, 400h
     mov dr7, rax
-    mov ecx, MSR_IA32_DEBUGCTL
-    mov rax, [r10 + CTX_GUEST_DEBUGCTL]
-    mov rdx, rax
-    shr rdx, 20h
-    wrmsr
+
+    ; pair each selector load with its base write before guest debug state
+    mov r11, [r9 + RST_DATA_SELECTORS]
+    shr r11, 20h
     mov ecx, MSR_FS_BASE
     mov rax, [r10 + CTX_GUEST_FS]
     mov rdx, rax
     shr rdx, 20h
+    mov fs, r11w
     wrmsr
+    shr r11, 10h
     mov ecx, MSR_GS_BASE
     mov rax, [r10 + CTX_GUEST_GS]
     mov rdx, rax
     shr rdx, 20h
+    mov gs, r11w
     wrmsr
     mov ecx, MSR_KERNEL_GS_BASE
     mov rax, [r10 + CTX_GUEST_KGS]
+    mov rdx, rax
+    shr rdx, 20h
+    wrmsr
+    mov rax, [r10 + CTX_GUEST_DR7]
+    mov dr7, rax
+    mov ecx, MSR_IA32_DEBUGCTL
+    mov rax, [r10 + CTX_GUEST_DEBUGCTL]
     mov rdx, rax
     shr rdx, 20h
     wrmsr
