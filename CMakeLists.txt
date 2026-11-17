@@ -214,6 +214,7 @@ set(SOURCES
         src/nested/guest_memory_walk.cpp
         src/nested/nested_instructions.cpp
         src/ept/ept_model.cpp
+        src/ept/ept12_walk.cpp
         src/nested/nested_runtime.cpp
         src/nested/nested_admission.cpp
         src/asm/vmx_entry.asm
@@ -338,6 +339,7 @@ set(KNHV_NESTED_MODEL_SOURCES
         src/provider/owner_observation.cpp
         src/validation/target_evidence.cpp
         src/ept/ept_model.cpp
+        src/ept/ept12_walk.cpp
         src/time/time_contract.cpp
         src/nested/vmcs02_model.cpp
         src/nested/vmcs_shadow_model.cpp
@@ -480,6 +482,7 @@ if(KNHV_BUILD_TESTS)
             tests/target_snapshot_gate_test.cpp
             tests/target_collector_test.cpp
             tests/ept_time_model_test.cpp
+            tests/ept12_walk_test.cpp
             tests/vmcs02_model_test.cpp
             tests/vmcs_shadow_model_test.cpp
             tests/iommu_model_test.cpp
@@ -510,6 +513,7 @@ if(KNHV_BUILD_TESTS)
             src/include/knhv_target_snapshot_gate.h
             src/include/knhv_target_collector.h
             src/ept/ept_model.cpp
+            src/ept/ept12_walk.cpp
             src/time/time_contract.cpp
             src/nested/vmcs02_model.cpp
             src/nested/vmcs_shadow_model.cpp

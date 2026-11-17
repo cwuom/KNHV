@@ -71,7 +71,9 @@ constexpr u64 kVmxEptVpidCapEptOneGigabyte = 1ULL << 17;
 constexpr u64 kVmxEptVpidCapInvept = 1ULL << 20;
 constexpr u64 kVmxEptVpidCapEptAccessDirty = 1ULL << 21;
 constexpr u64 kVmxEptVpidCapAdvancedExitInfo = 1ULL << 22;
-constexpr u64 kVmxEptVpidCapSpp = 1ULL << 23;
+constexpr u64 kVmxEptVpidCapSupervisorShadowStack = 1ULL << 23;
+// legacy source alias; this EPT/VPID bit does not enumerate SPP support
+constexpr u64 kVmxEptVpidCapSpp = kVmxEptVpidCapSupervisorShadowStack;
 constexpr u64 kVmxEptVpidCapInveptSingleContext = 1ULL << 25;
 constexpr u64 kVmxEptVpidCapInveptAllContext = 1ULL << 26;
 constexpr u64 kVmxEptVpidCapInvvpid = 1ULL << 32;
@@ -97,7 +99,7 @@ constexpr u64 kVmxEptVpidCapKnownMask =
     kVmxEptVpidCapEptWriteBack | kVmxEptVpidCapEptTwoMegabyte |
     kVmxEptVpidCapEptOneGigabyte | kVmxEptVpidCapInvept |
     kVmxEptVpidCapEptAccessDirty | kVmxEptVpidCapAdvancedExitInfo |
-    kVmxEptVpidCapSpp | kVmxEptVpidCapInveptSingleContext |
+    kVmxEptVpidCapSupervisorShadowStack | kVmxEptVpidCapInveptSingleContext |
     kVmxEptVpidCapInveptAllContext | kVmxEptVpidCapInvvpid |
     kVmxEptVpidCapInvvpidIndividualAddress |
     kVmxEptVpidCapInvvpidSingleContext |
