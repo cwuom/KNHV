@@ -60,6 +60,7 @@ void RunTargetEvidenceSnapshotCodecContract(TestState& state);
 void RunTargetEvidenceSnapshotGateContract(TestState& state);
 void RunTargetEvidenceCollectorContract(TestState& state);
 void RunEptTimeModelContract(TestState& state);
+void RunEptCpuAckContract(TestState& state);
 void RunEpt12WalkContract(TestState& state);
 void RunVmcs02ModelContract(TestState& state);
 void RunVmcsShadowModelContract(TestState& state);
