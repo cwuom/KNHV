@@ -1,4 +1,5 @@
 #include "nested_vmx_internal.h"
+#include "knhv_vmx_arch.h"
 
 namespace {
 
@@ -285,6 +286,31 @@ bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
         return InjectUndefinedOrAbort(context, instruction_length);
     }
 
+    u64 cr4_mask = 0;
+    u64 cr4_shadow = 0;
+    if (!VmReadChecked(CONTROL_CR4_GUEST_HOST_MASK, &cr4_mask) ||
+        !VmReadChecked(CONTROL_CR4_READ_SHADOW, &cr4_shadow)) {
+        context->AbortVm = 0;
+        context->HaltVm = 1;
+        return false;
+    }
+    const u64 virtual_cr4 = knhv::ResolveVirtualCr4(
+        context->GuestCr4, cr4_mask, cr4_shadow);
+    vcpu->NestedState->vmxe_enabled =
+        static_cast<knhv::u8>((virtual_cr4 & CR4_VMXE) != 0);
+    const knhv::VmxManagementContext privilege = {
+        static_cast<knhv::u32>(context->GuestCs & 3U),
+        vcpu->NestedState->vmxon_active != 0,
+        vcpu->NestedState->vmxe_enabled != 0};
+    const auto permission = knhv::CheckVmxManagementPermission(
+        privilege, exit_reason == VM_EXIT_REASON_VMXON);
+    if (permission == knhv::VmxManagementPermission::UndefinedInstruction) {
+        return InjectUndefinedOrAbort(context, instruction_length);
+    }
+    if (permission == knhv::VmxManagementPermission::GeneralProtection) {
+        InjectGuestException(context, 13, true, 0);
+        return false;
+    }
     knhv_native::DecodedInstruction decoded = {};
     if (!knhv_native::DecodeInstruction(context, instruction_length,
                                         exit_reason, &decoded)) {
@@ -298,7 +324,8 @@ bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
         (vcpu->NestedState->admission.flags &
          knhv::kNestedAdmissionDecisionManagementOnly) != 0;
 
-    if (result.action == knhv::NestedAction::EnterL2) {
+    if (result.action == knhv::NestedAction::EnterL2 ||
+        result.action == knhv::NestedAction::ReflectVmexit) {
         // the management bridge deliberately has no VMCS02 transition yet
         vcpu->NestedState->l2_running = 0;
         result.status = knhv::HvStatus::NestedUnavailable;
@@ -343,9 +370,7 @@ bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
                           result.value)) {
         return InjectUndefinedOrAbort(context, instruction_length);
     }
-    constexpr u64 kVmStatusFlags = knhv::kRflagsCarry | knhv::kRflagsZero;
-    context->Rflags = (context->Rflags & ~kVmStatusFlags) |
-                      (result.rflags & kVmStatusFlags);
+    context->Rflags = knhv::MergeVmxStatusFlags(context->Rflags, result.rflags);
     if (!VmWriteChecked(GUEST_RFLAGS, context->Rflags)) {
         // VMX status flags are architectural guest state.  Returning with
         // only the software frame updated would let L1 observe stale CF/ZF

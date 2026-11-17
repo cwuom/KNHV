@@ -49,7 +49,23 @@ NestedResult MakeVmfailByCurrentVmcs(NestedVcpu* vcpu,
                                      u32 instruction_length);
 bool AdvanceNestedGeneration(NestedVcpu* vcpu);
 NestedResult GenerationExhausted(NestedVcpu* vcpu, u32 instruction_length);
-void ClearVmInstructionError(NestedVcpu* vcpu);
+
+enum class VmxRegionStatus : u32 {
+    Valid,
+    InvalidAddress,
+    InvalidRevision,
+    VmxonPointer,
+};
+
+enum class EntryValidationStatus : u32 {
+    Valid,
+    InvalidControls,
+    InvalidHost,
+    InvalidGuest,
+};
+
+VmxRegionStatus CheckVmxRegion(NestedVcpu* vcpu, u64 operand_linear,
+                               u64* region_gpa, bool check_revision);
 
 NestedVmcs12* FindVmcs(NestedVcpu* vcpu, u64 region_gpa);
 const NestedVmcs12* FindVmcs(const NestedVcpu* vcpu, u64 region_gpa);
@@ -62,7 +78,10 @@ bool ValidateControlValue(const NestedVcpu* vcpu, const FieldRule& rule,
                           u64 value);
 bool IsAdmissionFeatureGranted(const NestedVcpu* vcpu, u64 required_features,
                                u64 required_ept_vpid_caps);
-bool ValidateEntryState(const NestedVcpu* vcpu, const NestedVmcs12& vmcs);
+EntryValidationStatus ValidateEntryState(const NestedVcpu* vcpu,
+                                          const NestedVmcs12& vmcs);
+EntryValidationStatus EvaluateEntryState(const NestedVcpu* vcpu,
+                                          const NestedVmcs12& vmcs);
 void SetVmcsReadOnly(NestedVmcs12* vmcs, u32 encoding, u64 value);
 bool WriteNestedVmcsFieldRaw(NestedVcpu* vcpu, u32 encoding, u64 value);
 

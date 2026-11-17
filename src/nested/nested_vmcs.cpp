@@ -1,7 +1,5 @@
 #include "nested_internal.h"
 
-#include "knhv_ept.h"
-
 namespace knhv {
 namespace nested_internal {
 namespace {
@@ -172,33 +170,20 @@ u64 FieldMask(u8 width) {
     return ~0ULL;
 }
 
-u64 ReadStoredField(const NestedVmcs12& vmcs, const FieldRule& rule) {
-    return vmcs.fields[FieldIndex(&rule)];
-}
-
 void WriteStoredField(NestedVmcs12& vmcs, const FieldRule& rule, u64 value) {
     vmcs.fields[FieldIndex(&rule)] = value & FieldMask(rule.width);
     vmcs.dirty_groups |= 1ULL << (rule.clean_group & 63U);
 }
 
-bool IsFixedCrValid(u64 value, u64 fixed0, u64 fixed1) {
-    if ((value & fixed0) != fixed0) return false;
-    if (fixed1 != 0 && (value & ~fixed1) != 0) return false;
-    return true;
-}
-
-bool IsEptPointerValid(u64 raw, u32 physical_bits) {
-    EptpConfig config = {};
-    if (!DecodeEptPointer(raw, &config)) return false;
-    config.generation = 1;
-    return IsEptpConfigValid(&config, physical_bits);
-}
-
 }  // namespace
 
 const FieldRule* FindFieldRule(u32 encoding) {
+    const bool high = (encoding & 1U) != 0;
+    const u32 full_encoding = encoding & ~1U;
     for (u32 index = 0; index < kFieldRuleCount; ++index) {
-        if (kFieldRules[index].encoding == encoding) {
+        if (kFieldRules[index].encoding == full_encoding &&
+            (!high || (kFieldRules[index].width == 8 &&
+                       (full_encoding & 0x6000U) == 0x2000U))) {
             return &kFieldRules[index];
         }
     }
@@ -261,16 +246,11 @@ NestedResult MakeSuccess(NestedAction action, u32 instruction_length,
                       value);
 }
 
-void ClearVmInstructionError(NestedVcpu* vcpu) {
-    if (vcpu == nullptr) return;
-    vcpu->instruction_error = 0;
-    NestedVmcs12* current = CurrentVmcs(vcpu);
-    if (current != nullptr) SetVmcsReadOnly(current, kVmcsFieldInstructionError,
-                                            0);
-}
-
 NestedResult MakeVmfail(NestedVcpu* vcpu, HvStatus status,
                         u32 instruction_error, u32 instruction_length) {
+    if (status == HvStatus::VmfailValid && CurrentVmcs(vcpu) == nullptr) {
+        status = HvStatus::VmfailInvalid;
+    }
     const bool valid = status == HvStatus::VmfailValid;
     if (vcpu != nullptr && valid) {
         vcpu->instruction_error = instruction_error;
@@ -338,7 +318,10 @@ void SetVmcsReadOnly(NestedVmcs12* vmcs, u32 encoding, u64 value) {
     if (vmcs == nullptr) return;
     const FieldRule* rule = FindFieldRule(encoding);
     if (rule == nullptr || FieldIndex(rule) >= kNestedVmcsFields) return;
-    vmcs->fields[FieldIndex(rule)] = value & FieldMask(rule->width);
+    const u32 index = FieldIndex(rule);
+    vmcs->fields[index] = (encoding & 1U) != 0
+        ? (vmcs->fields[index] & 0xFFFFFFFFULL) | (value << 32)
+        : value & FieldMask(rule->width);
 }
 
 bool ValidateControlValue(const NestedVcpu* vcpu, const FieldRule& rule,
@@ -407,113 +390,17 @@ bool IsAdmissionFeatureGranted(const NestedVcpu* vcpu, u64 required_features,
     return true;
 }
 
-bool ValidateEntryState(const NestedVcpu* vcpu, const NestedVmcs12& vmcs) {
-    if (vcpu == nullptr) return false;
-    const FieldRule* pin_rule = FindFieldRule(kVmcsFieldPinControls);
-    const FieldRule* primary_rule = FindFieldRule(kVmcsFieldPrimaryControls);
-    const FieldRule* secondary_rule =
-        FindFieldRule(kVmcsFieldSecondaryControls);
-    const FieldRule* exit_rule = FindFieldRule(kVmcsFieldExitControls);
-    const FieldRule* entry_rule = FindFieldRule(kVmcsFieldEntryControls);
-    const FieldRule* guest_cr0_rule = FindFieldRule(kVmcsFieldGuestCr0);
-    const FieldRule* guest_cr4_rule = FindFieldRule(kVmcsFieldGuestCr4);
-    const FieldRule* host_cr0_rule = FindFieldRule(kVmcsFieldHostCr0);
-    const FieldRule* host_cr4_rule = FindFieldRule(kVmcsFieldHostCr4);
-    const FieldRule* guest_rip_rule = FindFieldRule(kVmcsFieldGuestRip);
-    const FieldRule* guest_rsp_rule = FindFieldRule(kVmcsFieldGuestRsp);
-    const FieldRule* host_rip_rule = FindFieldRule(kVmcsFieldHostRip);
-    const FieldRule* host_rsp_rule = FindFieldRule(kVmcsFieldHostRsp);
-    const FieldRule* guest_rflags_rule = FindFieldRule(kVmcsFieldGuestRflags);
-    const FieldRule* ept_pointer_rule = FindFieldRule(kVmcsFieldEptPointer);
-    const FieldRule* vpid_rule = FindFieldRule(kVmcsFieldVpid);
-    if (pin_rule == nullptr || primary_rule == nullptr ||
-        secondary_rule == nullptr || exit_rule == nullptr ||
-        entry_rule == nullptr || guest_cr0_rule == nullptr ||
-        guest_cr4_rule == nullptr || host_cr0_rule == nullptr ||
-        host_cr4_rule == nullptr || guest_rip_rule == nullptr ||
-        guest_rsp_rule == nullptr || host_rip_rule == nullptr ||
-        host_rsp_rule == nullptr || guest_rflags_rule == nullptr ||
-        ept_pointer_rule == nullptr || vpid_rule == nullptr) {
-        return false;
-    }
-    const u64 primary = ReadStoredField(vmcs, *primary_rule);
-    const u64 secondary = ReadStoredField(vmcs, *secondary_rule);
-    if (!ValidateControlValue(vcpu, *pin_rule,
-                              ReadStoredField(vmcs, *pin_rule)) ||
-        !ValidateControlValue(vcpu, *primary_rule, primary) ||
-        !ValidateControlValue(vcpu, *secondary_rule, secondary) ||
-        !ValidateControlValue(vcpu, *exit_rule,
-                              ReadStoredField(vmcs, *exit_rule)) ||
-        !ValidateControlValue(vcpu, *entry_rule,
-                              ReadStoredField(vmcs, *entry_rule))) {
-        return false;
-    }
-    if ((secondary != 0) && (primary & kPrimaryActivateSecondary) == 0) {
-        return false;
-    }
-    const u64 guest_cr0 = ReadStoredField(vmcs, *guest_cr0_rule);
-    const u64 guest_cr4 = ReadStoredField(vmcs, *guest_cr4_rule);
-    const u64 host_cr0 = ReadStoredField(vmcs, *host_cr0_rule);
-    const u64 host_cr4 = ReadStoredField(vmcs, *host_cr4_rule);
-    if (!IsFixedCrValid(guest_cr0, vcpu->capabilities.cr0_fixed0,
-                        vcpu->capabilities.cr0_fixed1) ||
-        !IsFixedCrValid(host_cr0, vcpu->capabilities.cr0_fixed0,
-                        vcpu->capabilities.cr0_fixed1) ||
-        !IsFixedCrValid(guest_cr4, vcpu->capabilities.cr4_fixed0,
-                        vcpu->capabilities.cr4_fixed1) ||
-        !IsFixedCrValid(host_cr4, vcpu->capabilities.cr4_fixed0,
-                        vcpu->capabilities.cr4_fixed1)) {
-        return false;
-    }
-    const u64 guest_rip = ReadStoredField(vmcs, *guest_rip_rule);
-    const u64 guest_rsp = ReadStoredField(vmcs, *guest_rsp_rule);
-    const u64 host_rip = ReadStoredField(vmcs, *host_rip_rule);
-    const u64 host_rsp = ReadStoredField(vmcs, *host_rsp_rule);
-    if (!IsCanonicalAddress(guest_rip,
-                            vcpu->capabilities.linear_address_bits) ||
-        !IsCanonicalAddress(guest_rsp,
-                            vcpu->capabilities.linear_address_bits) ||
-        !IsCanonicalAddress(host_rip,
-                            vcpu->capabilities.linear_address_bits) ||
-        !IsCanonicalAddress(host_rsp,
-                            vcpu->capabilities.linear_address_bits)) {
-        return false;
-    }
-    const u64 rflags = ReadStoredField(vmcs, *guest_rflags_rule);
-    if ((rflags & 2ULL) == 0) return false;
-    if ((secondary & kNestedSecondaryEnableEpt) != 0) {
-        if (!IsAdmissionFeatureGranted(
-                vcpu, kVmxFeatureEpt,
-                kVmxEptVpidCapBasicEpt)) {
-            return false;
-        }
-        const u64 eptp = ReadStoredField(vmcs, *ept_pointer_rule);
-        if (!IsEptPointerValid(
-                eptp, vcpu->capabilities.max_physical_address_bits)) {
-            return false;
-        }
-    }
-    if ((secondary & kNestedSecondaryEnableVpid) != 0) {
-        if (!IsAdmissionFeatureGranted(vcpu, kVmxFeatureVpid, 0)) {
-            return false;
-        }
-        const u64 vpid = ReadStoredField(vmcs, *vpid_rule);
-        if (vpid == 0 || vpid > vcpu->capabilities.vpid_count) return false;
-    }
-    if ((secondary & kNestedSecondaryEnableVmfunc) != 0 &&
-        (!IsAdmissionFeatureGranted(vcpu, kVmxFeatureSecondaryControls, 0) ||
-         (vcpu->capabilities.feature_bits & kCapVirtualTlbFlush) == 0)) {
-        return false;
-    }
-    return true;
+EntryValidationStatus ValidateEntryState(const NestedVcpu* vcpu,
+                                          const NestedVmcs12& vmcs) {
+    return EvaluateEntryState(vcpu, vmcs);
 }
 
 // the VMX memory operand contains a physical GPA, not the region bytes
-bool ValidateVmxRegion(NestedVcpu* vcpu, u64 operand_linear,
-                       u64* region_gpa) {
+VmxRegionStatus CheckVmxRegion(NestedVcpu* vcpu, u64 operand_linear,
+                               u64* region_gpa, bool check_revision) {
     if (vcpu == nullptr || region_gpa == nullptr ||
         !IsLinearRangeCanonical(vcpu, operand_linear, sizeof(u64))) {
-        return false;
+        return VmxRegionStatus::InvalidAddress;
     }
     u64 region = 0;
     if (!ReadLinear(vcpu->memory, operand_linear, &region, sizeof(region),
@@ -523,14 +410,18 @@ bool ValidateVmxRegion(NestedVcpu* vcpu, u64 operand_linear,
                            vcpu->capabilities.max_physical_address_bits) ||
         region > ~0ULL - (kNestedPageSize - 1U) ||
         !IsPhysicalAddress(region + (kNestedPageSize - 1U),
-                           vcpu->capabilities.max_physical_address_bits) ||
-        vcpu->memory.read == nullptr) {
-        return false;
+                           vcpu->capabilities.max_physical_address_bits)) {
+        return VmxRegionStatus::InvalidAddress;
     }
+    // pointer rejection precedes any access to the referenced VMXON region
+    if (vcpu->vmxon_active != 0 && region == vcpu->vmxon_gpa) {
+        return VmxRegionStatus::VmxonPointer;
+    }
+    if (vcpu->memory.read == nullptr) return VmxRegionStatus::InvalidAddress;
     u32 revision = 0;
     if (!vcpu->memory.read(vcpu->memory.context, region, &revision,
                            sizeof(revision))) {
-        return false;
+        return VmxRegionStatus::InvalidAddress;
     }
     // validate every byte so a sparse or partially mapped page cannot be
     // mistaken for a usable VMX region
@@ -543,17 +434,24 @@ bool ValidateVmxRegion(NestedVcpu* vcpu, u64 operand_linear,
                               : static_cast<u32>(sizeof(scratch));
         if (!vcpu->memory.read(vcpu->memory.context, region + offset, scratch,
                                chunk)) {
-            return false;
+            return VmxRegionStatus::InvalidAddress;
         }
         offset += chunk;
     }
-    if ((revision & ~kNestedVmxRevisionMask) != 0 ||
-        (revision & kNestedVmxRevisionMask) !=
-        (vcpu->capabilities.vmx_revision & kNestedVmxRevisionMask)) {
-        return false;
+    if (check_revision &&
+        ((revision & ~kNestedVmxRevisionMask) != 0 ||
+         (revision & kNestedVmxRevisionMask) !=
+             (vcpu->capabilities.vmx_revision & kNestedVmxRevisionMask))) {
+        return VmxRegionStatus::InvalidRevision;
     }
     *region_gpa = region;
-    return true;
+    return VmxRegionStatus::Valid;
+}
+
+bool ValidateVmxRegion(NestedVcpu* vcpu, u64 operand_linear,
+                       u64* region_gpa) {
+    return CheckVmxRegion(vcpu, operand_linear, region_gpa, true) ==
+           VmxRegionStatus::Valid;
 }
 
 bool ReadNestedVmcsField(const NestedVcpu* vcpu, u32 encoding, u64* value) {
@@ -564,6 +462,7 @@ bool ReadNestedVmcsField(const NestedVcpu* vcpu, u32 encoding, u64* value) {
         return false;
     }
     *value = vmcs->fields[FieldIndex(rule)] & FieldMask(rule->width);
+    if ((encoding & 1U) != 0) *value >>= 32;
     return true;
 }
 
@@ -572,8 +471,11 @@ bool WriteNestedVmcsField(NestedVcpu* vcpu, u32 encoding, u64 value) {
     NestedVmcs12* vmcs = CurrentVmcs(vcpu);
     const FieldRule* rule = FindFieldRule(encoding);
     if (vmcs == nullptr || rule == nullptr || rule->writable == 0 ||
-        FieldIndex(rule) >= kNestedVmcsFields ||
-        (value & rule->reserved_zero_mask) != 0 ||
+        FieldIndex(rule) >= kNestedVmcsFields) return false;
+    if ((encoding & 1U) != 0) {
+        value = (vmcs->fields[FieldIndex(rule)] & 0xFFFFFFFFULL) | (value << 32);
+    }
+    if ((value & rule->reserved_zero_mask) != 0 ||
         (value & rule->reserved_one_mask) != rule->reserved_one_mask ||
         !ValidateControlValue(vcpu, *rule, value)) {
         return false;
@@ -589,6 +491,9 @@ bool WriteNestedVmcsFieldRaw(NestedVcpu* vcpu, u32 encoding, u64 value) {
     if (vmcs == nullptr || rule == nullptr || rule->writable == 0 ||
         FieldIndex(rule) >= kNestedVmcsFields) {
         return false;
+    }
+    if ((encoding & 1U) != 0) {
+        value = (vmcs->fields[FieldIndex(rule)] & 0xFFFFFFFFULL) | (value << 32);
     }
     WriteStoredField(*vmcs, *rule, value);
     return true;

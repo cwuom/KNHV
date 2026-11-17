@@ -17,6 +17,12 @@ constexpr u32 kNestedVmxRevisionMask = 0x7FFFFFFFU;
 
 constexpr u64 kRflagsCarry = 1ULL;
 constexpr u64 kRflagsZero = 1ULL << 6;
+constexpr u64 kVmxStatusFlags = 0x8D5ULL;
+
+constexpr u64 MergeVmxStatusFlags(u64 previous, u64 completion) {
+    return (previous & ~kVmxStatusFlags) |
+           (completion & (kRflagsCarry | kRflagsZero));
+}
 // bit zero selects a register destination or source where the instruction
 // permits it; bit two selects the VMWRITE memory source form
 constexpr u32 kInstructionOperandIsRegister = 1U << 0;
@@ -140,7 +146,8 @@ struct NestedVmcs12 {
     u32 revision;
     Vmcs12State state;
     u8 allocated;
-    u8 reserved[3];
+    u8 active;
+    u8 reserved[2];
     u64 fields[kNestedVmcsFields];
     u64 dirty_groups;
 };

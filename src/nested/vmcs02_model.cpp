@@ -159,7 +159,9 @@ bool ReadVmcs12Model(const NestedVcpu* vcpu, const NestedVmcs12* vmcs,
     model->size = sizeof(*model);
     model->version = kVmcs02ModelVersion;
     model->revision = vmcs->revision;
-    model->state = static_cast<u32>(vmcs->state);
+    model->state = static_cast<u32>(
+        vmcs->active != 0 && vmcs->state == Vmcs12State::Clear
+            ? Vmcs12State::Active : vmcs->state);
     u64 value = 0;
     if (!ReadField(vcpu, vmcs, kVmcsFieldPinControls, &value)) return false;
     model->pin_controls = static_cast<u32>(value);
@@ -422,7 +424,8 @@ EptCompositionResult ResolveVmcs02Ept(
     const u64 generation = binding == nullptr ? 0 : binding->generation;
     EptCompositionResult result =
         MakeVmcs02EptResult(EptCompositionStatus::Invalid, 0);
-    if (!IsVmcs02EptBindingValid(binding, capabilities) ||
+    if (binding == nullptr || capabilities == nullptr || query == nullptr ||
+        !IsVmcs02EptBindingValid(binding, capabilities) ||
         !IsEptCompositionQueryValid(query) ||
         !IsEptMappingTableWithinWidth(
             ept12_mappings, ept12_count,

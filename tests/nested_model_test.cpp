@@ -466,10 +466,10 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
               partial_vcpu.vmxon_active == 0);
 
     result = knhv::DispatchNestedInstruction(&vcpu, &instruction);
-    Check(state, "nested VMXON reports VMfailValid when already active",
-          result.status == knhv::HvStatus::VmfailValid &&
-              (result.rflags & knhv::kRflagsZero) != 0 &&
-              (result.rflags & knhv::kRflagsCarry) == 0);
+    Check(state, "nested VMXON without current VMCS reports VMfailInvalid",
+          result.status == knhv::HvStatus::VmfailInvalid &&
+              (result.rflags & knhv::kRflagsZero) == 0 &&
+              (result.rflags & knhv::kRflagsCarry) != 0);
 
     instruction = Instruction(knhv::VmxOpcode::Vmptrld);
     instruction.linear_operand = kVmcsOperandLinear;
@@ -558,7 +558,7 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
     result = knhv::DispatchNestedInstruction(&vcpu, &instruction);
     Check(state, "INVEPT rejects an invalid single-context EPTP",
           result.status == knhv::HvStatus::VmfailValid &&
-              result.instruction_error == 1);
+              result.instruction_error == 28);
 
     instruction.descriptor = 0x5000 | 6ULL | (3ULL << 3);
     result = knhv::DispatchNestedInstruction(&vcpu, &instruction);
@@ -814,7 +814,7 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
                                         &individual_invvpid);
     Check(state, "individual-address INVVPID requires a canonical address",
           individual_result.status == knhv::HvStatus::VmfailValid &&
-              individual_result.instruction_error == 1);
+              individual_result.instruction_error == 28);
 
     individual_invvpid.destination = 0;
     individual_invvpid.descriptor = (1ULL << 16) | 5ULL;
@@ -823,7 +823,7 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
                                         &individual_invvpid);
     Check(state, "INVVPID rejects nonzero reserved VPID bits",
           reserved_vpid_result.status == knhv::HvStatus::VmfailValid &&
-              reserved_vpid_result.instruction_error == 1);
+              reserved_vpid_result.instruction_error == 28);
 
     knhv::NestedAdmissionDecision all_only_admission =
         invalidation_admission;
@@ -851,7 +851,7 @@ void RunNestedModelContract(const fs::path& root, TestState& state) {
               all_only_vmxon_result.status == knhv::HvStatus::Success &&
               all_only_vmptrld_result.status == knhv::HvStatus::Success &&
               unsupported_type_result.status == knhv::HvStatus::VmfailValid &&
-              unsupported_type_result.instruction_error == 1);
+              unsupported_type_result.instruction_error == 28);
 
     TestMemory exhausted_memory;
     InitializeVmxOperands(exhausted_memory, kVmxonRegionGpa,

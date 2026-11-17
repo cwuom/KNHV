@@ -1,6 +1,8 @@
 // VM-exit dispatch and guest instruction emulation
 
 #include "vmm_internal.h"
+#include "knhv_nested.h"
+#include "knhv_vmx_arch.h"
 
 extern "C" PDRIVER_OBJECT g_HvDriverObject;
 // ensure controls respect the msr fixed bits
@@ -653,6 +655,13 @@ bool HandleCrAccess(GuestContext* c) {
                 g_VcpuData && cpuId < g_ProcessorCount
                     ? &g_VcpuData[cpuId]
                     : nullptr;
+            const bool virtualVmxActive = currentVcpu &&
+                currentVcpu->NestedState &&
+                currentVcpu->NestedState->vmxon_active != 0;
+            if (!knhv::IsVirtualCr4WriteAllowed(virtualVmxActive, value)) {
+                InjectGuestException(c, 13, true, 0);
+                return false;
+            }
             if ((value & CR4_PKE) != 0 &&
                 (!currentVcpu || (currentVcpu->HostXcr0 & XCR0_PKRU) == 0)) {
                 InjectGuestException(c, 13, true, 0);

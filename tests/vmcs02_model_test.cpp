@@ -140,6 +140,17 @@ void CheckVmcs02Build(TestState& state) {
                                  &query)
                   .status == static_cast<std::uint32_t>(
                   knhv::EptCompositionStatus::Stale));
+    const auto invalid = static_cast<std::uint32_t>(
+        knhv::EptCompositionStatus::Invalid);
+    Check(state, "VMCS02 EPT resolution rejects a null binding",
+          knhv::ResolveVmcs02Ept(nullptr, &capabilities, ept12, 1,
+                                 ept01, 1, &query).status == invalid);
+    Check(state, "VMCS02 EPT resolution rejects null capabilities",
+          knhv::ResolveVmcs02Ept(&binding, nullptr, ept12, 1,
+                                 ept01, 1, &query).status == invalid);
+    Check(state, "VMCS02 EPT resolution rejects a null query",
+          knhv::ResolveVmcs02Ept(&binding, &capabilities, ept12, 1,
+                                 ept01, 1, nullptr).status == invalid);
 
     const knhv::VpidLease lease = MakeL2Lease(policy);
     knhv::Vmcs02VpidBinding vpid_binding = {};

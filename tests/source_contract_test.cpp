@@ -141,6 +141,8 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
     const std::string nested_model_test =
         Source(root, "tests/nested_model_test.cpp", state);
     const std::string vmcs = Source(root, "src/nested/nested_vmcs.cpp", state);
+    const std::string arch_rules =
+        Source(root, "src/nested/vmx_arch_rules.cpp", state);
     const std::string instructions =
         Source(root, "src/nested/nested_instructions.cpp", state);
     const std::string native_bridge =
@@ -191,7 +193,8 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               Contains(native_bridge, "context->HaltVm = 1"));
     Check(state, "nested EPT paths validate the complete EPTP encoding",
           Contains(instructions, "DecodeEptPointer") &&
-              Contains(vmcs, "IsEptPointerValid") &&
+              Contains(arch_rules, "DecodeEptPointer") &&
+              Contains(arch_rules, "IsEptpConfigValid") &&
               Contains(nested_model_test, "invalid EPTP encoding"));
     Check(state, "nested layer admission is explicit and fail-closed",
           Contains(admission_header, "NestedLayerOffer") &&
