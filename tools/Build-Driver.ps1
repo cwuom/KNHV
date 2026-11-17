@@ -149,6 +149,35 @@ if (-not $ninja) {
     }
 }
 
+function Invoke-CMakeWithoutConsole([string]$CMakePath, [string[]]$CMakeArguments) {
+    # MSVC emits /showIncludes using its localized byte encoding. keep CMake's
+    # detection and Ninja's compilation independent of the parent console
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $CMakePath
+    $startInfo.WorkingDirectory = $repoRoot
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $quotedArguments = foreach ($argument in $CMakeArguments) {
+        $escaped = $argument -creplace '(\\*)"', '$1$1\"' -creplace '(\\+)$', '$1$1'
+        '"' + $escaped + '"'
+    }
+    $startInfo.Arguments = $quotedArguments -join ' '
+
+    $cmakeProcess = [Diagnostics.Process]::Start($startInfo)
+    try {
+        $stdout = $cmakeProcess.StandardOutput.ReadToEndAsync()
+        $stderr = $cmakeProcess.StandardError.ReadToEndAsync()
+        $cmakeProcess.WaitForExit()
+        Write-Host -NoNewline ($stdout.GetAwaiter().GetResult())
+        Write-Host -NoNewline ($stderr.GetAwaiter().GetResult())
+        return $cmakeProcess.ExitCode
+    } finally {
+        $cmakeProcess.Dispose()
+    }
+}
+
 function Select-VisualStudioGenerator([string]$CMakePath, [string]$DevCmdPath) {
     $helpText = (& $CMakePath --help 2>$null) -join "`n"
     $supported = @([regex]::Matches(
@@ -217,14 +246,33 @@ $configureArgs += @(
 if ($WdkRoot) { $configureArgs += "-DWDK_CONTENT_ROOT=$WdkRoot" }
 
 Write-Host "Configuring $generator in $BuildDirectory"
-& $cmake @configureArgs
-if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE." }
+if ($generator -eq "Ninja") {
+    $configureExit = Invoke-CMakeWithoutConsole $cmake $configureArgs
+} else {
+    & $cmake @configureArgs
+    $configureExit = $LASTEXITCODE
+}
+if ($configureExit -ne 0) { throw "CMake configure failed with exit code $configureExit." }
 if ($ConfigureOnly) { exit 0 }
 
 $buildArgs = @("--build", $BuildDirectory, "--config", $Configuration, "--parallel")
 Write-Host "Building KNHV ($Configuration)"
-& $cmake @buildArgs
-if ($LASTEXITCODE -ne 0) { throw "CMake build failed with exit code $LASTEXITCODE." }
+if ($generator -eq "Ninja") {
+    $buildExit = Invoke-CMakeWithoutConsole $cmake $buildArgs
+} else {
+    & $cmake @buildArgs
+    $buildExit = $LASTEXITCODE
+}
+if ($buildExit -ne 0) { throw "CMake build failed with exit code $buildExit." }
+
+if ($generator -eq "Ninja") {
+    $launchObject = 'CMakeFiles/KNHV.dir/src/vmx/vmx_launch.cpp.obj'
+    $dependencies = & $ninja.Source -C $BuildDirectory -t deps $launchObject
+    if ($LASTEXITCODE -ne 0 -or
+        -not ($dependencies -match '^\s+.*[/\\]vmm_internal\.h\s*$')) {
+        throw "Ninja did not record MSVC header dependencies. Use -BuildDirectory with a new path."
+    }
+}
 
 # Report every independent artifact explicitly. A kernel driver is not
 # launched by VS Code; the SYS is loaded by the service manager and the
