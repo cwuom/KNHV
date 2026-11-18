@@ -17,7 +17,6 @@ constexpr u64 kCr4Pae = 1U << 5;
 constexpr u64 kEferLmeLmaNxe = (1U << 11) | (1U << 10) | (1U << 8);
 
 struct ProbeEptReadback {
-    const VmxProbeGuestPageTables& tables;
     const VmxProbeEptPlan& plan;
     const Ept12Memory& memory;
     u64 eptp;
@@ -42,7 +41,7 @@ bool ReadProbeGuestTableEntry(void* context, u64 gpa, void* destination, u32 len
     return true;
 }
 
-bool MatchesProbeEptMapping(const ProbeEptReadback& view, u64 gpa, u32 access,
+u64 ResolveProbeEptMapping(const ProbeEptReadback& view, u64 gpa, u32 access,
                            u32 expected_permissions) {
     const u64 offset = gpa % kEptPageSize;
     for (u32 index = 0; index < view.plan.count; ++index) {
@@ -52,23 +51,40 @@ bool MatchesProbeEptMapping(const ProbeEptReadback& view, u64 gpa, u32 access,
         const Ept12WalkRequest request{view.eptp, gpa, kVmxEptVpidCapBasicEpt,
                                       view.physical_bits, access, 0};
         const auto result = WalkEpt12(&request, &view.memory);
-        return expected.permissions == expected_permissions &&
+        const bool matches = expected.permissions == expected_permissions &&
                result.kind == Ept12WalkKind::Mapping &&
                result.page_size == kEptPageSize && result.dependency_count == kVmxProbeEptTableCount &&
                result.l1_gpa == expected.host_physical + offset &&
                result.effective_permissions == expected_permissions &&
                result.memory_type == kEptMemoryTypeWb && !result.ignore_pat;
+        return matches ? result.l1_gpa : 0;
     }
-    return false;
+    return 0;
 }
 
 bool ReadEptBackedProbeGuestTableEntry(void* context, u64 gpa, void* destination, u32 length) {
-    if (context == nullptr || destination == nullptr || length != sizeof(u64)) return false;
+    if (context == nullptr || destination == nullptr || length != sizeof(u64) ||
+        gpa % sizeof(u64) != 0 || gpa < kVmxProbeGuestTableBase ||
+        gpa - kVmxProbeGuestTableBase >= sizeof(VmxProbeGuestPageTables)) return false;
     const auto& view = *static_cast<const ProbeEptReadback*>(context);
-    const auto* entry = ProbeGuestTableEntry(view.tables, gpa);
-    if (entry == nullptr || !MatchesProbeEptMapping(view, gpa, kEptPermissionRead,
-            kEptPermissionRead | kEptPermissionWrite)) return false;
-    memcpy(destination, entry, length);
+    const u64 physical = ResolveProbeEptMapping(view, gpa, kEptPermissionRead,
+        kEptPermissionRead | kEptPermissionWrite);
+    return physical != 0 && view.memory.read(view.memory.context, physical, destination, length);
+}
+
+bool VerifyResidentGuestTables(const ProbeEptReadback& view, const VmxProbeGuestPageTables& tables) {
+    for (u32 level = 0; level < kVmxProbeGuestTablePages; ++level) {
+        const u64 gpa = VmxProbeGuestPageGpa(kVmxProbePayloadPageCount + level);
+        const u64 frame = ResolveProbeEptMapping(view, gpa, kEptPermissionRead,
+            kEptPermissionRead | kEptPermissionWrite);
+        if (frame == 0) return false;
+        for (u32 index = 0; index < kVmxProbeEptEntriesPerTable; ++index) {
+            u64 entry = 0;
+            const u64 physical = frame + index * sizeof(entry);
+            if (!view.memory.read(view.memory.context, physical, &entry, sizeof(entry)) ||
+                entry != tables.entries[level][index]) return false;
+        }
+    }
     return true;
 }
 
@@ -101,8 +117,8 @@ bool CheckProbePage(const GuestAddressSpace& space, const GuestPhysicalMemory& m
     if (ept != nullptr) {
         const u32 access = allowed == GuestAccess::Execute ? kEptPermissionExecute
                                                            : kEptPermissionWrite;
-        if (!MatchesProbeEptMapping(*ept, translation.guest_physical, access,
-                                    kEptPermissionRead | access)) return false;
+        if (ResolveProbeEptMapping(*ept, translation.guest_physical, access,
+                                   kEptPermissionRead | access) == 0) return false;
     }
     const auto fault = WalkGuestLinear(space, memory, page, denied, segment, &translation);
     return fault.outcome == GuestMemoryOutcome::ArchitecturalFault &&
@@ -173,13 +189,14 @@ bool VerifyVmxProbeCombinedTranslations(const GuestAddressSpace& space,
     VmxProbeEptPlan plan = {};
     u64 encoded_eptp = 0;
     if (space.cr3 != kVmxProbeGuestTableBase || space.cpl != 0 ||
+        space.max_physical_address_bits != physical_bits || readback.read == nullptr ||
         !HasOnlyProbeEntries(tables) ||
         !BuildVmxProbeEptPlan(inventory, inventory.identity, eptp, physical_bits, plan) ||
         !HasExpectedProbeInventory(inventory) ||
         !BuildEptPointer(&plan.eptp, &encoded_eptp)) return false;
-    ProbeEptReadback view{tables, plan, readback, encoded_eptp, physical_bits};
+    ProbeEptReadback view{plan, readback, encoded_eptp, physical_bits};
     const GuestPhysicalMemory memory{&view, ReadEptBackedProbeGuestTableEntry, nullptr};
-    return VerifyProbeGuestWalks(space, memory, &view);
+    return VerifyResidentGuestTables(view, tables) && VerifyProbeGuestWalks(space, memory, &view);
 }
 
 }  // namespace knhv

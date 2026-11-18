@@ -41,9 +41,9 @@ struct ResidentProbeSelftestResult {
     VmxProbeAddressSample address;
 };
 
-struct ResidentEptReadback {
-    const ProbeSelftestStorage& storage;
-    const VmxProbeEptTableFrames& frames;
+struct ResidentPagingReadback {
+    ProbeSelftestStorage& storage;
+    const VmxProbePageInventory& inventory;
 };
 
 void* ResidentPage(ProbeSelftestStorage& storage, u32 index) {
@@ -57,12 +57,12 @@ void* ResidentPage(ProbeSelftestStorage& storage, u32 index) {
 bool ReadResidentProbeEntry(void* context, u64 physical, void* destination, u32 length) {
     if (context == nullptr || destination == nullptr || length != sizeof(u64) ||
         (physical % sizeof(u64)) != 0) return false;
-    const auto& view = *static_cast<const ResidentEptReadback*>(context);
-    for (u32 level = 0; level < kVmxProbeEptTableCount; ++level) {
-        const auto base = view.frames.physical[level];
+    const auto& view = *static_cast<const ResidentPagingReadback*>(context);
+    for (u32 index = kVmxProbePayloadPageCount; index < kResidentPageCount; ++index) {
+        const auto base = view.inventory.pages[index].backing_physical;
         if (physical < base || physical - base >= PAGE_SIZE) continue;
-        RtlCopyMemory(destination,
-                      view.storage.ept_tables[level] + (physical - base), length);
+        const auto* page = static_cast<const UCHAR*>(ResidentPage(view.storage, index));
+        RtlCopyMemory(destination, page + (physical - base), length);
         return true;
     }
     return false;
@@ -101,7 +101,7 @@ NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
     for (u32 level = 0; level < kVmxProbeEptTableCount; ++level) {
         RtlCopyMemory(storage.ept_tables[level], storage.image.entries[level], PAGE_SIZE);
     }
-    ResidentEptReadback view{storage, frames};
+    ResidentPagingReadback view{storage, inventory};
     const Ept12Memory readback{&view, ReadResidentProbeEntry};
     if (!VerifyVmxProbeEptTableCopy(inventory, storage.image, frames,
                                    address.physical_bits, readback)) {

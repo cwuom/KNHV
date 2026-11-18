@@ -404,6 +404,28 @@ void CheckGuestPageTables(TestState& state) {
           !knhv::VerifyVmxProbeGuestTranslations(space, *tables));
 }
 
+struct CombinedProbeReadback {
+    knhv::VmxProbeEptImage& ept;
+    const knhv::VmxProbePageInventory& registration;
+    knhv::VmxProbeGuestPageTables& guest;
+    knhv::u32 guest_reads = 0;
+};
+
+bool ReadCombinedEntry(void* context, knhv::u64 physical, void* destination, knhv::u32 size) {
+    using namespace knhv;
+    auto& view = *static_cast<CombinedProbeReadback*>(context);
+    if (ReadImageEntry(&view.ept, physical, destination, size)) return true;
+    if (destination == nullptr || size != sizeof(u64) || physical % sizeof(u64) != 0) return false;
+    for (u32 level = 0; level < kVmxProbeGuestTablePages; ++level) {
+        const auto frame = view.registration.pages[kVmxProbePayloadPageCount + level].backing_physical;
+        if (physical < frame || physical - frame >= kEptPageSize) continue;
+        ++view.guest_reads;
+        memcpy(destination, &view.guest.entries[level][(physical - frame) / sizeof(u64)], size);
+        return true;
+    }
+    return false;
+}
+
 void CheckCombinedProbeTranslations(TestState& state) {
     auto inventory = MakeImageInventory();
     for (knhv::u32 index = 0; index < knhv::kVmxProbeGuestPageCount; ++index) {
@@ -415,13 +437,36 @@ void CheckCombinedProbeTranslations(TestState& state) {
     const auto eptp = MakeEptp();
     const bool prepared = knhv::BuildVmxProbeEptImage(
         inventory, kIdentity, eptp, kPhysicalBits, kTableFrames, *resident);
-    const knhv::Ept12Memory memory{resident.get(), ReadImageEntry};
+    const auto registration = inventory;
+    auto resident_tables = std::make_unique<knhv::VmxProbeGuestPageTables>(*tables);
+    CombinedProbeReadback readback{*resident, registration, *resident_tables};
+    const knhv::Ept12Memory memory{&readback, ReadCombinedEntry};
     const auto verify = [&] {
         return knhv::VerifyVmxProbeCombinedTranslations(
             space, *tables, inventory, eptp, kPhysicalBits, memory);
     };
     Check(state, "combined probe walk resolves private page tables and final payload frames",
-          prepared && verify());
+          prepared && verify() && readback.guest_reads >=
+              knhv::kVmxProbeGuestTablePages * knhv::kVmxProbeEptEntriesPerTable);
+    const knhv::Ept12Memory ept_only{resident.get(), ReadImageEntry};
+    Check(state, "combined probe walk requires readable guest backing beyond the EPT control pages",
+          prepared && !knhv::VerifyVmxProbeCombinedTranslations(
+              space, *tables, inventory, eptp, kPhysicalBits, ept_only));
+
+    auto wider_space = space;
+    ++wider_space.max_physical_address_bits;
+    Check(state, "combined probe walk rejects a different physical width on the guest side",
+          !knhv::VerifyVmxProbeCombinedTranslations(
+              wider_space, *tables, inventory, eptp, kPhysicalBits, memory));
+    const auto guest_root = resident_tables->entries[0][0];
+    resident_tables->entries[0][0] = 0;
+    Check(state, "a valid guest-table image cannot mask an invalid resident root", !verify());
+    resident_tables->entries[0][0] = guest_root;
+    const auto last = knhv::kVmxProbeEptEntriesPerTable - 1U;
+    resident_tables->entries[3][last] = resident_tables->entries[3][3];
+    Check(state, "combined readback checks unused entries in the last resident guest table",
+          !verify());
+    resident_tables->entries[3][last] = 0;
 
     auto& leaves = resident->entries[3];
     const auto root = leaves[4];
