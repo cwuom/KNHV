@@ -338,7 +338,9 @@ VmxProbeRoundDecision VmxProbeRoundTrip::Observe(const VmxProbeRoundExit& observ
     const u64 entry_sequence = request_.launch_sequence + (resuming ? 1U : 0U);
     const u64 entry_rip = kVmxProbeCodeGpa + (resuming ? kRoundBytes : 0U);
     const auto entry = resuming ? VmxProbeRoundEntry::Resume : VmxProbeRoundEntry::Launch;
-    if (result_ == nullptr || !MatchesProbeIdentity(observation.identity, request_.identity) ||
+    if (observation.vmcs_frame != hardware_.vmcs_frame ||
+        observation.ept_pointer != hardware_.ept_pointer ||
+        result_ == nullptr || !MatchesProbeIdentity(observation.identity, request_.identity) ||
         !IsWithinTimeWindow(observation.observed_tsc) ||
         observation.entry != entry || observation.entry_sequence != entry_sequence ||
         observation.entry_rip != entry_rip || observation.guest_rip != entry_rip + kStoreBytes ||

@@ -42,6 +42,9 @@ struct VmxProbeRoundExit {
     u32 instruction_bytes;
     // the owner samples physical TSC on the same CPU after the guest stops
     u64 observed_tsc;
+    // the owner identifies the actual hardware context that produced the exit
+    u64 vmcs_frame;
+    u64 ept_pointer;
 };
 
 struct VmxProbeEntryRequest {

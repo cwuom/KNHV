@@ -15,10 +15,12 @@ constexpr VmxProbeHardwareBinding kHardware{kRun.identity, kRun.launch_sequence,
 constexpr VmxProbeTimerCapability kTimer{9, 2, 3};
 constexpr VmxProbeEntryRequest kLaunchRequest{kRun.identity, 17, 110, VmxProbeRoundEntry::Launch};
 constexpr VmxProbeRoundExit kLaunchExit{
-    kRun.identity, 17, 0x1000, 0x100A, VmxProbeRoundEntry::Launch, 10, 2, 130};
+    kRun.identity, 17, 0x1000, 0x100A, VmxProbeRoundEntry::Launch, 10, 2, 130,
+    kHardware.vmcs_frame, kHardware.ept_pointer};
 constexpr VmxProbeEntryRequest kResumeRequest{kRun.identity, 18, 140, VmxProbeRoundEntry::Resume};
 constexpr VmxProbeRoundExit kResumeExit{
-    kRun.identity, 18, 0x100C, 0x1016, VmxProbeRoundEntry::Resume, 10, 2, 160};
+    kRun.identity, 18, 0x100C, 0x1016, VmxProbeRoundEntry::Resume, 10, 2, 160,
+    kHardware.vmcs_frame, kHardware.ept_pointer};
 
 struct ProbeRun {
     VmxProbePayloadPage code = {};
@@ -619,6 +621,55 @@ bool ConfirmRecoveryForEntry(ProbeRun& run, u64 current_entry, u64 stale_entry) 
     return run.trip.TryReleasePages() && !run.trip.TryReleasePages();
 }
 
+bool RejectsForeignExit(const VmxProbeRoundExit& foreign) {
+    ProbeRun run;
+    if (!run.Start()) return false;
+    const bool resuming = foreign.entry == VmxProbeRoundEntry::Resume;
+    if (resuming) {
+        run.WriteSlots(kRun.ticket, 0);
+        if (run.trip.Observe(kLaunchExit).action != VmxProbeRoundAction::AwaitResume ||
+            run.Authorize(kResumeRequest, kTimer).action != VmxProbeRoundAction::Resume) {
+            return false;
+        }
+    }
+
+    const VmxProbeRoundExit& expected = resuming ? kResumeExit : kLaunchExit;
+    const u64 stale_entry = resuming ? kLaunchExit.entry_sequence : 0;
+    auto foreign_binding = kHardware;
+    foreign_binding.vmcs_frame = foreign.vmcs_frame;
+    foreign_binding.ept_pointer = foreign.ept_pointer;
+    run.WriteSlots(kRun.ticket, resuming ? ~kRun.ticket : 0);
+    return Rejected(run.trip.Observe(foreign)) && Rejected(run.trip.Observe(expected)) &&
+           Rejected(run.Authorize(kResumeRequest, kTimer)) &&
+           !run.trip.AcknowledgeRecovery(foreign_binding, expected.entry_sequence,
+                                         VmxProbeRecoveryStep::HostQuiescent) &&
+           ConfirmRecoveryForEntry(run, expected.entry_sequence, stale_entry);
+}
+
+void CheckExitHardwareBinding(TestState& state) {
+    auto launch = kLaunchExit;
+    launch.vmcs_frame += kEptPageSize;
+    Check(state, "the first exit cannot come from another VMCS frame",
+          RejectsForeignExit(launch));
+    launch = kLaunchExit;
+    launch.ept_pointer += kEptPageSize;
+    Check(state, "the first exit cannot come from another EPT pointer",
+          RejectsForeignExit(launch));
+
+    auto resume = kResumeExit;
+    resume.vmcs_frame += kEptPageSize;
+    Check(state, "the resumed exit cannot come from another VMCS frame",
+          RejectsForeignExit(resume));
+    resume = kResumeExit;
+    resume.ept_pointer ^= 1ULL << 6U;
+    Check(state, "the resumed exit must have the exact EPT pointer including attributes",
+          RejectsForeignExit(resume));
+    resume.vmcs_frame = 0;
+    resume.ept_pointer = 0;
+    Check(state, "valid marker and RIP values cannot replace missing exit hardware identity",
+          RejectsForeignExit(resume));
+}
+
 void CheckChangedEntryMappings(TestState& state) {
     {
         auto storage = std::make_unique<ProbeRun>();
@@ -793,6 +844,7 @@ void RunVmxProbeRoundTripContract(TestState& state) {
     CheckHardwareBinding(state);
     CheckPrivateVmcsBinding(state);
     CheckHardwareRecovery(state);
+    CheckExitHardwareBinding(state);
     CheckChangedEntryMappings(state);
     CheckChangedEntryRegistration(state);
     CheckEntryVerificationSequence(state);
