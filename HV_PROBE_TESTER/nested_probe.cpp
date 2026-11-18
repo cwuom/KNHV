@@ -6,6 +6,7 @@
 #include <cstring>
 #include <cwchar>
 
+#include "guest_operand_probe.h"
 #include "knhv_control_ioctl.h"
 
 namespace {
@@ -22,7 +23,10 @@ constexpr knhv::u8 kTestProviderGuid[16] = {
 };
 constexpr knhv::u64 kVmxonOperandLinear = 0U;
 constexpr knhv::u64 kVmcsOperandLinear = sizeof(knhv::u64);
+constexpr knhv::u32 kSyntheticGuestPages = 16U;
+constexpr knhv::u64 kSyntheticVmcsGpa = 2ULL * knhv::kNestedPageSize;
 constexpr knhv::u64 kPrimaryActivateSecondary = 1ULL << 31;
+using knhv::probe::MakeInstruction;
 
 struct ProbeState {
     unsigned passed = 0;
@@ -136,7 +140,7 @@ bool RegisterClient(HANDLE device, knhv::u64 request_id,
     request.registration.security_policy_version = kTestPolicyVersion;
     request.registration.advertised_features = kRequestedFeatures;
     request.registration.max_vcpus = 1U;
-    request.registration.max_guest_pages = 16U;
+    request.registration.max_guest_pages = kSyntheticGuestPages;
     request.registration.policy_hash = kTestPolicyHash;
     DWORD returned = 0;
     if (DeviceIoControl(device, IOCTL_KNHV_REGISTER_CLIENT, &request,
@@ -247,15 +251,6 @@ bool ReleaseLeaseV2(HANDLE device, knhv::u64 request_id,
            response.status == knhv::HvStatus::Success;
 }
 
-knhv::VmxInstruction MakeInstruction(knhv::VmxOpcode opcode) {
-    knhv::VmxInstruction instruction = {};
-    instruction.version = knhv::kNestedModelVersion;
-    instruction.size = static_cast<knhv::u32>(sizeof(instruction));
-    instruction.opcode = opcode;
-    instruction.instruction_length = 3U;
-    return instruction;
-}
-
 bool SendInstruction(HANDLE device, knhv::u64 request_id,
                      const knhv::HvSessionKey& session,
                      const knhv::VmxInstruction& instruction,
@@ -355,6 +350,22 @@ bool WriteVmcsField(HANDLE device, knhv::u64* request_id,
                         knhv::NestedAction::ResumeL1);
 }
 
+bool CheckGuestOperandSequence(HANDLE device, knhv::u64& request_id,
+                                const knhv::HvSessionKey& session,
+                                ProbeState* state) {
+    const auto send = [&](const knhv::VmxInstruction& instruction,
+                          knhv::NestedResult& result) {
+        return SendInstruction(device, request_id++, session, instruction, &result);
+    };
+    const auto checks = knhv::probe::CheckGuestOperands(
+        send, kSyntheticGuestPages * knhv::kNestedPageSize, kSyntheticVmcsGpa);
+    Check(state, "VMX page-end operand round trip", checks.page_end_roundtrip);
+    Check(state, "VMX cross-boundary operand rejected", checks.split_rejected);
+    Check(state, "VMX page-end unchanged after rejection", checks.page_end_preserved);
+    return checks.page_end_roundtrip && checks.split_rejected &&
+           checks.page_end_preserved;
+}
+
 bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
                        const knhv::HvSessionKey& session, ProbeState* state) {
     if (request_id == nullptr) return false;
@@ -380,6 +391,9 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
     if (!SendInstruction(device, (*request_id)++, session, instruction, &result) ||
         !ExpectResult(state, "VMPTRLD", result, knhv::HvStatus::Success,
                       knhv::NestedAction::ResumeL1)) {
+        return false;
+    }
+    if (!CheckGuestOperandSequence(device, *request_id, session, state)) {
         return false;
     }
 

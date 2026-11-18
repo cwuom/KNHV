@@ -207,7 +207,9 @@ nested-model device contract:
 
 The full probe opens `\\.\KNHVNestedTest`, registers the known laboratory
 provider, and exercises VMXON, VMCS12 setup, VMLAUNCH, reflected L2 exits,
-VMRESUME, VMXOFF, and session release. It does not execute physical VMX
+VMRESUME, VMXOFF, and session release. Before entry it verifies page-end
+operand readback, rejection of a cross-boundary write, and preservation of
+the original bytes. It does not execute physical VMX
 instructions or verify a physical BootL0/VMCS02/EPT02 implementation.
 
 On an isolated target where `KNHV.sys` is already running, the native VMX

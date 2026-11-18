@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include "guest_operand_probe.h"
 #include "synthetic_guest_backing.h"
 
 #include <array>
@@ -242,6 +243,43 @@ void CheckFailureObservation(TestState& state, knhv::SyntheticGuestBacking& back
               failure.memory.outcome == GuestMemoryOutcome::Success);
 }
 
+void CheckTargetProbe(TestState& state, knhv::SyntheticGuestBacking& backing,
+                      knhv::NestedVcpu& vcpu) {
+    const auto current_vmcs = vcpu.current_vmcs_gpa;
+    constexpr auto guest_bytes = knhv::kSyntheticGuestDataBytes;
+    knhv::u64 request_id = 100U;
+    const auto send = [&](const knhv::VmxInstruction& instruction,
+                          knhv::NestedResult& result) {
+        result = knhv::DispatchSyntheticInstruction(backing, vcpu, instruction,
+                                                   request_id++);
+        return true;
+    };
+    const auto passed =
+        knhv::probe::CheckGuestOperands(send, guest_bytes, current_vmcs);
+    Check(state, "target operand probe accepts the isolated model",
+          passed.page_end_roundtrip && passed.split_rejected &&
+              passed.page_end_preserved);
+
+    bool changed = false;
+    const auto send_with_partial_write = [&](const knhv::VmxInstruction& instruction,
+                                             knhv::NestedResult& result) {
+        if (!send(instruction, result)) return false;
+        if (instruction.opcode == knhv::VmxOpcode::Vmptrst &&
+            result.status == knhv::HvStatus::VmfailInvalid) {
+            const auto low = static_cast<knhv::u32>(current_vmcs);
+            changed = vcpu.memory.write(vcpu.memory.context,
+                                        guest_bytes - sizeof(low), &low,
+                                        sizeof(low));
+        }
+        return true;
+    };
+    const auto failed = knhv::probe::CheckGuestOperands(
+        send_with_partial_write, guest_bytes, current_vmcs);
+    Check(state, "target operand probe detects a rejected write with a side effect",
+          changed && failed.page_end_roundtrip && failed.split_rejected &&
+              !failed.page_end_preserved);
+}
+
 void CheckLegacyDispatch(TestState& state) {
     auto backing = std::make_unique<knhv::SyntheticGuestBacking>();
     auto vcpu = std::make_unique<knhv::NestedVcpu>();
@@ -296,6 +334,7 @@ void CheckLegacyDispatch(TestState& state) {
               vcpu->current_vmcs_gpa == region_low);
     CheckSplitWrites(state, *backing, *vcpu);
     CheckFailureObservation(state, *backing, *vcpu);
+    CheckTargetProbe(state, *backing, *vcpu);
     Check(state, "synthetic VMXOFF still completes after an operand failure",
           invoke(knhv::VmxOpcode::Vmxoff).status == knhv::HvStatus::Success &&
               vcpu->vmxon_active == 0);

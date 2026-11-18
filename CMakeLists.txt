@@ -562,6 +562,7 @@ if(KNHV_BUILD_TESTS)
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/include"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/control"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/nested"
+                               "${CMAKE_CURRENT_SOURCE_DIR}/HV_PROBE_TESTER"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/boot")
     if(_knhv_user_toolchain_libdirs)
         target_link_directories(KNHV_ContractTests PRIVATE
