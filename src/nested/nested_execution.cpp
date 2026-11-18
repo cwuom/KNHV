@@ -17,7 +17,7 @@ bool IsVersionedSizeValid(u32 version, u32 size, u32 required) {
 }
 
 bool IsStateValueValid(u32 state) {
-    return state <= static_cast<u32>(NestedExecutionState::Quarantined);
+    return state <= static_cast<u32>(NestedExecutionState::ReflectedToL1);
 }
 
 bool IsIdentityValid(const NestedExecutionContext& context) {
@@ -49,6 +49,26 @@ bool IsGenerationMatch(const NestedExecutionContext* context,
                        u64 expected_generation) {
     return expected_generation != 0 && context != nullptr &&
            context->generation == expected_generation;
+}
+
+NestedExecutionStatus FinishPendingExit(NestedExecutionContext* context,
+                                         u64 expected_generation,
+                                         NestedExecutionState next_state) {
+    if (!IsNestedExecutionContextValid(context)) {
+        return NestedExecutionStatus::InvalidParameter;
+    }
+    if (!IsGenerationMatch(context, expected_generation)) {
+        return NestedExecutionStatus::GenerationMismatch;
+    }
+    const auto state = static_cast<NestedExecutionState>(context->state);
+    if (state != NestedExecutionState::ExitPending) {
+        return state == NestedExecutionState::Quarantined
+                   ? NestedExecutionStatus::QuarantineRequired
+                   : NestedExecutionStatus::StateConflict;
+    }
+    ClearPendingExit(context);
+    context->state = static_cast<u32>(next_state);
+    return NestedExecutionStatus::Success;
 }
 
 bool MatchesCurrentVmcs12(const Vmcs02Image& image, const Vmcs12Model& vmcs12,
@@ -120,11 +140,8 @@ bool IsNestedExecutionContextValid(const NestedExecutionContext* context) {
     if (state == NestedExecutionState::ExitPending) {
         return context->pending_exit_sequence != 0;
     }
-    if (state == NestedExecutionState::Prepared ||
-        state == NestedExecutionState::Running) {
-        return context->pending_exit_sequence == 0;
-    }
-    return true;
+    return state == NestedExecutionState::Quarantined ||
+           context->pending_exit_sequence == 0;
 }
 
 NestedExecutionStatus PrepareNestedExecution(
@@ -239,22 +256,8 @@ NestedExecutionStatus RecordNestedExecutionExit(
 
 NestedExecutionStatus ResumeNestedExecution(NestedExecutionContext* context,
                                              u64 expected_generation) {
-    if (!IsNestedExecutionContextValid(context)) {
-        return NestedExecutionStatus::InvalidParameter;
-    }
-    if (!IsGenerationMatch(context, expected_generation)) {
-        return NestedExecutionStatus::GenerationMismatch;
-    }
-    if (context->state !=
-        static_cast<u32>(NestedExecutionState::ExitPending)) {
-        return context->state ==
-                       static_cast<u32>(NestedExecutionState::Quarantined)
-                   ? NestedExecutionStatus::QuarantineRequired
-                   : NestedExecutionStatus::StateConflict;
-    }
-    ClearPendingExit(context);
-    context->state = static_cast<u32>(NestedExecutionState::Running);
-    return NestedExecutionStatus::Success;
+    return FinishPendingExit(context, expected_generation,
+                             NestedExecutionState::Running);
 }
 
 NestedExecutionStatus QuarantineNestedExecution(
@@ -267,6 +270,7 @@ NestedExecutionStatus QuarantineNestedExecution(
     }
     const auto state = static_cast<NestedExecutionState>(context->state);
     if (state == NestedExecutionState::Empty ||
+        state == NestedExecutionState::ReflectedToL1 ||
         state == NestedExecutionState::Quarantined) {
         return NestedExecutionStatus::StateConflict;
     }
@@ -324,8 +328,10 @@ NestedExecutionStatus NestedExecutionTracker::Record(
     if (packet_status == NestedExitPacketStatus::GenerationMismatch) {
         return NestedExecutionStatus::GenerationMismatch;
     }
+    const auto action = static_cast<ExitAction>(decision.action);
     if (failed_entry || packet_status != NestedExitPacketStatus::Success ||
-        (packet.flags & kNestedExitPacketFlagHostOwned) != 0) {
+        (packet.flags & kNestedExitPacketFlagHostOwned) != 0 ||
+        (action != ExitAction::ResumeGuest && action != ExitAction::ReflectToL1)) {
         const auto status = QuarantineNestedExecution(&context_, context_.generation);
         if (status != NestedExecutionStatus::Success) return status;
         if (failed_entry) {
@@ -342,18 +348,35 @@ NestedExecutionStatus NestedExecutionTracker::Record(
     if (status == NestedExecutionStatus::Success) {
         pending_packet_ = packet;
         pending_packet_.size = sizeof(pending_packet_);
+        pending_decision_ = decision;
         last_sequence_ = sequence;
     }
     return status;
 }
 
 NestedExecutionStatus NestedExecutionTracker::Resume(u64 sequence) {
+    return ConsumePendingExit(sequence, ExitAction::ResumeGuest);
+}
+
+NestedExecutionStatus NestedExecutionTracker::CompleteReflection(u64 sequence) {
+    return ConsumePendingExit(sequence, ExitAction::ReflectToL1);
+}
+
+NestedExecutionStatus NestedExecutionTracker::ConsumePendingExit(u64 sequence,
+                                                                ExitAction action) {
     if (context_.state == static_cast<u32>(NestedExecutionState::ExitPending) &&
-        sequence != context_.pending_exit_sequence) {
+        (sequence != context_.pending_exit_sequence ||
+         pending_decision_.action != static_cast<u32>(action))) {
         return NestedExecutionStatus::StateConflict;
     }
-    const auto status = ResumeNestedExecution(&context_, context_.generation);
-    if (status == NestedExecutionStatus::Success) pending_packet_ = {};
+    const auto next_state = action == ExitAction::ReflectToL1
+                                ? NestedExecutionState::ReflectedToL1
+                                : NestedExecutionState::Running;
+    const auto status = FinishPendingExit(&context_, context_.generation, next_state);
+    if (status == NestedExecutionStatus::Success) {
+        pending_packet_ = {};
+        pending_decision_ = {};
+    }
     return status;
 }
 

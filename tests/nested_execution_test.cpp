@@ -308,7 +308,7 @@ void CheckTrackedExitSequence(TestState& state) {
           fixture.Prepare(prepared) == NestedExecutionStatus::Success &&
               execution.Initialize(prepared, 7, 2, 52, 48) &&
               execution.Begin() == NestedExecutionStatus::Success);
-    const auto packet = MakeExecutionExit(prepared, knhv::ExitReason::EptViolation);
+    const auto packet = MakeExecutionExit(prepared, knhv::ExitReason::ExternalInterrupt);
     const auto policy = MakeExecutionExitPolicy(prepared.generation);
     auto foreign = packet;
     foreign.l0_generation++;
@@ -327,6 +327,12 @@ void CheckTrackedExitSequence(TestState& state) {
               execution.Context().pending_exit_sequence == 0);
     Check(state, "tracked exits admit a valid packet after identity failures",
           execution.Record(packet, policy, 9) == NestedExecutionStatus::Success &&
+              execution.Context().pending_exit_sequence == 9);
+    const auto* decision = execution.PendingDecision();
+    Check(state, "locally handled exits expose their resume decision",
+          decision != nullptr &&
+              decision->action == static_cast<knhv::u32>(knhv::ExitAction::ResumeGuest) &&
+              execution.CompleteReflection(9) == NestedExecutionStatus::StateConflict &&
               execution.Context().pending_exit_sequence == 9);
     Check(state, "tracked resume requires the pending exit sequence",
           execution.Resume(8) == NestedExecutionStatus::StateConflict &&
@@ -387,7 +393,8 @@ void CheckTrackedEventPacket(TestState& state) {
               pending->idt_vectoring_error_code == recorded.idt_vectoring_error_code);
     Check(state, "consuming the matching sequence clears pending metadata",
           execution.Resume(10) == NestedExecutionStatus::Success &&
-              execution.PendingPacket() == nullptr);
+              execution.PendingPacket() == nullptr &&
+              execution.PendingDecision() == nullptr);
     const auto next = MakeExecutionExit(prepared, knhv::ExitReason::EptViolation);
     const auto status = execution.Record(next, policy, 11);
     pending = execution.PendingPacket();
@@ -395,6 +402,52 @@ void CheckTrackedEventPacket(TestState& state) {
           status == NestedExecutionStatus::Success && pending != nullptr &&
               pending->flags == 0 && pending->interruption_info == 0 &&
               pending->idt_vectoring_info == 0);
+}
+
+void CheckTrackedReflection(TestState& state) {
+    using knhv::NestedExecutionStatus;
+    using knhv::NestedExecutionState;
+    ExecutionFixture fixture;
+    knhv::NestedExecutionContext prepared = {};
+    knhv::NestedExecutionTracker execution;
+    const bool running = fixture.Prepare(prepared) == NestedExecutionStatus::Success &&
+        execution.Initialize(prepared, 7, 2, 52, 48) &&
+        execution.Begin() == NestedExecutionStatus::Success;
+    auto packet = MakeExecutionExit(prepared, knhv::ExitReason::EptViolation);
+    packet.qualification = 1U;
+    const auto policy = MakeExecutionExitPolicy(prepared.generation);
+    const auto recorded = execution.Record(packet, policy, 6);
+    const auto* decision = execution.PendingDecision();
+    Check(state, "EPT exit retains the policy decision for reflection",
+          running && recorded == NestedExecutionStatus::Success &&
+              decision != nullptr && decision->reason == packet.basic_reason &&
+              decision->generation == prepared.generation &&
+              decision->action == static_cast<knhv::u32>(knhv::ExitAction::ReflectToL1));
+    Check(state, "direct resume cannot consume an exit destined for L1",
+          execution.Resume(6) == NestedExecutionStatus::StateConflict &&
+              execution.Context().pending_exit_sequence == 6 &&
+              execution.PendingPacket() != nullptr);
+    Check(state, "an incorrect reflection sequence retains both snapshots",
+          execution.CompleteReflection(5) == NestedExecutionStatus::StateConflict &&
+              execution.PendingPacket() != nullptr &&
+              execution.PendingPacket()->qualification == packet.qualification &&
+              execution.PendingDecision() != nullptr);
+    Check(state, "reflection completion ends the prepared lifetime",
+          execution.CompleteReflection(6) == NestedExecutionStatus::Success &&
+              execution.Context().state == static_cast<knhv::u32>(NestedExecutionState::ReflectedToL1) &&
+              knhv::IsNestedExecutionContextValid(&execution.Context()) &&
+              execution.PendingPacket() == nullptr && execution.PendingDecision() == nullptr);
+    Check(state, "a reflected lifetime rejects replay and entry with its old bindings",
+          execution.CompleteReflection(6) == NestedExecutionStatus::StateConflict &&
+              execution.Resume(6) == NestedExecutionStatus::StateConflict &&
+              execution.Begin() == NestedExecutionStatus::StateConflict &&
+              execution.Record(packet, policy, 7) == NestedExecutionStatus::StateConflict &&
+              !execution.Initialize(prepared, 7, 2, 52, 48));
+    auto stale = execution.Context();
+    stale.pending_exit_sequence = 6;
+    Check(state, "a reflected context rejects a stale pending sequence",
+          execution.Context().state == static_cast<knhv::u32>(NestedExecutionState::ReflectedToL1) &&
+              !knhv::IsNestedExecutionContextValid(&stale));
 }
 
 void CheckTrackedFailedEntry(TestState& state) {
@@ -440,8 +493,10 @@ void CheckTrackedFailedEntry(TestState& state) {
                        NestedExecutionStatus::QuarantineRequired &&
               isolated.Context().pending_exit_sequence == 0 &&
               isolated.PendingPacket() == nullptr &&
+              isolated.PendingDecision() == nullptr &&
               isolated.EntryFailure().sequence == 0 &&
-              isolated.Resume(12) == NestedExecutionStatus::QuarantineRequired);
+              isolated.Resume(12) == NestedExecutionStatus::QuarantineRequired &&
+              isolated.CompleteReflection(12) == NestedExecutionStatus::QuarantineRequired);
 }
 
 }  // namespace
@@ -454,6 +509,7 @@ void RunNestedExecutionContract(TestState& state) {
     CheckLateBindingFailureAndRecovery(state);
     CheckTrackedExitSequence(state);
     CheckTrackedEventPacket(state);
+    CheckTrackedReflection(state);
     CheckTrackedFailedEntry(state);
 }
 

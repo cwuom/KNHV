@@ -24,6 +24,7 @@ enum class NestedExecutionState : u32 {
     Running = 2,
     ExitPending = 3,
     Quarantined = 4,
+    ReflectedToL1 = 5,
 };
 
 enum class NestedExecutionStatus : u32 {
@@ -101,16 +102,24 @@ public:
     NestedExecutionStatus Record(const NestedExitPacketV2& packet,
                                   const ExitPolicy& policy, u64 sequence);
     NestedExecutionStatus Resume(u64 sequence);
+    // acknowledge a committed L1 reflection and retire the prepared lifetime
+    NestedExecutionStatus CompleteReflection(u64 sequence);
     const NestedExecutionContext& Context() const { return context_; }
     // the snapshot is valid only while the current exit is pending
     const NestedExitPacketV2* PendingPacket() const {
         return context_.pending_exit_sequence != 0 ? &pending_packet_ : nullptr;
     }
+    const ExitDecision* PendingDecision() const {
+        return context_.pending_exit_sequence != 0 ? &pending_decision_ : nullptr;
+    }
     const NestedExecutionEntryFailure& EntryFailure() const { return entry_failure_; }
 
 private:
+    NestedExecutionStatus ConsumePendingExit(u64 sequence, ExitAction action);
+
     NestedExecutionContext context_ = {};
     NestedExitPacketV2 pending_packet_ = {};
+    ExitDecision pending_decision_ = {};
     NestedExecutionEntryFailure entry_failure_ = {};
     u64 l0_generation_ = 0;
     u64 vcpu_id_ = 0;
