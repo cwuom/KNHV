@@ -21,13 +21,58 @@ bool IsCanonical(u64 value, u32 bits) {
     return (value & sign_bit) == 0 ? upper == 0 : upper == ~low_mask;
 }
 
-bool IsInterruptionInfoValid(u32 value) {
-    if (value == 0) return true;
-    const u32 vector = value & 0xFFU;
-    const u32 type = (value >> 8U) & 7U;
-    const u32 reserved = value & 0x7FFFF800U;
-    return vector < 256U && type <= 7U && reserved == 0 &&
-           (value & (1U << 31U)) != 0;
+enum class InterruptionField { Exit, IdtVectoring };
+
+enum class InterruptionType : u32 {
+    ExternalInterrupt = 0,
+    Nmi = 2,
+    HardwareException = 3,
+    SoftwareInterrupt = 4,
+    PrivilegedSoftwareException = 5,
+    SoftwareException = 6,
+};
+
+bool IsInterruptionTypeValid(InterruptionType type, u32 vector,
+                             InterruptionField field) {
+    switch (type) {
+        case InterruptionType::ExternalInterrupt: return true;
+        case InterruptionType::Nmi: return vector == 2U;
+        case InterruptionType::HardwareException: return vector < 32U;
+        case InterruptionType::SoftwareInterrupt:
+            return field == InterruptionField::IdtVectoring;
+        case InterruptionType::PrivilegedSoftwareException: return vector == 1U;
+        case InterruptionType::SoftwareException:
+            return vector == 3U || vector == 4U;
+        default: return false;
+    }
+}
+
+bool HasArchitecturalErrorCode(u32 vector) {
+    // Intel SDM table 7-1 lists #DF, #TS through #PF, #AC and #CP
+    return vector == 8U || (vector >= 10U && vector <= 14U) ||
+           vector == 17U || vector == 21U;
+}
+
+bool IsInterruptionInfoValid(u32 info, u32 error_code, bool present,
+                             InterruptionField field) {
+    if (!present || info == 0) return info == 0 && error_code == 0;
+
+    constexpr u32 valid = 1U << 31U;
+    constexpr u32 error_code_valid = 1U << 11U;
+    constexpr u32 nmi_unblocking = 1U << 12U;
+    constexpr u32 vector_and_type = 0x7FFU;
+    const u32 allowed = valid | error_code_valid | vector_and_type |
+        (field == InterruptionField::Exit ? nmi_unblocking : 0U);
+    if ((info & valid) == 0 || (info & ~allowed) != 0) return false;
+
+    const auto type = static_cast<InterruptionType>((info >> 8U) & 7U);
+    const u32 vector = info & 0xFFU;
+    if (!IsInterruptionTypeValid(type, vector, field)) return false;
+    if ((info & error_code_valid) == 0) return error_code == 0;
+    // IDT vectoring can preserve a VM-entry error code under IA32_VMX_BASIC[56]
+    return type == InterruptionType::HardwareException &&
+           (field == InterruptionField::IdtVectoring ||
+            HasArchitecturalErrorCode(vector));
 }
 
 bool IsTailZero(const NestedExitPacketV2& packet) {
@@ -93,8 +138,6 @@ bool IsNestedExitPacketV2Valid(const NestedExitPacketV2* packet,
         !IsCanonical(packet->guest_rip, linear_address_bits) ||
         !IsCanonical(packet->guest_rsp, linear_address_bits) ||
         (packet->guest_rflags & 2ULL) == 0 ||
-        !IsInterruptionInfoValid(packet->interruption_info) ||
-        !IsInterruptionInfoValid(packet->idt_vectoring_info) ||
         packet->eptp_id > 0xFFFU || packet->vpid_id > kVpidMaximum) {
         return false;
     }
@@ -112,16 +155,14 @@ bool IsNestedExitPacketV2Valid(const NestedExitPacketV2* packet,
     } else if (packet->guest_physical != 0) {
         return false;
     }
-    if ((packet->flags & kNestedExitPacketFlagHasInterruption) != 0) {
-        if (!IsInterruptionInfoValid(packet->interruption_info)) return false;
-    } else if (packet->interruption_info != 0 ||
-               packet->interruption_error_code != 0) {
-        return false;
-    }
-    if ((packet->flags & kNestedExitPacketFlagHasIdtVectoring) != 0) {
-        if (!IsInterruptionInfoValid(packet->idt_vectoring_info)) return false;
-    } else if (packet->idt_vectoring_info != 0 ||
-               packet->idt_vectoring_error_code != 0) {
+    if (!IsInterruptionInfoValid(
+            packet->interruption_info, packet->interruption_error_code,
+            (packet->flags & kNestedExitPacketFlagHasInterruption) != 0,
+            InterruptionField::Exit) ||
+        !IsInterruptionInfoValid(
+            packet->idt_vectoring_info, packet->idt_vectoring_error_code,
+            (packet->flags & kNestedExitPacketFlagHasIdtVectoring) != 0,
+            InterruptionField::IdtVectoring)) {
         return false;
     }
     if ((packet->flags & kNestedExitPacketFlagDebugPending) == 0 &&

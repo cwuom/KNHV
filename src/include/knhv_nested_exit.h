@@ -50,6 +50,7 @@ struct NestedExitPacketV2 {
     u64 guest_linear;
     u64 guest_physical;
     u32 vmx_instruction_info;
+    // clear undefined event bits and error codes in the legacy IDT format
     u32 interruption_info;
     u32 interruption_error_code;
     u32 idt_vectoring_info;

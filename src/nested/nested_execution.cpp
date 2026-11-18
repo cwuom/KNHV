@@ -339,7 +339,11 @@ NestedExecutionStatus NestedExecutionTracker::Record(
 
     const auto status = RecordNestedExecutionExit(&context_, context_.generation,
         packet.basic_reason, sequence, packet.qualification);
-    if (status == NestedExecutionStatus::Success) last_sequence_ = sequence;
+    if (status == NestedExecutionStatus::Success) {
+        pending_packet_ = packet;
+        pending_packet_.size = sizeof(pending_packet_);
+        last_sequence_ = sequence;
+    }
     return status;
 }
 
@@ -348,7 +352,9 @@ NestedExecutionStatus NestedExecutionTracker::Resume(u64 sequence) {
         sequence != context_.pending_exit_sequence) {
         return NestedExecutionStatus::StateConflict;
     }
-    return ResumeNestedExecution(&context_, context_.generation);
+    const auto status = ResumeNestedExecution(&context_, context_.generation);
+    if (status == NestedExecutionStatus::Success) pending_packet_ = {};
+    return status;
 }
 
 }  // namespace knhv

@@ -102,10 +102,15 @@ public:
                                   const ExitPolicy& policy, u64 sequence);
     NestedExecutionStatus Resume(u64 sequence);
     const NestedExecutionContext& Context() const { return context_; }
+    // the snapshot is valid only while the current exit is pending
+    const NestedExitPacketV2* PendingPacket() const {
+        return context_.pending_exit_sequence != 0 ? &pending_packet_ : nullptr;
+    }
     const NestedExecutionEntryFailure& EntryFailure() const { return entry_failure_; }
 
 private:
     NestedExecutionContext context_ = {};
+    NestedExitPacketV2 pending_packet_ = {};
     NestedExecutionEntryFailure entry_failure_ = {};
     u64 l0_generation_ = 0;
     u64 vcpu_id_ = 0;

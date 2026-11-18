@@ -348,6 +348,55 @@ void CheckTrackedExitSequence(TestState& state) {
               execution.Record(packet, policy, 1) == NestedExecutionStatus::StateConflict);
 }
 
+void CheckTrackedEventPacket(TestState& state) {
+    using knhv::NestedExecutionStatus;
+    ExecutionFixture fixture;
+    knhv::NestedExecutionContext prepared = {};
+    knhv::NestedExecutionTracker execution;
+    Check(state, "running execution has no pending packet before an exit",
+          fixture.Prepare(prepared) == NestedExecutionStatus::Success &&
+              execution.Initialize(prepared, 7, 2, 52, 48) &&
+              execution.Begin() == NestedExecutionStatus::Success &&
+              execution.PendingPacket() == nullptr);
+    auto packet = MakeExecutionExit(prepared, knhv::ExitReason::ExceptionOrNmi);
+    const auto policy = MakeExecutionExitPolicy(prepared.generation);
+    packet.flags = knhv::kNestedExitPacketFlagHasInterruption |
+                   knhv::kNestedExitPacketFlagHasIdtVectoring;
+    packet.interruption_info = (1U << 31U) | (3U << 8U) | 14U;
+    packet.interruption_error_code = 5;
+    packet.idt_vectoring_info = (1U << 31U) | (1U << 11U) | (3U << 8U) | 13U;
+    Check(state, "rejected events leave no pending packet and sequence reusable",
+          execution.Record(packet, policy, 10) == NestedExecutionStatus::InvalidParameter &&
+              execution.PendingPacket() == nullptr);
+    packet.interruption_info |= 1U << 11U;
+    packet.size += 8;
+    Check(state, "tracked execution records an exit with both event fields",
+          execution.Record(packet, policy, 10) == NestedExecutionStatus::Success);
+    const auto recorded = packet;
+    packet.interruption_error_code = 1;
+    Check(state, "a pending event rejects both replacement and the wrong resume",
+          execution.Record(packet, policy, 11) == NestedExecutionStatus::StateConflict &&
+              execution.Resume(9) == NestedExecutionStatus::StateConflict);
+    const auto* pending = execution.PendingPacket();
+    Check(state, "pending packet owns the known V2 fields until consumption",
+          pending != nullptr && pending->size == sizeof(*pending) &&
+              pending->flags == recorded.flags &&
+              pending->interruption_info == recorded.interruption_info &&
+              pending->interruption_error_code == recorded.interruption_error_code &&
+              pending->idt_vectoring_info == recorded.idt_vectoring_info &&
+              pending->idt_vectoring_error_code == recorded.idt_vectoring_error_code);
+    Check(state, "consuming the matching sequence clears pending metadata",
+          execution.Resume(10) == NestedExecutionStatus::Success &&
+              execution.PendingPacket() == nullptr);
+    const auto next = MakeExecutionExit(prepared, knhv::ExitReason::EptViolation);
+    const auto status = execution.Record(next, policy, 11);
+    pending = execution.PendingPacket();
+    Check(state, "the next exit starts with its own event fields",
+          status == NestedExecutionStatus::Success && pending != nullptr &&
+              pending->flags == 0 && pending->interruption_info == 0 &&
+              pending->idt_vectoring_info == 0);
+}
+
 void CheckTrackedFailedEntry(TestState& state) {
     using knhv::ExitReason;
     using knhv::NestedExecutionStatus;
@@ -376,6 +425,7 @@ void CheckTrackedFailedEntry(TestState& state) {
                   execution.EntryFailure().sequence == 11 &&
                   execution.EntryFailure().qualification == 4 &&
                   execution.Context().pending_exit_sequence == 0 &&
+                  execution.PendingPacket() == nullptr &&
                   execution.Resume(11) == NestedExecutionStatus::QuarantineRequired &&
                   execution.Begin() == NestedExecutionStatus::QuarantineRequired);
     }
@@ -389,6 +439,7 @@ void CheckTrackedFailedEntry(TestState& state) {
           began && isolated.Record(denied, policy, 12) ==
                        NestedExecutionStatus::QuarantineRequired &&
               isolated.Context().pending_exit_sequence == 0 &&
+              isolated.PendingPacket() == nullptr &&
               isolated.EntryFailure().sequence == 0 &&
               isolated.Resume(12) == NestedExecutionStatus::QuarantineRequired);
 }
@@ -402,6 +453,7 @@ void RunNestedExecutionContract(TestState& state) {
     CheckControlSnapshotMismatch(state);
     CheckLateBindingFailureAndRecovery(state);
     CheckTrackedExitSequence(state);
+    CheckTrackedEventPacket(state);
     CheckTrackedFailedEntry(state);
 }
 
