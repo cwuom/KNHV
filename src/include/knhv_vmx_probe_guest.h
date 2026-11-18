@@ -1,0 +1,27 @@
+#pragma once
+
+#include "knhv_guest_memory.h"
+#include "knhv_vmx_probe_ept.h"
+
+namespace knhv {
+
+constexpr u32 kVmxProbePayloadPageCount = kVmxProbeGuestPageCount - kVmxProbeGuestTablePages;
+constexpr u64 VmxProbeGuestPageGpa(u32 page) {
+    return (static_cast<u64>(page) + 1U) * kEptPageSize;
+}
+constexpr u64 kVmxProbeCodeGpa = VmxProbeGuestPageGpa(0);
+constexpr u64 kVmxProbeStackGpa = VmxProbeGuestPageGpa(1);
+constexpr u64 kVmxProbeResultGpa = VmxProbeGuestPageGpa(2);
+constexpr u64 kVmxProbeGuestTableBase = VmxProbeGuestPageGpa(kVmxProbePayloadPageCount);
+
+struct VmxProbeGuestPageTables {
+    u64 entries[kVmxProbeGuestTablePages][kVmxProbeEptEntriesPerTable];
+};
+
+// the address space describes the software walk of a private supervisor probe
+GuestAddressSpace PrepareVmxProbeGuestTables(VmxProbeGuestPageTables& tables);
+
+bool VerifyVmxProbeGuestTranslations(const GuestAddressSpace& space,
+                                     const VmxProbeGuestPageTables& tables);
+
+}  // namespace knhv

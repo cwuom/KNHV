@@ -2,6 +2,7 @@
 
 #include "knhv_vmx_probe_ept.h"
 #include "knhv_ept12_walk.h"
+#include "knhv_vmx_probe_guest.h"
 
 #include <memory>
 
@@ -290,6 +291,47 @@ void CheckTableReadback(TestState& state) {
           !knhv::VerifyVmxProbeEptTableCopy(*image, readback));
 }
 
+void CheckGuestPageTables(TestState& state) {
+    auto tables = std::make_unique<knhv::VmxProbeGuestPageTables>();
+    tables->entries[0][511] = 1;
+    tables->entries[3][511] = 1;
+    const auto space = knhv::PrepareVmxProbeGuestTables(*tables);
+    Check(state, "probe guest CR3 and links use the private GPA range",
+          space.cr3 == 0x4000 && tables->entries[0][0] == 0x5003 &&
+              tables->entries[1][0] == 0x6003 && tables->entries[2][0] == 0x7003);
+    Check(state, "probe guest mappings contain only the supervisor payload pages",
+          tables->entries[3][1] == 0x1001 &&
+              tables->entries[3][2] == 0x8000000000002003ULL &&
+              tables->entries[3][3] == 0x8000000000003003ULL &&
+              tables->entries[3][0] == 0 && tables->entries[3][4] == 0 &&
+              tables->entries[0][511] == 0 && tables->entries[3][511] == 0);
+    Check(state, "probe guest walker accepts the isolated supervisor translations",
+          knhv::VerifyVmxProbeGuestTranslations(space, *tables));
+
+    tables->entries[3][1] = 0x1003;
+    Check(state, "probe guest verification rejects writable code",
+          !knhv::VerifyVmxProbeGuestTranslations(space, *tables));
+    tables->entries[3][1] = 0x1005;
+    Check(state, "probe guest verification rejects a user-accessible code leaf",
+          !knhv::VerifyVmxProbeGuestTranslations(space, *tables));
+    tables->entries[3][1] = 0x1001;
+    tables->entries[3][2] = 0x2003;
+    Check(state, "probe guest verification rejects executable stack",
+          !knhv::VerifyVmxProbeGuestTranslations(space, *tables));
+    tables->entries[3][2] = 0x8000000000002003ULL;
+    tables->entries[3][3] = 0x8000000000002003ULL;
+    Check(state, "probe guest verification rejects a result GPA alias",
+          !knhv::VerifyVmxProbeGuestTranslations(space, *tables));
+    tables->entries[3][3] = 0x8000000000003003ULL;
+    tables->entries[3][4] = 0x8000000000004003ULL;
+    Check(state, "probe guest verification rejects direct table mapping",
+          !knhv::VerifyVmxProbeGuestTranslations(space, *tables));
+    tables->entries[3][4] = 0;
+    tables->entries[0][0] = 0x8003;
+    Check(state, "probe guest verification rejects walking outside its owned table pages",
+          !knhv::VerifyVmxProbeGuestTranslations(space, *tables));
+}
+
 }  // namespace
 
 void RunVmxProbeEptContract(TestState& state) {
@@ -299,6 +341,7 @@ void RunVmxProbeEptContract(TestState& state) {
     CheckTreeImage(state);
     CheckTreeImageRejections(state);
     CheckTableReadback(state);
+    CheckGuestPageTables(state);
 }
 
 }  // namespace knhv_tests
