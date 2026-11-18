@@ -607,6 +607,11 @@ if(KNHV_BUILD_TESTS)
                 -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_vmx_smoke_evidence_test.ps1"
                 -FixtureDirectory "${CMAKE_CURRENT_BINARY_DIR}/native-smoke-evidence-fixtures")
         set_tests_properties(KNHV_NativeVmxSmokeEvidenceTests PROPERTIES TIMEOUT 60)
+        add_test(NAME KNHV_NativeVmxSmokeCaptureTests
+            COMMAND "${KNHV_WINDOWS_POWERSHELL}" -NoProfile -NonInteractive
+                -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_vmx_smoke_capture_test.ps1"
+                -FixtureDirectory "${CMAKE_CURRENT_BINARY_DIR}/native-smoke-capture-fixtures")
+        set_tests_properties(KNHV_NativeVmxSmokeCaptureTests PROPERTIES TIMEOUT 60)
     endif()
 
     add_executable(KNHV_NestedProbe

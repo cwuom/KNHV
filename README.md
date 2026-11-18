@@ -345,45 +345,42 @@ R3 探针。脚本在判定探针结果前核对服务名、驱动类型、配�
 `BINARY_PATH_NAME` 对照。多次查询须显示同一有效地址区间。
 命令退出码取自各命令结束后的 `$LASTEXITCODE`。输出采用 UTF-8 或 UTF-16LE。
 
-启动和停止步骤使用现有原生包。首次开始前将 `$rounds` 初始化为 `@()`。
-每轮用 `'01'` 或 `'02'` 作为 `$round`，并将 `$startExit`、`$probeExit`、
-`$stopExit`、`$queryExit` 初始设置为 `$null`。关闭当轮 KD 日志并按原始
-字节复制到收集目录后，记录该轮实际生成的文件与退出码。
+启动和停止步骤使用现有原生包。每次采集使用新的目录。每轮把启动、探针、
+停止、查询和 WinDbg 原始记录保存为 `start-01.txt`、`probe-01.txt`、
+`stop-01.txt`、`stopped-01.txt` 和 `windbg-01.txt`，第二轮用 `02`。
+每轮开始前将 `$startExit`、`$probeExit`、`$stopExit`、`$queryExit`
+置为 `$null`，每个实际命令结束时立即保存退出码。关闭并复制 KD 日志后，
+保存首轮退出码。第二轮若有记录，用同样方式单独保存为 `$round02`。
 
 ```powershell
-$files = [ordered]@{
-    start = "start-$round.txt"
-    probe = "probe-$round.txt"
-    stop = "stop-$round.txt"
-    service = "stopped-$round.txt"
-    kd = "windbg-$round.txt"
+$round01 = @{
+    start = $startExit
+    probe = $probeExit
+    stop = $stopExit
+    service = $queryExit
 }
-$codes = @{ start = $startExit; probe = $probeExit
-            stop = $stopExit; service = $queryExit }
-$hashes = @{}
-$exitCodes = @{}
-foreach ($role in $files.Keys) {
-    if (Test-Path -LiteralPath $files[$role] -PathType Leaf) {
-        $hashes[$role] = (Get-FileHash -LiteralPath $files[$role]).Hash
-        if ($null -ne $codes[$role]) { $exitCodes[$role] = $codes[$role] }
-    }
-}
-$rounds += @{ id = $round; exit_codes = $exitCodes; log_sha256 = $hashes }
 ```
 
-完成采集或遇到需要保留的失败后，在同目录写出 `capture.json`。
-`$sys` 指向目标机实际启动的 SYS，`$svc` 为两轮使用的按需服务名称。
+完成采集或出现需要保留的失败后，运行清单生成器。
+`$captureDir` 为日志目录，`$sys` 和 `$probe` 指向该次部署的文件，
+`$svc` 为当轮使用的按需服务名。仅有 KD 时可传入 `@{}`。
+只采集一轮时将 `$round02` 置为 `$null`。
 
 ```powershell
-@{
-    schema = 'knhv-native-vmx-smoke-capture-1'
-    service_name = $svc
-    driver_sha256 = (Get-FileHash -LiteralPath $sys).Hash
-    probe_sha256 = (Get-FileHash -LiteralPath '.\KNHV_NativeVmxProbe.exe').Hash
-    service_config_sha256 = (Get-FileHash -LiteralPath '.\service-config.txt').Hash
-    rounds = $rounds
-} | ConvertTo-Json -Depth 6 | Set-Content .\capture.json -Encoding UTF8
+$captureArgs = @{
+    EvidenceDirectory = $captureDir
+    DriverBinary = $sys
+    ProbeBinary = $probe
+    ServiceName = $svc
+    Round01ExitCodes = $round01
+}
+if ($null -ne $round02) { $captureArgs.Round02ExitCodes = $round02 }
+.\tools\New-NativeVmxSmokeCapture.ps1 @captureArgs
 ```
+
+生成器只记录所选轮次和实际输入，每个选中轮次至少须保留一份原始日志。
+它保存已知的整数退出码，校验器仍要求对应原始输出才能确认失败。
+已有 `capture.json` 会保留，重新采集时使用新的目录。
 
 将整套原始记录放在审核目录。用独立留存的签名后 SYS、探针 EXE 摘要
 和已知处理器数核对。本例使用 i7-14700KF 候选的 28 个逻辑处理器。
