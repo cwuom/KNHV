@@ -50,6 +50,8 @@ $kdMarkers = @(
     '[KNHV] probe guest paging: status=0x00000000 tables=4 leaves=3'
     '[KNHV] probe combined walk: status=0x00000000 tables=4 leaves=3'
 )
+$kdAddress = '[KNHV] probe address observation: cpu=17 width=39 nx=2'
+$kdPayload = '[KNHV] probe payload prepared: status=0x00000000 bytes=26 slots=2'
 
 function Check([string]$Name, [bool]$Condition) {
     if ($Condition) {
@@ -105,8 +107,11 @@ function New-Fixture {
 }
 
 function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
-                     [scriptblock]$Mutate = {}, [switch]$Paging) {
+                     [scriptblock]$Mutate = {}, [switch]$Paging, [switch]$Resident) {
     $fixture = New-Fixture
+    if ($Resident) {
+        $fixture.logs.kd = "$kdAddress`r`n$($fixture.logs.kd)$kdPayload`r`n"
+    }
     [void](& $Mutate $fixture)
     ++$script:caseSequence
     $directory = Join-Path $FixtureDirectory "case-$script:caseSequence-$fixtureRun"
@@ -117,7 +122,7 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
         default { [Text.UTF8Encoding]::new($false, $true) }
     }
     $files = $logFiles
-    if ($Paging) { $files = $files + @{ kd = 'windbg.txt' } }
+    if ($Paging -or $Resident) { $files = $files + @{ kd = 'windbg.txt' } }
     foreach ($role in $files.Keys) {
         if ($fixture.missing_log -eq $role) {
             $fixture.capture.log_sha256[$role] = 'e' * 64
@@ -149,12 +154,19 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
             ServiceName = $serviceName
         }
         if ($Paging) { $arguments.RequirePagingSelftests = $true }
+        if ($Resident) { $arguments.RequireResidentSelftests = $true }
         $output = & $tool @arguments | Out-String
         $code = $LASTEXITCODE
         $report = ConvertFrom-Json -InputObject $output
         $matches = $code -eq $ExitCode -and $report.verdict -ceq $Verdict
         if ($matches -and $Verdict -eq 'pass') {
-            if ($Paging) {
+            if ($Resident) {
+                $matches = $report.scope -ceq 'isolated-software-contract-with-resident-selftests' -and
+                    $report.log_sha256.kd -ceq $fixture.capture.log_sha256.kd -and
+                    $report.address_observation.cpu -eq 17 -and
+                    $report.address_observation.physical_bits -eq 39 -and
+                    $report.address_observation.nx -eq 2
+            } elseif ($Paging) {
                 $matches = $report.scope -ceq 'isolated-software-contract-with-paging-selftests' -and
                     $report.log_sha256.kd -ceq $fixture.capture.log_sha256.kd
             } else {
@@ -364,6 +376,60 @@ Invoke-Case 'a WinDbg command mentioning a marker cannot replace the driver outp
     param($fixture)
     $fixture.logs.kd = $fixture.logs.kd.Replace($kdMarkers[2], "10: kd> .echo $($kdMarkers[2])")
 } -Paging
+
+Invoke-Case 'resident evidence includes address metadata and the WinDbg digest' 'pass' 0 {
+    param($fixture)
+    $fixture.encoding = 'utf16le'
+    $fixture.logs.kd = "10: kd> g $($fixture.logs.kd)"
+} -Resident
+Invoke-Case 'resident evidence still requires all paging records' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdMarkers[0], '')
+} -Resident
+Invoke-Case 'resident evidence checks the same raw WinDbg bytes as its manifest' 'blocked' 2 {
+    param($fixture)
+    $fixture.tamper = 'kd'
+} -Resident
+foreach ($marker in @($kdAddress, $kdPayload)) {
+    $truncatedMarker = ($marker -split ':')[0]
+    Invoke-Case "resident evidence requires the $truncatedMarker record" 'blocked' 2 {
+        param($fixture)
+        $fixture.logs.kd = $fixture.logs.kd.Replace($marker, '')
+    } -Resident
+    Invoke-Case "resident evidence rejects a second truncated $truncatedMarker record" 'blocked' 2 {
+        param($fixture)
+        $fixture.logs.kd += "$truncatedMarker`r`n"
+    } -Resident
+}
+Invoke-Case 'resident evidence blocks an out-of-range processor index' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('cpu=17', 'cpu=4096')
+} -Resident
+Invoke-Case 'resident evidence blocks unknown physical address width' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('width=39', 'width=0')
+} -Resident
+Invoke-Case 'resident evidence blocks physical address width outside the probe profile' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('width=39', 'width=53')
+} -Resident
+Invoke-Case 'resident evidence blocks an unknown NX observation' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('nx=2', 'nx=0')
+} -Resident
+Invoke-Case 'resident evidence fails when NX is unsupported' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('nx=2', 'nx=1')
+} -Resident
+Invoke-Case 'resident evidence fails on nonzero payload preparation status' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace(
+        $kdPayload, '[KNHV] probe payload prepared: status=0xC000003E bytes=0 slots=0')
+} -Resident
+Invoke-Case 'resident evidence fails on a mismatched successful payload size' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('bytes=26 slots=2', 'bytes=25 slots=2')
+} -Resident
 
 Write-Host "Probe evidence tests: $($checks.passed) passed, $($checks.failed) failed"
 if ($checks.failed -ne 0) { exit 1 }

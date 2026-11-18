@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$ExpectedDriverSha256,
     [Parameter(Mandatory)][string]$ExpectedProbeSha256,
     [Parameter(Mandatory)][string]$ServiceName,
-    [switch]$RequirePagingSelftests
+    [switch]$RequirePagingSelftests,
+    [switch]$RequireResidentSelftests
 )
 
 Set-StrictMode -Version Latest
@@ -109,28 +110,51 @@ function Test-StoppedServiceSucceeded([string]$Text, [string]$Name) {
     return $succeeded
 }
 
-function Get-FailedPagingSelftests([string]$Text) {
-    $lines = $Text -split '\r?\n'
+function Read-KdSelftestRecord([string[]]$Lines, [string]$Name, [string]$Fields) {
+    $prefix = '^[ \t]*(?:[0-9]+:[ \t]*kd>[ \t]*(?:g[ \t]+)?)?\[KNHV\][ \t]+'
+    $marker = $prefix + [regex]::Escape($Name)
+    $candidates = @($Lines -cmatch ($marker + '(?=[: \t]|$)'))
+    if ($candidates.Count -ne 1) {
+        throw "expected one WinDbg self-test record: $Name"
+    }
+    $match = [regex]::Match($candidates[0], $marker + ':[ \t]*' + $Fields + '[ \t]*$')
+    if (!$match.Success) { throw "invalid WinDbg self-test record: $Name" }
+    return $match
+}
+
+function Get-FailedPagingSelftests([string[]]$Lines) {
     $expectedLeaves = [ordered]@{
         'probe EPT resident readback' = '7'
         'probe guest paging' = '3'
         'probe combined walk' = '3'
     }
-    $prefix = '^[ \t]*(?:[0-9]+:[ \t]*kd>[ \t]*(?:g[ \t]+)?)?\[KNHV\][ \t]+'
-    $fields = ':[ \t]*status=0x([0-9a-fA-F]{8})[ \t]+tables=([0-9]+)[ \t]+leaves=([0-9]+)[ \t]*$'
+    $fields = 'status=0x([0-9a-fA-F]{8})[ \t]+tables=([0-9]+)[ \t]+leaves=([0-9]+)'
     foreach ($stage in $expectedLeaves.Keys) {
-        $marker = $prefix + [regex]::Escape($stage)
-        $candidates = @($lines -cmatch ($marker + '(?=[: \t]|$)'))
-        if ($candidates.Count -ne 1) {
-            throw "expected one WinDbg paging self-test record: $stage"
-        }
-        $match = [regex]::Match($candidates[0], $marker + $fields)
-        if (!$match.Success) { throw "invalid WinDbg paging self-test record: $stage" }
+        $match = Read-KdSelftestRecord $Lines $stage $fields
         if ($match.Groups[1].Value -cne '00000000' -or $match.Groups[2].Value -cne '4' -or
             $match.Groups[3].Value -cne $expectedLeaves[$stage]) {
             $stage
         }
     }
+}
+
+function Read-KdAddressObservation([string[]]$Lines) {
+    $fields = 'cpu=([0-9]{1,4})[ \t]+width=([0-9]{1,2})[ \t]+nx=([0-2])'
+    $match = Read-KdSelftestRecord $Lines 'probe address observation' $fields
+    $cpu = [int]$match.Groups[1].Value
+    $width = [int]$match.Groups[2].Value
+    # these limits match the driver's probe capability and EPT contracts
+    if ($cpu -ge 4096 -or ($width -ne 0 -and ($width -lt 32 -or $width -gt 52))) {
+        throw 'invalid CPU index or physical address width in WinDbg address observation'
+    }
+    return [ordered]@{ cpu = $cpu; physical_bits = $width; nx = [int]$match.Groups[3].Value }
+}
+
+function Test-KdPayloadSelftest([string[]]$Lines) {
+    $fields = 'status=0x([0-9a-fA-F]{8})[ \t]+bytes=([0-9]+)[ \t]+slots=([0-9]+)'
+    $match = Read-KdSelftestRecord $Lines 'probe payload prepared' $fields
+    return $match.Groups[1].Value -ceq '00000000' -and
+           $match.Groups[2].Value -ceq '26' -and $match.Groups[3].Value -ceq '2'
 }
 
 $report = [ordered]@{
@@ -141,7 +165,11 @@ $report = [ordered]@{
     capture_sha256 = $null
     log_sha256 = [ordered]@{}
 }
-if ($RequirePagingSelftests) {
+$needsWinDbg = $RequirePagingSelftests -or $RequireResidentSelftests
+if ($RequireResidentSelftests) {
+    $report.scope = 'isolated-software-contract-with-resident-selftests'
+    $report.address_observation = $null
+} elseif ($RequirePagingSelftests) {
     $report.scope = 'isolated-software-contract-with-paging-selftests'
 }
 try {
@@ -167,7 +195,7 @@ try {
         v2 = 'nested-v2.txt'
         service = 'service-stopped.txt'
     }
-    if ($RequirePagingSelftests) { $files.kd = 'windbg.txt' }
+    if ($needsWinDbg) { $files.kd = 'windbg.txt' }
     $logs = @{}
     foreach ($key in $files.Keys) {
         $log = Read-CaptureArtifact $EvidenceDirectory $files[$key]
@@ -202,13 +230,30 @@ try {
         throw 'stopped service reported a nonzero exit code'
     }
     $report.reason = 'capture logs match the expected isolated probe contract'
-    if ($RequirePagingSelftests) {
-        $failedSelftests = @(Get-FailedPagingSelftests $logs.kd)
+    if ($needsWinDbg) {
+        $kdLines = $logs.kd -split '\r?\n'
+        $failedSelftests = @(Get-FailedPagingSelftests $kdLines)
+        if ($RequireResidentSelftests) {
+            $report.address_observation = Read-KdAddressObservation $kdLines
+            if (!(Test-KdPayloadSelftest $kdLines)) {
+                $failedSelftests += 'probe payload prepared'
+            }
+            if ($report.address_observation.nx -eq 1) {
+                $failedSelftests += 'probe address observation (NX unsupported)'
+            }
+        }
         if ($failedSelftests.Count -ne 0) {
             $report.verdict = 'fail'
-            throw "WinDbg paging self-test failed: $($failedSelftests -join ', ')"
+            throw "WinDbg self-test failed: $($failedSelftests -join ', ')"
         }
         $report.reason = 'capture logs match the isolated probe and paging self-tests'
+        if ($RequireResidentSelftests) {
+            if ($report.address_observation.physical_bits -eq 0 -or
+                $report.address_observation.nx -eq 0) {
+                throw 'physical address width or NX was unavailable in WinDbg address observation'
+            }
+            $report.reason = 'capture logs match the isolated probe and resident self-tests'
+        }
     }
     $report.verdict = 'pass'
 } catch {
