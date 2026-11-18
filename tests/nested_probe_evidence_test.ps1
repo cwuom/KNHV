@@ -80,6 +80,7 @@ function New-ProbeLog([string[]]$Markers) {
 
 function Add-ResidentSessionFixture($Fixture) {
     $client = 0
+    $releases = @()
     foreach ($mode in @('v1', 'v2')) {
         $markers = if ($mode -eq 'v1') { $v1Markers } else { $v2Markers }
         $records = @()
@@ -89,11 +90,12 @@ function Add-ResidentSessionFixture($Fixture) {
             $key = "client=$client generation=9"
             $records += "probe session: $key phase=$phase"
             $Fixture.logs.kd += "[KNHV] probe session backing: $key prepared=1`r`n"
-            $Fixture.logs.kd += "[KNHV] probe session release: $key source=$source released=1`r`n"
+            $releases += "[KNHV] probe session release: $key source=$source released=1"
         }
         $Fixture.logs[$mode] = ($records -join "`r`n") + "`r`n" +
             (New-ProbeLog ($markers + 'PASS  closing a file returns all session slots'))
     }
+    $Fixture.logs.kd += ($releases -join "`r`n") + "`r`n"
     $Fixture.logs.kd += "[KNHV] probe session release summary: records=18 overflow=0`r`n"
 }
 
@@ -642,6 +644,25 @@ Invoke-Case 'session lifecycle blocks an overflowed release capture' 'blocked' 2
     param($fixture)
     $fixture.logs.kd = $fixture.logs.kd.Replace('overflow=0', 'overflow=1')
 } -SessionLifecycle -Reason 'overflow'
+Invoke-Case 'session lifecycle blocks release evidence after the summary' 'blocked' 2 {
+    param($fixture)
+    $release = '[KNHV] probe session release: client=1 generation=9 source=1 released=1'
+    $fixture.logs.kd = $fixture.logs.kd.Replace("$release`r`n", '') + "$release`r`n"
+} -SessionLifecycle -Reason 'release record follows the release summary'
+Invoke-Case 'session lifecycle blocks preparation during the unload release batch' 'blocked' 2 {
+    param($fixture)
+    $preparation = '[KNHV] probe session backing: client=2 generation=9 prepared=1'
+    $release = '[KNHV] probe session release: client=1 generation=9 source=1 released=1'
+    $fixture.logs.kd = $fixture.logs.kd.Replace("$preparation`r`n", '').
+        Replace($release, "$release`r`n$preparation")
+} -SessionLifecycle -Reason 'preparation record follows the start of the release batch'
+Invoke-Case 'session lifecycle blocks preparation after an empty release summary' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('prepared=1', 'prepared=0').
+        Replace("[KNHV] probe session release summary: records=18 overflow=0`r`n", '')
+    $fixture.logs.kd = "[KNHV] probe session release summary: records=0 overflow=0`r`n" +
+        ($fixture.logs.kd -creplace '(?m)^\[KNHV\] probe session release: [^\r\n]+\r?\n', '')
+} -SessionLifecycle -Reason 'preparation record follows the start of the release batch'
 Invoke-Case 'session lifecycle keeps a failed preparation separate from software success' 'fail' 1 {
     param($fixture)
     $fixture.logs.kd = $fixture.logs.kd.Replace('backing: client=1 generation=9 prepared=1',

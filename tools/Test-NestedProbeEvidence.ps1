@@ -261,14 +261,18 @@ function Read-ProbeSessionKeys([hashtable]$Logs) {
 function Read-KdSessionRecords([string[]]$Lines, [string]$Name, [string]$Fields) {
     $records = @{}
     $marker = $kdRecordPrefix + [regex]::Escape($Name)
-    foreach ($line in @($Lines -cmatch ($marker + '(?=[: \t]|$)'))) {
+    $candidatePattern = $marker + '(?=[: \t]|$)'
+    $recordPattern = $marker + ':[ \t]*' + $sessionKeyFields +
+        '[ \t]+' + $Fields + '[ \t]*$'
+    for ($index = 0; $index -lt $Lines.Count; ++$index) {
+        $line = $Lines[$index]
+        if ($line -cnotmatch $candidatePattern) { continue }
         if ($Name -ceq 'probe session release' -and
             $line -cmatch ($marker + ' summary(?=[: \t]|$)')) { continue }
-        $match = [regex]::Match($line, $marker + ':[ \t]*' + $sessionKeyFields +
-            '[ \t]+' + $Fields + '[ \t]*$')
+        $match = [regex]::Match($line, $recordPattern)
         $key = Read-ResidentSessionKey $match
         if ($records.ContainsKey($key)) { throw "duplicate WinDbg $Name identity" }
-        $records[$key] = $match
+        $records[$key] = @{ line_index = $index; Groups = $match.Groups }
     }
     return $records
 }
@@ -282,7 +286,13 @@ function Read-ResidentSessionLifecycle([hashtable]$Sessions, [string[]]$KdLines)
         throw 'incomplete resident session release summary'
     }
     if ($prepared.Count -ne $sessions.Count) { throw 'incomplete resident session preparation records' }
+    $summaryIndex = [Array]::IndexOf($KdLines, $summary.Value)
+    $releaseStart = $summaryIndex
+    # unload logs the release batch only after outstanding requests have drained
     foreach ($key in $releases.Keys) {
+        $releaseIndex = $releases[$key].line_index
+        if ($releaseIndex -ge $summaryIndex) { throw "release record follows the release summary: $key" }
+        $releaseStart = [Math]::Min($releaseStart, $releaseIndex)
         if (!$sessions.ContainsKey($key) -or !$prepared.ContainsKey($key) -or
             $prepared[$key].Groups[3].Value -eq '0') {
             throw "unexpected resident session release identity: $key"
@@ -291,7 +301,11 @@ function Read-ResidentSessionLifecycle([hashtable]$Sessions, [string[]]$KdLines)
     $result = [ordered]@{ sessions = $sessions.Count; prepared = 0; released = 0; failures = @() }
     foreach ($key in $sessions.Keys) {
         if (!$prepared.ContainsKey($key)) { throw "missing resident session preparation identity: $key" }
-        if ($prepared[$key].Groups[3].Value -eq '0') {
+        $preparation = $prepared[$key]
+        if ($preparation.line_index -ge $releaseStart) {
+            throw "preparation record follows the start of the release batch: $key"
+        }
+        if ($preparation.Groups[3].Value -eq '0') {
             $result.failures += "session preparation failed: $key"
             continue
         }
