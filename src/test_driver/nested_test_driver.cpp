@@ -28,6 +28,11 @@ struct ProbeSelftestStorage {
     UCHAR ept_tables[kVmxProbeEptTableCount][PAGE_SIZE];
     VmxProbeEptImage image;
     VmxProbeRoundTrip trial;
+    // registration is independent of the table image and shares the page owner's lifetime
+    VmxProbePageInventory inventory;
+    VmxProbeEptTableFrames frames;
+    GuestAddressSpace space;
+    bool nx_supported;
 };
 static_assert(PAGE_SIZE == kEptPageSize);
 static_assert(offsetof(ProbeSelftestStorage, guest_tables) == kVmxProbePayloadPageCount * PAGE_SIZE);
@@ -42,11 +47,6 @@ struct ResidentProbeSelftestResult {
     VmxProbeAddressSample address;
 };
 
-struct ResidentPagingReadback {
-    ProbeSelftestStorage& storage;
-    const VmxProbePageInventory& inventory;
-};
-
 void* ResidentPage(ProbeSelftestStorage& storage, u32 index) {
     if (index < kVmxProbePayloadPageCount) return storage.payload[index];
     if (index < kVmxProbeGuestPageCount) {
@@ -58,11 +58,11 @@ void* ResidentPage(ProbeSelftestStorage& storage, u32 index) {
 bool ReadResidentProbeEntry(void* context, u64 physical, void* destination, u32 length) {
     if (context == nullptr || destination == nullptr || length != sizeof(u64) ||
         (physical % sizeof(u64)) != 0) return false;
-    const auto& view = *static_cast<const ResidentPagingReadback*>(context);
+    auto& storage = *static_cast<ProbeSelftestStorage*>(context);
     for (u32 index = kVmxProbePayloadPageCount; index < kResidentPageCount; ++index) {
-        const auto base = view.inventory.pages[index].backing_physical;
+        const auto base = storage.inventory.pages[index].backing_physical;
         if (physical < base || physical - base >= PAGE_SIZE) continue;
-        const auto* page = static_cast<const UCHAR*>(ResidentPage(view.storage, index));
+        const auto* page = static_cast<const UCHAR*>(ResidentPage(storage, index));
         RtlCopyMemory(destination, page + (physical - base), length);
         return true;
     }
@@ -71,12 +71,12 @@ bool ReadResidentProbeEntry(void* context, u64 physical, void* destination, u32 
 
 const VmxProbePayloadPage* FindResidentProbePayload(void* context, u64 frame) {
     if (context == nullptr) return nullptr;
-    const auto& view = *static_cast<const ResidentPagingReadback*>(context);
-    if (frame == view.inventory.pages[kCodePageIndex].backing_physical) {
-        return &view.storage.payload[kCodePageIndex];
+    const auto& storage = *static_cast<const ProbeSelftestStorage*>(context);
+    if (frame == storage.inventory.pages[kCodePageIndex].backing_physical) {
+        return &storage.payload[kCodePageIndex];
     }
-    if (frame == view.inventory.pages[kResultPageIndex].backing_physical) {
-        return &view.storage.payload[kResultPageIndex];
+    if (frame == storage.inventory.pages[kResultPageIndex].backing_physical) {
+        return &storage.payload[kResultPageIndex];
     }
     return nullptr;
 }
@@ -111,10 +111,10 @@ NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
         result.combined = STATUS_NOT_SUPPORTED;
         return STATUS_NOT_SUPPORTED;
     }
-    VmxProbePageInventory inventory = {};
+    auto& inventory = storage.inventory;
     inventory.identity = identity;
     inventory.count = kResidentPageCount;
-    VmxProbeEptTableFrames frames = {};
+    auto& frames = storage.frames;
     // a virtually contiguous pool has to be inspected one page at a time
     for (u32 index = 0; index < inventory.count; ++index) {
         const auto physical = static_cast<u64>(
@@ -136,13 +136,13 @@ NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
     for (u32 level = 0; level < kVmxProbeEptTableCount; ++level) {
         RtlCopyMemory(storage.ept_tables[level], storage.image.entries[level], PAGE_SIZE);
     }
-    ResidentPagingReadback view{storage, inventory};
-    const Ept12Memory readback{&view, ReadResidentProbeEntry};
-    auto bound_space = space;
-    bound_space.max_physical_address_bits = address.physical_bits;
-    const VmxProbeResidentBacking backing{inventory, storage.image, frames, bound_space,
+    const Ept12Memory readback{&storage, ReadResidentProbeEntry};
+    storage.space = space;
+    storage.space.max_physical_address_bits = address.physical_bits;
+    storage.nx_supported = address.nx == VmxProbeNxState::Supported;
+    const VmxProbeResidentBacking backing{inventory, storage.image, frames, storage.space,
         storage.guest_tables, readback, FindResidentProbePayload,
-        address.nx == VmxProbeNxState::Supported};
+        storage.nx_supported};
     return RecordResidentBackingStatus(
         trial.CheckResidentBacking(backing, storage.image.ept_pointer), result);
 }

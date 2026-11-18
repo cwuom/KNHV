@@ -20,6 +20,7 @@ struct ProbeBackingFixture {
 
     knhv::VmxProbeEptImage ept_copy{};
     knhv::VmxProbeGuestPageTables guest_copy{};
+    knhv::u64 read_calls = 0;
     const knhv::VmxProbePayloadPage* code;
     const knhv::VmxProbePayloadPage* result;
 

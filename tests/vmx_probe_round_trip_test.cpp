@@ -33,7 +33,7 @@ struct ProbeRun {
     bool Start() {
         return Prepare() && trip.Begin(kRun, code, result) &&
                Retain() &&
-               trip.AuthorizeEntry(kLaunchRequest, kTimer).action == VmxProbeRoundAction::Launch;
+               Authorize(kLaunchRequest, kTimer).action == VmxProbeRoundAction::Launch;
     }
 
     ProbeBackingFixture& Backing() {
@@ -43,6 +43,12 @@ struct ProbeRun {
 
     bool Retain() {
         return trip.RetainForHardware(kHardware, Backing().View());
+    }
+
+    VmxProbeRoundDecision Authorize(const VmxProbeEntryRequest& request,
+                                   const VmxProbeTimerCapability& capability) {
+        if (backing) (void)trip.VerifyEntryBacking(kHardware, backing->View());
+        return trip.AuthorizeEntry(request, capability);
     }
 
     void WriteSlots(u32 first, u32 second) {
@@ -69,7 +75,7 @@ void CheckRoundTrip(TestState& state) {
           run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
               !run.trip.Begin(kRun, run.code, run.result) &&
               run.Retain());
-    const auto launch = run.trip.AuthorizeEntry(kLaunchRequest, kTimer);
+    const auto launch = run.Authorize(kLaunchRequest, kTimer);
     Check(state, "launch authorizes the first RIP and a countdown within the remaining budget",
           launch.action == VmxProbeRoundAction::Launch && launch.next_rip == 0x1000 &&
               launch.timer.request.session_id == kRun.identity.session.client_id &&
@@ -80,20 +86,21 @@ void CheckRoundTrip(TestState& state) {
               launch.timer.bounded_tsc_ticks == 88 &&
               launch.timer.required_pin_controls == kVmxPinActivatePreemptionTimer);
     Check(state, "launch authorization can only be issued once",
-          Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer)));
+          Rejected(run.Authorize(kLaunchRequest, kTimer)));
     Check(state, "resume cannot be authorized before the first exit is observed",
-          Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer)));
+          Rejected(run.Authorize(kResumeRequest, kTimer)));
     run.WriteSlots(kRun.ticket, 0);
     const auto first = run.trip.Observe(kLaunchExit);
     Check(state, "the exact first exit awaits authorization without disclosing a continuation",
           first.action == VmxProbeRoundAction::AwaitResume && HasNoEntryPermit(first));
-    const auto permit = run.trip.AuthorizeEntry(kResumeRequest, kTimer);
-    Check(state, "resume authorization uses the same deadline and can only be issued once",
+    run.Backing().guest_copy.entries[3][3] |= (1ULL << 5) | (1ULL << 6);
+    const auto permit = run.Authorize(kResumeRequest, kTimer);
+    Check(state, "resume accepts guest A/D updates and uses the same deadline once",
           permit.action == VmxProbeRoundAction::Resume && permit.next_rip == 0x100C &&
               permit.timer.request.entry_sequence == kResumeRequest.entry_sequence &&
               permit.timer.request.budget_tsc_ticks == 60 && permit.timer.initial_count == 7 &&
               permit.timer.bounded_tsc_ticks == 56 &&
-              Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer)));
+              Rejected(run.Authorize(kResumeRequest, kTimer)));
     run.WriteSlots(kRun.ticket, ~kRun.ticket);
     const auto second = run.trip.Observe(kResumeExit);
     Check(state, "the matching resumed CPUID exits without authorizing another resume",
@@ -109,7 +116,7 @@ void CheckUnboundHardwareEntry(TestState& state) {
     ProbeRun run;
     const bool armed = run.Prepare() && run.trip.Begin(kRun, run.code, run.result);
     Check(state, "launch requires a retained hardware binding before issuing a permit",
-          armed && Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer)));
+          armed && Rejected(run.Authorize(kLaunchRequest, kTimer)));
 }
 
 void CheckUnauthorizedLaunchExit(TestState& state) {
@@ -119,7 +126,7 @@ void CheckUnauthorizedLaunchExit(TestState& state) {
     run.WriteSlots(kRun.ticket, 0);
     Check(state, "a matching first exit without launch authorization is rejected",
           armed && Rejected(run.trip.Observe(kLaunchExit)) &&
-              run.Prepare() && Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer)));
+              run.Prepare() && Rejected(run.Authorize(kLaunchRequest, kTimer)));
 }
 
 void CheckUnauthorizedResumeExit(TestState& state) {
@@ -131,7 +138,7 @@ void CheckUnauthorizedResumeExit(TestState& state) {
     Check(state, "a matching second exit without resume authorization is rejected",
           armed && first.action == VmxProbeRoundAction::AwaitResume &&
               Rejected(run.trip.Observe(kResumeExit)) &&
-              Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer)));
+              Rejected(run.Authorize(kResumeRequest, kTimer)));
 }
 
 void CheckBeginRejections(TestState& state) {
@@ -207,7 +214,7 @@ void CheckResumeRejections(TestState& state) {
         if (!run.Start()) return false;
         run.WriteSlots(kRun.ticket, 0);
         if (run.trip.Observe(kLaunchExit).action != VmxProbeRoundAction::AwaitResume ||
-            run.trip.AuthorizeEntry(kResumeRequest, kTimer).action != VmxProbeRoundAction::Resume) {
+            run.Authorize(kResumeRequest, kTimer).action != VmxProbeRoundAction::Resume) {
             return false;
         }
         run.WriteSlots(first, second);
@@ -246,9 +253,9 @@ void CheckResumeAuthorizationRejections(TestState& state) {
         run.WriteSlots(kRun.ticket, 0);
         if (run.trip.Observe(kLaunchExit).action != VmxProbeRoundAction::AwaitResume) return false;
         run.WriteSlots(first_marker, second_marker);
-        if (!Rejected(run.trip.AuthorizeEntry(request, kTimer))) return false;
+        if (!Rejected(run.Authorize(request, kTimer))) return false;
         run.WriteSlots(kRun.ticket, 0);
-        return Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer));
+        return Rejected(run.Authorize(kResumeRequest, kTimer));
     };
     auto bad = kResumeRequest;
     bad.now_tsc = kRun.deadline_tsc;
@@ -279,8 +286,8 @@ void CheckLaunchAuthorizationRejections(TestState& state) {
         if (!run.Prepare() || !run.trip.Begin(kRun, run.code, run.result) ||
             !run.Retain()) return false;
         run.result[0] = result_byte;
-        if (!Rejected(run.trip.AuthorizeEntry(entry, timer))) return false;
-        return run.Prepare() && Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer));
+        if (!Rejected(run.Authorize(entry, timer))) return false;
+        return run.Prepare() && Rejected(run.Authorize(kLaunchRequest, kTimer));
     };
     auto wrong_cpu = kTimer;
     ++wrong_cpu.logical_index;
@@ -310,8 +317,8 @@ void CheckResumeBudgetExhaustion(TestState& state) {
     late.now_tsc = kRun.deadline_tsc - ((1ULL << kTimer.rate_shift) - 1U);
     Check(state, "a positive budget below one timer quantum cannot authorize resume",
           armed && first.action == VmxProbeRoundAction::AwaitResume &&
-              Rejected(run.trip.AuthorizeEntry(late, kTimer)) &&
-              Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer)));
+              Rejected(run.Authorize(late, kTimer)) &&
+              Rejected(run.Authorize(kResumeRequest, kTimer)));
 }
 
 void CheckResumeTimerRateChange(TestState& state) {
@@ -323,8 +330,8 @@ void CheckResumeTimerRateChange(TestState& state) {
     --changed_rate.rate_shift;
     Check(state, "a changed timer rate within the same capability generation aborts resume",
           armed && first.action == VmxProbeRoundAction::AwaitResume &&
-              Rejected(run.trip.AuthorizeEntry(kResumeRequest, changed_rate)) &&
-              Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer)));
+              Rejected(run.Authorize(kResumeRequest, changed_rate)) &&
+              Rejected(run.Authorize(kResumeRequest, kTimer)));
 }
 
 void CheckRoundTripAbort(TestState& state) {
@@ -347,7 +354,7 @@ void CheckRoundTripAbort(TestState& state) {
     const bool resume_armed = run->Start();
     run->WriteSlots(kRun.ticket, 0);
     const auto launch_exit = run->trip.Observe(kLaunchExit);
-    const auto authorization = run->trip.AuthorizeEntry(kResumeRequest, kTimer);
+    const auto authorization = run->Authorize(kResumeRequest, kTimer);
     run->trip.Abort();
     run->WriteSlots(kRun.ticket, ~kRun.ticket);
     Check(state, "aborting between entries rejects a matching delayed resume observation",
@@ -362,7 +369,7 @@ void CheckRoundTripAbort(TestState& state) {
     run->trip.Abort();
     Check(state, "cancelling a ready trial suppresses resume authorization",
           ready_armed && ready.action == VmxProbeRoundAction::AwaitResume &&
-              Rejected(run->trip.AuthorizeEntry(kResumeRequest, kTimer)));
+              Rejected(run->Authorize(kResumeRequest, kTimer)));
 }
 
 void CheckUnpublishedPageRelease(TestState& state) {
@@ -383,7 +390,7 @@ void CheckChangedLaunchPayload(TestState& state) {
                           run.Retain();
     run.code[0] ^= 1U;
     Check(state, "launch rejects a changed byte in the retained code page",
-          prepared && Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer)) &&
+          prepared && Rejected(run.Authorize(kLaunchRequest, kTimer)) &&
               !run.trip.TryReleasePages());
 }
 
@@ -478,7 +485,7 @@ void CheckHardwareRecovery(TestState& state) {
           retained && !run.trip.AcknowledgeRecovery(kHardware, 0, Step::HostQuiescent));
     run.trip.Abort();
     Check(state, "a retained trial without an exit remains pinned after cancellation",
-          !run.trip.TryReleasePages() && Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer)) &&
+          !run.trip.TryReleasePages() && Rejected(run.Authorize(kLaunchRequest, kTimer)) &&
               !run.trip.AcknowledgeRecovery(kHardware, 0, Step::EptInvalidated));
     auto wrong_cpu = kHardware;
     ++wrong_cpu.identity.logical_index;
@@ -525,6 +532,92 @@ bool ConfirmRecoveryForEntry(ProbeRun& run, u64 current_entry, u64 stale_entry) 
     return run.trip.TryReleasePages() && !run.trip.TryReleasePages();
 }
 
+void CheckChangedEntryMappings(TestState& state) {
+    {
+        auto storage = std::make_unique<ProbeRun>();
+        auto& run = *storage;
+        const bool retained = run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
+                              run.Retain();
+        run.Backing().ept_copy.entries[3][2] ^= kEptPermissionWrite;
+        Check(state, "launch rejects a changed resident EPT after retention",
+              retained && run.trip.VerifyEntryBacking(kHardware, run.Backing().View()) ==
+                              VmxProbeBackingStatus::EptRejected &&
+                  Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer)) &&
+                  ConfirmRecoveryForEntry(run, 0, kLaunchRequest.entry_sequence));
+    }
+    {
+        auto storage = std::make_unique<ProbeRun>();
+        auto& run = *storage;
+        const bool launched = run.Start();
+        run.WriteSlots(kRun.ticket, 0);
+        const auto first = run.trip.Observe(kLaunchExit);
+        run.Backing().guest_copy.entries[3][3] ^= 1ULL << 1;
+        Check(state, "resume rejects a changed resident guest page table",
+              launched && first.action == VmxProbeRoundAction::AwaitResume &&
+                  run.trip.VerifyEntryBacking(kHardware, run.Backing().View()) ==
+                      VmxProbeBackingStatus::GuestRejected &&
+                  Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer)) &&
+                  ConfirmRecoveryForEntry(run, kLaunchRequest.entry_sequence,
+                                          kResumeRequest.entry_sequence));
+    }
+}
+
+void CheckChangedEntryRegistration(TestState& state) {
+    ProbeRun run;
+    const bool retained = run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
+                          run.Retain();
+    const auto view = run.Backing().View();
+    auto alternate = view.inventory;
+    alternate.pages[1].backing_physical = 0x400000;
+    auto alternate_image = std::make_unique<VmxProbeEptImage>();
+    EptpConfig eptp = {};
+    const bool decoded = DecodeEptPointer(kHardware.ept_pointer, &eptp);
+    eptp.generation = kRun.identity.generation;
+    const bool rebuilt = decoded && BuildVmxProbeEptImage(alternate, kRun.identity, eptp,
+        view.space.max_physical_address_bits, view.frames, *alternate_image);
+    run.Backing().ept_copy = *alternate_image;
+    const VmxProbeResidentBacking replacement{alternate, *alternate_image, view.frames,
+        view.space, view.guest_tables, view.readback, view.lookup_payload, view.nx_supported};
+    VmxProbeRoundTrip fresh;
+    Check(state, "the same EPTP cannot replace the retained registration with a consistent alternate",
+          retained && rebuilt && fresh.Begin(kRun, run.code, run.result) &&
+              fresh.CheckResidentBacking(replacement, kHardware.ept_pointer) ==
+                  VmxProbeBackingStatus::Ready &&
+              run.trip.VerifyEntryBacking(kHardware, replacement) == VmxProbeBackingStatus::EptRejected &&
+              Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer)));
+}
+
+void CheckEntryVerificationSequence(TestState& state) {
+    {
+        auto storage = std::make_unique<ProbeRun>();
+        auto& run = *storage;
+        const bool launched = run.Start();
+        run.WriteSlots(kRun.ticket, 0);
+        const auto first = run.trip.Observe(kLaunchExit);
+        Check(state, "the launch verification cannot authorize another entry",
+              launched && first.action == VmxProbeRoundAction::AwaitResume &&
+                  Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer)) &&
+                  ConfirmRecoveryForEntry(run, kLaunchRequest.entry_sequence,
+                                          kResumeRequest.entry_sequence));
+    }
+    {
+        auto storage = std::make_unique<ProbeRun>();
+        auto& run = *storage;
+        const bool retained = run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
+                              run.Retain();
+        auto& backing = run.Backing();
+        const auto reads_before = backing.read_calls;
+        const auto status = run.trip.VerifyEntryBacking(kHardware, backing.View());
+        auto expired = kLaunchRequest;
+        expired.now_tsc += backing.read_calls - reads_before;
+        Check(state, "mapping readback that consumes the remaining budget cannot grant launch time",
+              retained && status == VmxProbeBackingStatus::Ready &&
+                  expired.now_tsc >= kRun.deadline_tsc &&
+                  Rejected(run.trip.AuthorizeEntry(expired, kTimer)) &&
+                  ConfirmRecoveryForEntry(run, 0, kLaunchRequest.entry_sequence));
+    }
+}
+
 void CheckChangedResumePayload(TestState& state) {
     const auto rejects = [](u64 changed_offset) {
         ProbeRun run;
@@ -534,7 +627,7 @@ void CheckChangedResumePayload(TestState& state) {
             return false;
         }
         run.code[changed_offset] ^= 1U;
-        return Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer)) &&
+        return Rejected(run.Authorize(kResumeRequest, kTimer)) &&
                ConfirmRecoveryForEntry(run, kLaunchRequest.entry_sequence,
                                        kResumeRequest.entry_sequence);
     };
@@ -551,7 +644,7 @@ void CheckRecoveryAfterResume(TestState& state) {
         run.WriteSlots(kRun.ticket, 0);
         const bool observed = run.trip.Observe(kLaunchExit).action == VmxProbeRoundAction::AwaitResume;
         const bool resumed =
-            run.trip.AuthorizeEntry(kResumeRequest, kTimer).action == VmxProbeRoundAction::Resume;
+            run.Authorize(kResumeRequest, kTimer).action == VmxProbeRoundAction::Resume;
         bool terminal = true;
         if (complete) {
             run.WriteSlots(kRun.ticket, ~kRun.ticket);
@@ -576,7 +669,7 @@ void CheckRecoveryWithoutResumePermit(TestState& state) {
     auto expired_resume = kResumeRequest;
     expired_resume.now_tsc = kRun.deadline_tsc;
     Check(state, "a rejected resume keeps the launch entry as the recovery binding",
-          launched && observed && Rejected(run.trip.AuthorizeEntry(expired_resume, kTimer)) &&
+          launched && observed && Rejected(run.Authorize(expired_resume, kTimer)) &&
               ConfirmRecoveryForEntry(run, kLaunchRequest.entry_sequence,
                                       kResumeRequest.entry_sequence));
 }
@@ -611,6 +704,9 @@ void RunVmxProbeRoundTripContract(TestState& state) {
     CheckResidentPagingBinding(state);
     CheckHardwareBinding(state);
     CheckHardwareRecovery(state);
+    CheckChangedEntryMappings(state);
+    CheckChangedEntryRegistration(state);
+    CheckEntryVerificationSequence(state);
     CheckChangedResumePayload(state);
     CheckRecoveryAfterResume(state);
     CheckRecoveryWithoutResumePermit(state);

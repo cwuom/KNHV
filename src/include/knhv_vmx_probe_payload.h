@@ -1,5 +1,6 @@
 #pragma once
 
+#include "knhv_ept12_walk.h"
 #include "knhv_vmx_probe_guest.h"
 #include "knhv_vmx_probe_timer.h"
 
@@ -103,7 +104,10 @@ public:
                            const VmxProbeResidentBacking& backing);
     VmxProbeRoundDecision Observe(const VmxProbeRoundExit& observation);
 
-    // sample time on the owner CPU and use the permit immediately in the same trial
+    // keep the registered views and pages stable from verification through entry
+    VmxProbeBackingStatus VerifyEntryBacking(const VmxProbeHardwareBinding& binding,
+                                            const VmxProbeResidentBacking& backing);
+    // sample time on the owner CPU after verifying the backing and use the permit immediately
     VmxProbeRoundDecision AuthorizeEntry(const VmxProbeEntryRequest& request,
                                          const VmxProbeTimerCapability& capability);
 
@@ -120,6 +124,8 @@ public:
 private:
     bool IsWithinTimeWindow(u64 now_tsc) const noexcept;
     bool MatchesEntryPayload(bool resuming) const;
+    VmxProbeBackingStatus CheckBackingContents(const VmxProbeResidentBacking& backing,
+                                              u64 ept_pointer, bool resuming) const;
 
     enum class Phase : u32 {
         Empty, LaunchReady, LaunchAuthorized, ResumeReady, ResumeAuthorized, Terminal, Released
@@ -128,10 +134,16 @@ private:
     VmxProbeRoundRequest request_ = {};
     u64 last_tsc_ = 0;
     u64 last_authorized_entry_sequence_ = 0;
+    u64 verified_entry_sequence_ = 0;
     u32 timer_rate_shift_ = 0;
     const VmxProbePayloadPage* launch_code_ = nullptr;
     const VmxProbePayloadPage* result_ = nullptr;
     VmxProbeHardwareBinding hardware_ = {};
+    VmxProbePageInventory retained_inventory_ = {};
+    VmxProbeEptTableFrames retained_frames_ = {};
+    GuestAddressSpace retained_space_ = {};
+    Ept12Memory retained_readback_ = {};
+    VmxProbeLookupPayloadFn retained_lookup_ = nullptr;
     u32 recovery_steps_ = 0;
 };
 

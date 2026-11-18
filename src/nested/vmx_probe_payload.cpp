@@ -1,6 +1,5 @@
 #include "knhv_vmx_probe_payload.h"
 
-#include "knhv_ept12_walk.h"
 #include "knhv_exit.h"
 #include "knhv_vmx_capability.h"
 
@@ -36,6 +35,36 @@ bool MatchesProbeIdentity(const VmxProbeEptIdentity& actual,
            actual.session.reserved == expected.session.reserved &&
            actual.generation == expected.generation &&
            actual.logical_index == expected.logical_index;
+}
+
+bool MatchesHardwareBinding(const VmxProbeHardwareBinding& actual,
+                            const VmxProbeHardwareBinding& expected) {
+    return MatchesProbeIdentity(actual.identity, expected.identity) &&
+           actual.launch_sequence == expected.launch_sequence &&
+           actual.vmcs_id == expected.vmcs_id && actual.ept_pointer == expected.ept_pointer;
+}
+
+bool MatchesPageInventory(const VmxProbePageInventory& actual,
+                          const VmxProbePageInventory& expected) {
+    if (actual.count != expected.count ||
+        !MatchesProbeIdentity(actual.identity, expected.identity)) return false;
+    for (u32 index = 0; index < expected.count; ++index) {
+        const auto& page = actual.pages[index];
+        const auto& retained = expected.pages[index];
+        if (page.guest_physical != retained.guest_physical ||
+            page.backing_physical != retained.backing_physical ||
+            page.role != retained.role) return false;
+    }
+    return true;
+}
+
+bool MatchesProbeAddressSpace(const GuestAddressSpace& actual, const GuestAddressSpace& expected) {
+    return actual.cr0 == expected.cr0 && actual.cr3 == expected.cr3 &&
+           actual.cr4 == expected.cr4 && actual.efer == expected.efer &&
+           actual.rflags == expected.rflags && actual.cpl == expected.cpl &&
+           actual.max_physical_address_bits == expected.max_physical_address_bits &&
+           actual.policy == expected.policy && actual.supports_1gb_pages == expected.supports_1gb_pages &&
+           actual.supports_la57 == expected.supports_la57;
 }
 
 bool MatchesResultPage(const VmxProbePayloadPage& result, u32 first, u32 second) {
@@ -132,6 +161,11 @@ VmxProbeBackingStatus VmxProbeRoundTrip::CheckResidentBacking(
     if (phase_ != Phase::LaunchReady || hardware_.vmcs_id != 0) {
         return VmxProbeBackingStatus::InvalidTrial;
     }
+    return CheckBackingContents(backing, ept_pointer, false);
+}
+
+VmxProbeBackingStatus VmxProbeRoundTrip::CheckBackingContents(
+    const VmxProbeResidentBacking& backing, u64 ept_pointer, bool resuming) const {
     const u32 physical_bits = backing.space.max_physical_address_bits;
     EptpConfig eptp{};
     VmxProbeVerifiedEpt verified;
@@ -150,7 +184,7 @@ VmxProbeBackingStatus VmxProbeRoundTrip::CheckResidentBacking(
             backing.inventory, eptp, physical_bits, backing.readback)) {
         return VmxProbeBackingStatus::GuestRejected;
     }
-    if (backing.lookup_payload == nullptr || !MatchesEntryPayload(false) ||
+    if (backing.lookup_payload == nullptr || !MatchesEntryPayload(resuming) ||
         ResolveResidentPayload(backing, kVmxProbeCodeGpa, VmxProbePageRole::Code) != launch_code_ ||
         ResolveResidentPayload(backing, kVmxProbeResultGpa, VmxProbePageRole::Result) != result_) {
         return VmxProbeBackingStatus::PayloadRejected;
@@ -167,11 +201,45 @@ bool VmxProbeRoundTrip::RetainForHardware(const VmxProbeHardwareBinding& binding
         return false;
     }
     hardware_ = binding;
+    retained_inventory_ = backing.inventory;
+    retained_frames_ = backing.frames;
+    retained_space_ = backing.space;
+    retained_readback_ = backing.readback;
+    retained_lookup_ = backing.lookup_payload;
     return true;
+}
+
+VmxProbeBackingStatus VmxProbeRoundTrip::VerifyEntryBacking(
+    const VmxProbeHardwareBinding& binding, const VmxProbeResidentBacking& backing) {
+    if (hardware_.vmcs_id == 0 || (phase_ != Phase::LaunchReady && phase_ != Phase::ResumeReady)) {
+        return VmxProbeBackingStatus::InvalidTrial;
+    }
+    if (!MatchesHardwareBinding(binding, hardware_) ||
+        !MatchesPageInventory(backing.inventory, retained_inventory_) ||
+        memcmp(backing.frames.physical, retained_frames_.physical,
+               sizeof(retained_frames_.physical)) != 0 ||
+        backing.readback.context != retained_readback_.context ||
+        backing.readback.read != retained_readback_.read || backing.lookup_payload != retained_lookup_) {
+        Abort();
+        return VmxProbeBackingStatus::EptRejected;
+    }
+    if (!MatchesProbeAddressSpace(backing.space, retained_space_)) {
+        Abort();
+        return VmxProbeBackingStatus::GuestRejected;
+    }
+    const bool resuming = phase_ == Phase::ResumeReady;
+    const auto status = CheckBackingContents(backing, binding.ept_pointer, resuming);
+    if (status != VmxProbeBackingStatus::Ready) {
+        Abort();
+        return status;
+    }
+    verified_entry_sequence_ = request_.launch_sequence + (resuming ? 1U : 0U);
+    return status;
 }
 
 void VmxProbeRoundTrip::Abort() noexcept {
     if (phase_ != Phase::Released) phase_ = Phase::Terminal;
+    verified_entry_sequence_ = 0;
     launch_code_ = nullptr;
     result_ = nullptr;
 }
@@ -181,9 +249,7 @@ bool VmxProbeRoundTrip::AcknowledgeRecovery(const VmxProbeHardwareBinding& bindi
                                             VmxProbeRecoveryStep step) {
     if (phase_ != Phase::Terminal || hardware_.vmcs_id == 0 ||
         last_entry_sequence != last_authorized_entry_sequence_ ||
-        !MatchesProbeIdentity(binding.identity, hardware_.identity) ||
-        binding.launch_sequence != hardware_.launch_sequence ||
-        binding.vmcs_id != hardware_.vmcs_id || binding.ept_pointer != hardware_.ept_pointer ||
+        !MatchesHardwareBinding(binding, hardware_) ||
         recovery_steps_ >= kRecoveryStepCount || static_cast<u32>(step) != recovery_steps_) {
         return false;
     }
@@ -216,12 +282,11 @@ VmxProbeRoundDecision VmxProbeRoundTrip::AuthorizeEntry(
     const bool resuming = phase_ == Phase::ResumeReady;
     const auto entry = resuming ? VmxProbeRoundEntry::Resume : VmxProbeRoundEntry::Launch;
     const u64 entry_sequence = request_.launch_sequence + (resuming ? 1U : 0U);
-    if (hardware_.vmcs_id == 0 ||
+    if (hardware_.vmcs_id == 0 || verified_entry_sequence_ != entry_sequence ||
         !MatchesProbeIdentity(request.identity, request_.identity) ||
         request.entry != entry || request.entry_sequence != entry_sequence ||
         !IsWithinTimeWindow(request.now_tsc) ||
-        (resuming && capability.rate_shift != timer_rate_shift_) ||
-        !MatchesEntryPayload(resuming)) {
+        (resuming && capability.rate_shift != timer_rate_shift_)) {
         Abort();
         return {};
     }
@@ -237,6 +302,7 @@ VmxProbeRoundDecision VmxProbeRoundTrip::AuthorizeEntry(
     }
 
     phase_ = resuming ? Phase::ResumeAuthorized : Phase::LaunchAuthorized;
+    verified_entry_sequence_ = 0;
     last_tsc_ = request.now_tsc;
     last_authorized_entry_sequence_ = entry_sequence;
     timer_rate_shift_ = capability.rate_shift;

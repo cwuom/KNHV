@@ -630,6 +630,7 @@ knhv::VmxProbeResidentBacking ProbeBackingFixture::View() const {
 bool ProbeBackingFixture::Read(void* context, knhv::u64 physical, void* destination,
                                knhv::u32 length) {
     auto& fixture = *static_cast<ProbeBackingFixture*>(context);
+    ++fixture.read_calls;
     CombinedProbeReadback view{fixture.ept_copy, fixture.inventory_, fixture.guest_copy};
     return ReadCombinedEntry(&view, physical, destination, length);
 }
