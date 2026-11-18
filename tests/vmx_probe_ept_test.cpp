@@ -3,8 +3,10 @@
 #include "knhv_vmx_probe_ept.h"
 #include "knhv_ept12_walk.h"
 #include "knhv_vmx_probe_guest.h"
+#include "knhv_vmx_probe_payload.h"
 
 #include <memory>
+#include <string.h>
 
 namespace knhv_tests {
 namespace {
@@ -381,6 +383,52 @@ void CheckCombinedProbeTranslations(TestState& state) {
           rebuilt && !verify());
 }
 
+void CheckProbePayload(TestState& state) {
+    using namespace knhv;
+    VmxProbePayloadPage code;
+    VmxProbePayloadPage result;
+    memset(code, 0x5A, sizeof(code));
+    memset(result, 0xA5, sizeof(result));
+    constexpr u32 ticket = 0x12345678U;
+    Check(state, "probe payload rejects zero and all-ones tickets without touching pages",
+          !PrepareVmxProbePayload(0, code, result) &&
+              !PrepareVmxProbePayload(0xFFFFFFFFU, code, result) &&
+              code[0] == 0x5A && result[0] == 0xA5);
+    Check(state, "probe payload rejects a result page aliased with its code",
+          !PrepareVmxProbePayload(ticket, code, code) && code[0] == 0x5A);
+
+    constexpr u8 expected[] = {
+        0xC7, 0x05, 0xF6, 0x1F, 0, 0, 0x78, 0x56, 0x34, 0x12, 0x0F, 0xA2,
+        0xC7, 0x05, 0xEE, 0x1F, 0, 0, 0x87, 0xA9, 0xCB, 0xED, 0x0F, 0xA2,
+        0x0F, 0x0B,
+    };
+    static_assert(sizeof(expected) == kVmxProbePayloadCodeBytes);
+    const bool prepared = PrepareVmxProbePayload(ticket, code, result);
+    Check(state, "probe payload has two isolated writes and exact CPUID continuation offsets",
+          prepared && memcmp(code, expected, sizeof(expected)) == 0);
+    Check(state, "probe payload preparation resets the whole result page and pads its code",
+          result[0] == 0 && result[sizeof(result) - 1U] == 0 &&
+              code[sizeof(expected)] == 0xCC && code[sizeof(code) - 1U] == 0xCC &&
+              VerifyVmxProbePreparedPayload(ticket, code, result));
+
+    code[2] ^= 1U;
+    Check(state, "probe payload readback rejects a changed marker destination",
+          !VerifyVmxProbePreparedPayload(ticket, code, result));
+    code[2] = expected[2];
+    Check(state, "probe payload readback rejects an image from a different ticket",
+          !VerifyVmxProbePreparedPayload(ticket + 1U, code, result));
+    result[4] = 1U;
+    Check(state, "probe payload readback rejects result bytes left over from a prior attempt",
+          !VerifyVmxProbePreparedPayload(ticket, code, result));
+    Check(state, "probe payload can be prepared again with a fresh ticket",
+          PrepareVmxProbePayload(ticket + 1U, code, result) &&
+              VerifyVmxProbePreparedPayload(ticket + 1U, code, result) &&
+              !VerifyVmxProbePreparedPayload(ticket, code, result));
+    code[sizeof(code) - 1U] = 0;
+    Check(state, "probe payload readback rejects unexpected code beyond the intended program",
+          !VerifyVmxProbePreparedPayload(ticket + 1U, code, result));
+}
+
 }  // namespace
 
 void RunVmxProbeEptContract(TestState& state) {
@@ -392,6 +440,7 @@ void RunVmxProbeEptContract(TestState& state) {
     CheckTableReadback(state);
     CheckGuestPageTables(state);
     CheckCombinedProbeTranslations(state);
+    CheckProbePayload(state);
 }
 
 }  // namespace knhv_tests

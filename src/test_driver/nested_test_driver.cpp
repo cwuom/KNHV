@@ -5,6 +5,7 @@
 #include "knhv_logging.h"
 #include "knhv_vmx_probe_ept.h"
 #include "knhv_vmx_probe_guest.h"
+#include "knhv_vmx_probe_payload.h"
 
 namespace {
 
@@ -13,12 +14,15 @@ using namespace knhv;
 constexpr ULONG kProbeReadbackTag = 0x5250454BU;
 constexpr u32 kResidentPageCount = kVmxProbeGuestPageCount + kVmxProbeEptTableCount;
 constexpr VmxProbeEptIdentity kSelfCheckIdentity{{1, 1, 0}, 1, 0};
+constexpr u32 kSelfCheckPayloadTicket = 1U;
+constexpr auto kCodePageIndex = kVmxProbeCodeGpa / kEptPageSize - 1U;
+constexpr auto kResultPageIndex = kVmxProbeResultGpa / kEptPageSize - 1U;
 
 struct ProbeSelftestStorage {
     static void* operator new(SIZE_T, void* storage) noexcept { return storage; }
     static void operator delete(void*, void*) noexcept {}
 
-    UCHAR payload[kVmxProbePayloadPageCount][PAGE_SIZE];
+    VmxProbePayloadPage payload[kVmxProbePayloadPageCount];
     VmxProbeGuestPageTables guest_tables;
     UCHAR ept_tables[kVmxProbeEptTableCount][PAGE_SIZE];
     VmxProbeEptImage image;
@@ -32,6 +36,7 @@ struct ResidentProbeSelftestResult {
     NTSTATUS ept;
     NTSTATUS guest;
     NTSTATUS combined;
+    NTSTATUS payload;
 };
 
 struct ResidentEptReadback {
@@ -97,21 +102,30 @@ NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
     return STATUS_SUCCESS;
 }
 
+NTSTATUS PrepareResidentProbePayload(ProbeSelftestStorage& storage) {
+    auto& code = storage.payload[kCodePageIndex];
+    auto& result = storage.payload[kResultPageIndex];
+    return PrepareVmxProbePayload(kSelfCheckPayloadTicket, code, result) &&
+           VerifyVmxProbePreparedPayload(kSelfCheckPayloadTicket, code, result)
+               ? STATUS_SUCCESS : STATUS_DATA_ERROR;
+}
+
 ResidentProbeSelftestResult RunResidentProbeSelftest() {
     void* pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ProbeSelftestStorage),
                                  kProbeReadbackTag);
     if (pool == nullptr) {
         return {STATUS_INSUFFICIENT_RESOURCES, STATUS_INSUFFICIENT_RESOURCES,
-                STATUS_INSUFFICIENT_RESOURCES};
+                STATUS_INSUFFICIENT_RESOURCES, STATUS_INSUFFICIENT_RESOURCES};
     }
     auto* storage = new (pool) ProbeSelftestStorage;
+    const NTSTATUS payload = PrepareResidentProbePayload(*storage);
     const auto space = PrepareVmxProbeGuestTables(storage->guest_tables);
     const NTSTATUS guest = VerifyVmxProbeGuestTranslations(space, storage->guest_tables)
                                ? STATUS_SUCCESS : STATUS_DATA_ERROR;
     NTSTATUS combined = STATUS_INVALID_DEVICE_STATE;
     const NTSTATUS ept = VerifyResidentProbeTables(*storage, space, combined);
     ExFreePoolWithTag(pool, kProbeReadbackTag);
-    return {ept, guest, combined};
+    return {ept, guest, combined, payload};
 }
 
 }  // namespace
@@ -131,6 +145,10 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver_object,
                        static_cast<ULONG>(selftest.combined),
                        NT_SUCCESS(selftest.combined) ? knhv::kVmxProbeGuestTablePages : 0U,
                        NT_SUCCESS(selftest.combined) ? knhv::kVmxProbePayloadPageCount : 0U);
+    KNHV_PASSIVE_PRINT("[KNHV] probe payload prepared: status=0x%08lX bytes=%u slots=%u\n",
+                       static_cast<ULONG>(selftest.payload),
+                       NT_SUCCESS(selftest.payload) ? knhv::kVmxProbePayloadCodeBytes : 0U,
+                       NT_SUCCESS(selftest.payload) ? knhv::kVmxProbePayloadMarkerCount : 0U);
     return knhv::KnHvInitializeControlDriver(driver_object, registry_path,
                                              TRUE);
 }

@@ -409,6 +409,7 @@ if(KNHV_BUILD_NESTED_DRIVERS)
             src/test_driver/nested_test_driver.cpp
             src/ept/vmx_probe_ept.cpp
             src/nested/vmx_probe_guest.cpp
+            src/nested/vmx_probe_payload.cpp
             src/control/control_device.cpp
             src/control/synthetic_guest_backing.cpp
             ${KNHV_NESTED_MODEL_SOURCES}
@@ -558,6 +559,7 @@ if(KNHV_BUILD_TESTS)
             src/nested/nested_memory.cpp
             src/nested/guest_memory_walk.cpp
             src/nested/vmx_probe_guest.cpp
+            src/nested/vmx_probe_payload.cpp
             src/control/synthetic_guest_backing.cpp
             src/nested/nested_instructions.cpp
             src/nested/nested_execution.cpp

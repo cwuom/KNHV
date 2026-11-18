@@ -191,7 +191,11 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               !Contains(test_driver, "MmMapIoSpace") && !Contains(test_driver, "__vmx"));
     Check(state, "isolated EPT self-test releases its temporary pages before device publication",
           ContainsInOrder(test_driver,
-              {"ResidentProbeSelftestResult RunResidentProbeSelftest()", "ExAllocatePool2(POOL_FLAG_NON_PAGED",
+              {"NTSTATUS PrepareResidentProbePayload", "storage.payload[kCodePageIndex]",
+               "storage.payload[kResultPageIndex]", "PrepareVmxProbePayload(kSelfCheckPayloadTicket",
+               "VerifyVmxProbePreparedPayload(kSelfCheckPayloadTicket",
+               "ResidentProbeSelftestResult RunResidentProbeSelftest()", "ExAllocatePool2(POOL_FLAG_NON_PAGED",
+               "PrepareResidentProbePayload(*storage)",
                "PrepareVmxProbeGuestTables(storage->guest_tables)",
                "VerifyVmxProbeGuestTranslations(space, storage->guest_tables)",
                "VerifyResidentProbeTables(*storage, space, combined)",
