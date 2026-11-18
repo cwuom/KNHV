@@ -79,6 +79,8 @@ public:
     bool Acquire(EptGenerationReference& reference);
     bool Release(EptGenerationReference& reference);
     bool TryRetire(u64* retired_generation);
+    // use the backing record's identity when selecting a generation to reclaim
+    bool TryRetireFor(u64 owner_id, u64 binding_epoch, u64 generation);
 
 private:
     friend class EptInvalidationUpdate;

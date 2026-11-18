@@ -162,11 +162,21 @@ bool EptGenerationRundown::Release(EptGenerationReference& reference) {
 }
 
 bool EptGenerationRundown::TryRetire(u64* retired_generation) {
-    if (retired_generation == nullptr || state_ != State::Published ||
-        references_ != 0) {
+    if (retired_generation == nullptr ||
+        !TryRetireFor(owner_id_, binding_epoch_, generation_)) {
         return false;
     }
     *retired_generation = generation_;
+    return true;
+}
+
+bool EptGenerationRundown::TryRetireFor(u64 owner_id, u64 binding_epoch,
+                                       u64 generation) {
+    if (state_ != State::Published || references_ != 0 ||
+        owner_id != owner_id_ || binding_epoch != binding_epoch_ ||
+        generation != generation_) {
+        return false;
+    }
     state_ = State::Retired;
     return true;
 }

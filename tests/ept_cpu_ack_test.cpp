@@ -2,8 +2,8 @@
 
 #include "knhv_ept_cpu_ack.h"
 
-#include <array>
 #include <cstring>
+#include <vector>
 
 namespace knhv_tests {
 namespace {
@@ -414,6 +414,61 @@ void CheckRundownAcrossUpdates(TestState& state) {
               new_rundown.TryRetire(&retired) && retired == 8);
 }
 
+void CheckBoundRetirement(TestState& state) {
+    using knhv::EptInvalidationIdentity;
+    using knhv::EptInvalidationScope;
+    auto first_current = MakeActive();
+    auto second_current = MakeActive();
+    const EptInvalidationIdentity first{61, 62, 63, 64,
+                                        EptInvalidationScope::EptContext};
+    auto second = first;
+    ++second.binding_epoch;
+    const knhv::u32 target = 65;
+    const knhv::u64 old_generation = first_current.generation;
+    const knhv::u64 pending_generation = old_generation + 1;
+    knhv::EptInvalidationUpdate first_update;
+    knhv::EptInvalidationUpdate second_update;
+    knhv::EptGenerationRundown first_rundown;
+    knhv::EptGenerationRundown second_rundown;
+    knhv::EptGenerationReference held;
+
+    Check(state, "bound EPT retirement requires publication and drained references",
+          first_update.TrackGeneration(first_current, first_rundown,
+                                       first.owner_id, first.binding_epoch) &&
+              first_rundown.Acquire(held) &&
+              first_update.Begin(first_current, first, &target, 1) &&
+              first_update.Acknowledge({first, pending_generation, target, true}) &&
+              !first_rundown.TryRetireFor(first.owner_id, first.binding_epoch,
+                                          old_generation) &&
+              first_update.Publish(first, &first_current) &&
+              !first_rundown.TryRetireFor(first.owner_id, first.binding_epoch,
+                                          old_generation) &&
+              first_rundown.Release(held));
+    Check(state, "bound EPT retirement distinguishes bindings with equal generations",
+          second_update.TrackGeneration(second_current, second_rundown,
+                                        second.owner_id, second.binding_epoch) &&
+              second_update.Begin(second_current, second, &target, 1) &&
+              second_update.Acknowledge({second, pending_generation, target, true}) &&
+              second_update.Publish(second, &second_current) &&
+              !first_rundown.TryRetireFor(second.owner_id, second.binding_epoch,
+                                          old_generation) &&
+              !second_rundown.TryRetireFor(first.owner_id, first.binding_epoch,
+                                           old_generation));
+    Check(state, "bound EPT retirement rejects a foreign owner or generation",
+          !first_rundown.TryRetireFor(0, first.binding_epoch, old_generation) &&
+              !first_rundown.TryRetireFor(first.owner_id + 1, first.binding_epoch,
+                                          old_generation) &&
+              !first_rundown.TryRetireFor(first.owner_id, first.binding_epoch,
+                                          pending_generation));
+    Check(state, "each EPT binding grants retirement once for its exact old generation",
+          first_rundown.TryRetireFor(first.owner_id, first.binding_epoch,
+                                     old_generation) &&
+              second_rundown.TryRetireFor(second.owner_id, second.binding_epoch,
+                                          old_generation) &&
+              !first_rundown.TryRetireFor(first.owner_id, first.binding_epoch,
+                                          old_generation));
+}
+
 void CheckCancelledPublication(TestState& state) {
     using knhv::EptInvalidationIdentity;
     using knhv::EptInvalidationScope;
@@ -497,19 +552,20 @@ void CheckCancelledUntrackedPublication(TestState& state) {
 }
 
 void CheckFullCapacity(TestState& state) {
-    std::array<knhv::u32, 4096> cpus = {};
-    for (knhv::u32 index = 0; index < cpus.size(); ++index) {
+    constexpr knhv::u32 expected_capacity = 4096;
+    std::vector<knhv::u32> cpus(expected_capacity);
+    for (knhv::u32 index = 0; index < expected_capacity; ++index) {
         cpus[index] = index;
     }
     knhv::EptCpuAckSet acks = {};
     bool accepted = knhv::InitializeEptCpuAckSet(
-        ~0ULL, cpus.data(), static_cast<knhv::u32>(cpus.size()), &acks);
-    for (knhv::u32 index = 4096; index != 0; --index) {
+        ~0ULL, cpus.data(), expected_capacity, &acks);
+    for (knhv::u32 index = expected_capacity; index != 0; --index) {
         accepted = knhv::AcknowledgeEptCpu(&acks, ~0ULL, index - 1) &&
                    accepted;
     }
     Check(state, "EPT CPU ACK covers all 4096 logical indices without overflow",
-          accepted && acks.acknowledged_count == 4096 &&
+          accepted && acks.acknowledged_count == expected_capacity &&
               knhv::IsEptCpuAckSetComplete(&acks, ~0ULL));
 }
 
@@ -525,6 +581,7 @@ void RunEptCpuAckContract(TestState& state) {
     CheckBoundPublicationReuse(state);
     CheckRundownPublicationGate(state);
     CheckRundownAcrossUpdates(state);
+    CheckBoundRetirement(state);
     CheckCancelledPublication(state);
     CheckCancelledUntrackedPublication(state);
     CheckFullCapacity(state);
