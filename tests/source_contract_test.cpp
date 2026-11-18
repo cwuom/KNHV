@@ -200,10 +200,11 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
                "trial.Begin(kSelfCheckPayloadRequest, code, result)",
                "ResidentProbeSelftestResult RunResidentProbeSelftest()", "CaptureVmxProbeAddressSample(",
                "ExAllocatePool2(POOL_FLAG_NON_PAGED",
-               "PrepareResidentProbePayload(*storage)",
+               "PrepareResidentProbePayload(*storage, trial)",
                "PrepareVmxProbeGuestTables(storage->guest_tables)",
                "VerifyVmxProbeGuestTranslations(space, storage->guest_tables)",
                "VerifyResidentProbeTables(*storage, space, address, combined)",
+               "trial.Abort()", "if (trial.TryReleasePages())",
                "ExFreePoolWithTag(pool, kProbeReadbackTag)",
                "NTSTATUS DriverEntry", "RunResidentProbeSelftest()",
                "return knhv::KnHvInitializeControlDriver"}));

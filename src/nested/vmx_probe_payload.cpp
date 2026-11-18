@@ -14,6 +14,8 @@ constexpr u32 kRoundBytes = kStoreBytes + kCpuidBytes;
 constexpr u32 kUd2Bytes = 2U;
 constexpr u8 kBreakpointPadding = 0xCC;
 constexpr u32 kProbeActiveGuest = 0U;
+constexpr u32 kRecoveryStepCount =
+    static_cast<u32>(VmxProbeRecoveryStep::ReferencesDrained) + 1U;
 static_assert(kVmxProbePayloadMarkerCount * kRoundBytes + kUd2Bytes ==
               kVmxProbePayloadCodeBytes);
 static_assert(kVmxProbePayloadCodeBytes <= kEptPageSize);
@@ -108,9 +110,45 @@ bool VmxProbeRoundTrip::Begin(const VmxProbeRoundRequest& request,
     return true;
 }
 
+bool VmxProbeRoundTrip::RetainForHardware(const VmxProbeHardwareBinding& binding) {
+    EptpConfig eptp{};
+    if (phase_ != Phase::LaunchReady || hardware_.vmcs_id != 0 || binding.vmcs_id == 0 ||
+        !MatchesProbeIdentity(binding.identity, request_.identity) ||
+        binding.launch_sequence != request_.launch_sequence ||
+        !DecodeEptPointer(binding.ept_pointer, &eptp) || eptp.root_physical == 0 ||
+        eptp.walk_length != kVmxProbeEptTableCount ||
+        eptp.memory_type != kEptMemoryTypeWb || eptp.flags != 0) {
+        return false;
+    }
+    hardware_ = binding;
+    return true;
+}
+
 void VmxProbeRoundTrip::Abort() noexcept {
-    phase_ = Phase::Terminal;
+    if (phase_ != Phase::Released) phase_ = Phase::Terminal;
     result_ = nullptr;
+}
+
+bool VmxProbeRoundTrip::AcknowledgeRecovery(const VmxProbeHardwareBinding& binding,
+                                            VmxProbeRecoveryStep step) {
+    if (phase_ != Phase::Terminal || hardware_.vmcs_id == 0 ||
+        !MatchesProbeIdentity(binding.identity, hardware_.identity) ||
+        binding.launch_sequence != hardware_.launch_sequence ||
+        binding.vmcs_id != hardware_.vmcs_id || binding.ept_pointer != hardware_.ept_pointer ||
+        recovery_steps_ >= kRecoveryStepCount || static_cast<u32>(step) != recovery_steps_) {
+        return false;
+    }
+    ++recovery_steps_;
+    return true;
+}
+
+bool VmxProbeRoundTrip::TryReleasePages() {
+    if (phase_ != Phase::Terminal ||
+        (hardware_.vmcs_id != 0 && recovery_steps_ != kRecoveryStepCount)) {
+        return false;
+    }
+    phase_ = Phase::Released;
+    return true;
 }
 
 bool VmxProbeRoundTrip::IsWithinTimeWindow(u64 now_tsc) const noexcept {
@@ -123,7 +161,8 @@ VmxProbeRoundDecision VmxProbeRoundTrip::AuthorizeEntry(
     const bool resuming = phase_ == Phase::ResumeReady;
     const auto entry = resuming ? VmxProbeRoundEntry::Resume : VmxProbeRoundEntry::Launch;
     const u64 entry_sequence = request_.launch_sequence + (resuming ? 1U : 0U);
-    if (result_ == nullptr || !MatchesProbeIdentity(request.identity, request_.identity) ||
+    if (hardware_.vmcs_id == 0 || result_ == nullptr ||
+        !MatchesProbeIdentity(request.identity, request_.identity) ||
         request.entry != entry || request.entry_sequence != entry_sequence ||
         !IsWithinTimeWindow(request.now_tsc) ||
         (resuming && capability.rate_shift != timer_rate_shift_) ||

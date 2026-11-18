@@ -56,6 +56,18 @@ struct VmxProbeRoundDecision {
     VmxProbeTimerPlan timer;
 };
 
+// the owner must use a fresh binding for each trial, even if the pages are reused
+struct VmxProbeHardwareBinding {
+    VmxProbeEptIdentity identity;
+    u64 launch_sequence;
+    u64 vmcs_id;
+    u64 ept_pointer;
+};
+
+enum class VmxProbeRecoveryStep : u32 {
+    HostQuiescent, VmcsCleared, EptInvalidated, ReferencesDrained
+};
+
 // one owner serializes the trial and keeps the pages through hardware exit
 // and recovery. The caller supplies trusted observations and physical TSC
 class VmxProbeRoundTrip {
@@ -66,6 +78,8 @@ public:
 
     bool Begin(const VmxProbeRoundRequest& request, const VmxProbePayloadPage& code,
                const VmxProbePayloadPage& result);
+    // retain the private pages before any operation could expose them to hardware
+    bool RetainForHardware(const VmxProbeHardwareBinding& binding);
     VmxProbeRoundDecision Observe(const VmxProbeRoundExit& observation);
 
     // sample time on the owner CPU and use the permit immediately in the same trial
@@ -76,17 +90,23 @@ public:
     // the owner still retains the pages until hardware recovery completes
     void Abort() noexcept;
 
+    // the serialized owner supplies completed steps for this binding after retiring the trial
+    bool AcknowledgeRecovery(const VmxProbeHardwareBinding& binding, VmxProbeRecoveryStep step);
+    bool TryReleasePages();
+
 private:
     bool IsWithinTimeWindow(u64 now_tsc) const noexcept;
 
     enum class Phase : u32 {
-        Empty, LaunchReady, LaunchAuthorized, ResumeReady, ResumeAuthorized, Terminal
+        Empty, LaunchReady, LaunchAuthorized, ResumeReady, ResumeAuthorized, Terminal, Released
     };
     Phase phase_ = Phase::Empty;
     VmxProbeRoundRequest request_ = {};
     u64 last_tsc_ = 0;
     u32 timer_rate_shift_ = 0;
     const VmxProbePayloadPage* result_ = nullptr;
+    VmxProbeHardwareBinding hardware_ = {};
+    u32 recovery_steps_ = 0;
 };
 
 }  // namespace knhv

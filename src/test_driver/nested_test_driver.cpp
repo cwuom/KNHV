@@ -119,10 +119,9 @@ NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
     return STATUS_SUCCESS;
 }
 
-NTSTATUS PrepareResidentProbePayload(ProbeSelftestStorage& storage) {
+NTSTATUS PrepareResidentProbePayload(ProbeSelftestStorage& storage, VmxProbeRoundTrip& trial) {
     auto& code = storage.payload[kCodePageIndex];
     auto& result = storage.payload[kResultPageIndex];
-    VmxProbeRoundTrip trial;
     return PrepareVmxProbePayload(kSelfCheckPayloadRequest.ticket, code, result) &&
            trial.Begin(kSelfCheckPayloadRequest, code, result)
                ? STATUS_SUCCESS : STATUS_DATA_ERROR;
@@ -137,13 +136,19 @@ ResidentProbeSelftestResult RunResidentProbeSelftest() {
                 STATUS_INSUFFICIENT_RESOURCES, STATUS_INSUFFICIENT_RESOURCES, address};
     }
     auto* storage = new (pool) ProbeSelftestStorage;
-    const NTSTATUS payload = PrepareResidentProbePayload(*storage);
+    VmxProbeRoundTrip trial;
+    NTSTATUS payload = PrepareResidentProbePayload(*storage, trial);
     const auto space = PrepareVmxProbeGuestTables(storage->guest_tables);
     const NTSTATUS guest = VerifyVmxProbeGuestTranslations(space, storage->guest_tables)
                                ? STATUS_SUCCESS : STATUS_DATA_ERROR;
     NTSTATUS combined = STATUS_INVALID_DEVICE_STATE;
     const NTSTATUS ept = VerifyResidentProbeTables(*storage, space, address, combined);
-    ExFreePoolWithTag(pool, kProbeReadbackTag);
+    trial.Abort();
+    if (trial.TryReleasePages()) {
+        ExFreePoolWithTag(pool, kProbeReadbackTag);
+    } else {
+        payload = STATUS_DEVICE_BUSY;
+    }
     return {ept, guest, combined, payload, address};
 }
 

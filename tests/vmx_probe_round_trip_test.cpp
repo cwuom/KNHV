@@ -11,6 +11,9 @@ namespace {
 using namespace knhv;
 
 constexpr VmxProbeRoundRequest kRun{{{123, 5, 0}, 91, 2}, 17, 0xA123B456U, 100, 200, 9};
+constexpr u64 kProbeEptpConfigBits = ((kVmxProbeEptTableCount - 1U) << 3U) | kEptMemoryTypeWb;
+constexpr VmxProbeHardwareBinding kHardware{kRun.identity, kRun.launch_sequence, 27,
+                                            0x4000 | kProbeEptpConfigBits};
 constexpr VmxProbeTimerCapability kTimer{9, 2, 3};
 constexpr VmxProbeEntryRequest kLaunchRequest{kRun.identity, 17, 110, VmxProbeRoundEntry::Launch};
 constexpr VmxProbeRoundExit kLaunchExit{
@@ -30,6 +33,7 @@ struct ProbeRun {
 
     bool Start() {
         return Prepare() && trip.Begin(kRun, code, result) &&
+               trip.RetainForHardware(kHardware) &&
                trip.AuthorizeEntry(kLaunchRequest, kTimer).action == VmxProbeRoundAction::Launch;
     }
 
@@ -55,7 +59,7 @@ void CheckRoundTrip(TestState& state) {
           Rejected(run.trip.Observe(kLaunchExit)));
     Check(state, "the round trip binds the prepared result page once",
           run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
-              !run.trip.Begin(kRun, run.code, run.result));
+              !run.trip.Begin(kRun, run.code, run.result) && run.trip.RetainForHardware(kHardware));
     const auto launch = run.trip.AuthorizeEntry(kLaunchRequest, kTimer);
     Check(state, "launch authorizes the first RIP and a countdown within the remaining budget",
           launch.action == VmxProbeRoundAction::Launch && launch.next_rip == 0x1000 &&
@@ -85,14 +89,24 @@ void CheckRoundTrip(TestState& state) {
     const auto second = run.trip.Observe(kResumeExit);
     Check(state, "the matching resumed CPUID exits without authorizing another resume",
           second.action == VmxProbeRoundAction::Complete && HasNoEntryPermit(second));
+    Check(state, "a complete exit trace still requires hardware recovery before releasing pages",
+          !run.trip.TryReleasePages());
     Check(state, "completion consumes the run and rejects replay or rearming",
           Rejected(run.trip.Observe(kResumeExit)) && run.Prepare() &&
               !run.trip.Begin(kRun, run.code, run.result));
 }
 
-void CheckUnauthorizedLaunchExit(TestState& state) {
+void CheckUnboundHardwareEntry(TestState& state) {
     ProbeRun run;
     const bool armed = run.Prepare() && run.trip.Begin(kRun, run.code, run.result);
+    Check(state, "launch requires a retained hardware binding before issuing a permit",
+          armed && Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer)));
+}
+
+void CheckUnauthorizedLaunchExit(TestState& state) {
+    ProbeRun run;
+    const bool armed = run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
+                       run.trip.RetainForHardware(kHardware);
     run.WriteSlots(kRun.ticket, 0);
     Check(state, "a matching first exit without launch authorization is rejected",
           armed && Rejected(run.trip.Observe(kLaunchExit)) &&
@@ -253,7 +267,8 @@ void CheckLaunchAuthorizationRejections(TestState& state) {
     const auto rejects = [](const VmxProbeEntryRequest& entry,
                             const VmxProbeTimerCapability& timer, u8 result_byte = 0) {
         ProbeRun run;
-        if (!run.Prepare() || !run.trip.Begin(kRun, run.code, run.result)) return false;
+        if (!run.Prepare() || !run.trip.Begin(kRun, run.code, run.result) ||
+            !run.trip.RetainForHardware(kHardware)) return false;
         run.result[0] = result_byte;
         if (!Rejected(run.trip.AuthorizeEntry(entry, timer))) return false;
         return run.Prepare() && Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer));
@@ -341,10 +356,84 @@ void CheckRoundTripAbort(TestState& state) {
               Rejected(run->trip.AuthorizeEntry(kResumeRequest, kTimer)));
 }
 
+void CheckUnpublishedPageRelease(TestState& state) {
+    ProbeRun run;
+    const bool prepared = run.Prepare() && run.trip.Begin(kRun, run.code, run.result);
+    Check(state, "preparing unpublished pages still requires retiring the trial first",
+          prepared && !run.trip.TryReleasePages());
+    run.trip.Abort();
+    Check(state, "an unpublished trial allows exactly one page release", run.trip.TryReleasePages());
+    run.trip.Abort();
+    Check(state, "repeated cancellation cannot reissue a page release",
+          !run.trip.TryReleasePages() && !run.trip.RetainForHardware(kHardware));
+}
+
+void CheckHardwareBinding(TestState& state) {
+    ProbeRun run;
+    const bool prepared = run.Prepare() && run.trip.Begin(kRun, run.code, run.result);
+    auto wrong_cpu = kHardware;
+    ++wrong_cpu.identity.logical_index;
+    auto stale_sequence = kHardware;
+    --stale_sequence.launch_sequence;
+    auto missing_vmcs = kHardware;
+    missing_vmcs.vmcs_id = 0;
+    auto invalid_eptp = kHardware;
+    invalid_eptp.ept_pointer = kProbeEptpConfigBits;
+    Check(state, "retention rejects foreign or incomplete bindings before first use",
+          prepared && !run.trip.RetainForHardware(wrong_cpu) &&
+              !run.trip.RetainForHardware(stale_sequence) &&
+              !run.trip.RetainForHardware(missing_vmcs) && !run.trip.RetainForHardware(invalid_eptp));
+    Check(state, "retention binds the private hardware lifetime exactly once",
+          run.trip.RetainForHardware(kHardware) && !run.trip.RetainForHardware(kHardware));
+}
+
+void CheckHardwareRecovery(TestState& state) {
+    ProbeRun run;
+    using Step = VmxProbeRecoveryStep;
+    const bool retained = run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
+                          run.trip.RetainForHardware(kHardware);
+    Check(state, "recovery cannot be acknowledged while entry is still available",
+          retained && !run.trip.AcknowledgeRecovery(kHardware, Step::HostQuiescent));
+    run.trip.Abort();
+    Check(state, "a retained trial without an exit remains pinned after cancellation",
+          !run.trip.TryReleasePages() && Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer)) &&
+              !run.trip.AcknowledgeRecovery(kHardware, Step::EptInvalidated));
+    auto wrong_cpu = kHardware;
+    ++wrong_cpu.identity.logical_index;
+    auto stale_mapping = kHardware;
+    --stale_mapping.identity.generation;
+    auto stale_sequence = kHardware;
+    --stale_sequence.launch_sequence;
+    Check(state, "recovery requires the original CPU, mapping generation and trial",
+          !run.trip.AcknowledgeRecovery(wrong_cpu, Step::HostQuiescent) &&
+              !run.trip.AcknowledgeRecovery(stale_mapping, Step::HostQuiescent) &&
+              !run.trip.AcknowledgeRecovery(stale_sequence, Step::HostQuiescent) &&
+              run.trip.AcknowledgeRecovery(kHardware, Step::HostQuiescent) &&
+              !run.trip.AcknowledgeRecovery(kHardware, Step::HostQuiescent) &&
+              !run.trip.TryReleasePages());
+    auto other_vmcs = kHardware;
+    ++other_vmcs.vmcs_id;
+    auto other_eptp = kHardware;
+    other_eptp.ept_pointer += kEptPageSize;
+    Check(state, "clearing another VMCS or invalidating another EPTP cannot release this probe",
+          !run.trip.AcknowledgeRecovery(other_vmcs, Step::VmcsCleared) &&
+              run.trip.AcknowledgeRecovery(kHardware, Step::VmcsCleared) &&
+              !run.trip.AcknowledgeRecovery(other_eptp, Step::EptInvalidated) &&
+              !run.trip.TryReleasePages());
+    Check(state, "invalidation alone does not release pages while references may remain",
+          run.trip.AcknowledgeRecovery(kHardware, Step::EptInvalidated) &&
+              !run.trip.TryReleasePages());
+    Check(state, "complete recovery releases pages exactly once",
+          run.trip.AcknowledgeRecovery(kHardware, Step::ReferencesDrained) &&
+              run.trip.TryReleasePages() && !run.trip.TryReleasePages() &&
+              !run.trip.AcknowledgeRecovery(kHardware, Step::ReferencesDrained));
+}
+
 }  // namespace
 
 void RunVmxProbeRoundTripContract(TestState& state) {
     CheckRoundTrip(state);
+    CheckUnboundHardwareEntry(state);
     CheckUnauthorizedLaunchExit(state);
     CheckUnauthorizedResumeExit(state);
     CheckBeginRejections(state);
@@ -355,6 +444,9 @@ void RunVmxProbeRoundTripContract(TestState& state) {
     CheckResumeBudgetExhaustion(state);
     CheckResumeTimerRateChange(state);
     CheckRoundTripAbort(state);
+    CheckUnpublishedPageRelease(state);
+    CheckHardwareBinding(state);
+    CheckHardwareRecovery(state);
 }
 
 }  // namespace knhv_tests
