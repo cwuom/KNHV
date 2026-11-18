@@ -3,6 +3,7 @@
 #include <cstddef>
 
 #include "knhv_vmx_capability.h"
+#include "knhv_vmx_probe_timer.h"
 #include "knhv_native_selector_snapshot.h"
 #include "knhv_native_restore.h"
 
@@ -469,6 +470,7 @@ struct VcpuContext {
     // The sample is collected before VMXON and is never used to enable a
     // nested path. It records the physical contract for later VMCS02 work.
     knhv::VmxCapabilitySample NestedCapabilitySample;
+    knhv::VmxProbeTimerCapability NestedProbeTimerCapability;
     // management-only nested state is allocated in nonpaged memory and is
     // initialized after the per-CPU capability sample has been collected
     knhv::NestedVcpu* NestedState;

@@ -89,6 +89,16 @@ void InitializeBlockedProfile(knhv::NestedRuntimeReason reason,
         knhv::kNestedRuntimeRequiredEptVpidCaps;
 }
 
+void CaptureProbeTimerCapability(VcpuContext& vcpu) {
+    const auto& sample = vcpu.NestedCapabilitySample;
+    if ((sample.pin_controls.allowed_one & knhv::kVmxPinActivatePreemptionTimer) == 0) return;
+    u64 vmx_misc = 0;
+    if (ReadMsrSafe(MSR_IA32_VMX_MISC, &vmx_misc)) {
+        (void)knhv::DecodeVmxProbeTimerCapability(
+            sample, vmx_misc, vcpu.NestedProbeTimerCapability);
+    }
+}
+
 }  // namespace
 
 void BeginNestedCapabilityObservation() {
@@ -118,6 +128,7 @@ void ResetNestedCapabilityObservation() {
 
 void CaptureNestedCapabilitySample(VcpuContext* vcpu) {
     if (vcpu == nullptr) return;
+    vcpu->NestedProbeTimerCapability = {};
     InitializeSample(vcpu);
     auto& sample = vcpu->NestedCapabilitySample;
 
@@ -184,7 +195,9 @@ void CaptureNestedCapabilitySample(VcpuContext* vcpu) {
     sample.status = knhv::kVmxCapabilitySampleCollected;
     if (!knhv::IsVmxCapabilitySampleValid(&sample)) {
         MarkFailure(&sample, knhv::kVmxCapabilitySampleMsrReadFailed);
+        return;
     }
+    CaptureProbeTimerCapability(*vcpu);
 }
 
 bool PublishNestedCapabilityObservation() {
@@ -208,6 +221,9 @@ bool PublishNestedCapabilityObservation() {
     RtlZeroMemory(samples, bytes);
 
     u32 sample_count = 0;
+    u32 timer_sample_count = 0;
+    u32 timer_min_shift = knhv::kVmxProbeTimerMaxRateShift;
+    u32 timer_max_shift = 0;
     for (u32 index = 0; index < g_ProcessorCount; ++index) {
         if (!ShouldLaunchOnThisProcessor(index)) continue;
         if (sample_count >= expected) {
@@ -216,7 +232,15 @@ bool PublishNestedCapabilityObservation() {
                 knhv::NestedRuntimeReason::MatrixIncomplete, expected);
             return false;
         }
-        samples[sample_count++] = g_VcpuData[index].NestedCapabilitySample;
+        const auto& vcpu = g_VcpuData[index];
+        const auto& sample = vcpu.NestedCapabilitySample;
+        samples[sample_count++] = sample;
+        const auto& timer = vcpu.NestedProbeTimerCapability;
+        if (timer.generation == 0 || timer.generation != sample.generation ||
+            timer.logical_index != index) continue;
+        ++timer_sample_count;
+        if (timer.rate_shift < timer_min_shift) timer_min_shift = timer.rate_shift;
+        if (timer.rate_shift > timer_max_shift) timer_max_shift = timer.rate_shift;
     }
 
     knhv::VmxCapabilityMatrix matrix = {};
@@ -250,5 +274,9 @@ bool PublishNestedCapabilityObservation() {
         g_NestedRuntimeProfile.expected_processors,
         g_NestedRuntimeProfile.observed_features,
         g_NestedRuntimeProfile.observed_ept_vpid_caps);
+    KNHV_PASSIVE_PRINT(
+        "[KNHV] nested probe timer: sampled=%u/%u min_shift=%u max_shift=%u\n",
+        timer_sample_count, sample_count,
+        timer_sample_count == 0 ? 0U : timer_min_shift, timer_max_shift);
     return true;
 }

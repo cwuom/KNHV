@@ -2,6 +2,7 @@
 
 #include "knhv_vmx_capability.h"
 #include "knhv_nested_runtime.h"
+#include "knhv_vmx_probe_timer.h"
 
 namespace knhv_tests {
 namespace {
@@ -69,6 +70,107 @@ knhv::VmxControlSet MakeRequest() {
                                  knhv::kVmxSecondaryEnableTscScaling;
     request.tertiary_controls = 1ULL;
     return request;
+}
+
+void CheckProbeTimerCapability(TestState& state) {
+    const auto sample = MakeSample(3);
+    knhv::VmxProbeTimerCapability capability = {};
+    Check(state, "probe timer capability decodes the physical CPU rate and identity",
+          knhv::DecodeVmxProbeTimerCapability(sample, (1ULL << 14U) | 5U, capability) &&
+              capability.rate_shift == 5 && capability.logical_index == sample.logical_index &&
+              capability.generation == sample.generation);
+    Check(state, "a timer rate shift of zero is valid",
+          knhv::DecodeVmxProbeTimerCapability(sample, 0, capability) &&
+              capability.rate_shift == 0);
+    auto unavailable = sample;
+    unavailable.pin_controls.allowed_one &= ~knhv::kVmxPinActivatePreemptionTimer;
+    Check(state, "timer sampling clears stale data when the pin control is unavailable",
+          !knhv::DecodeVmxProbeTimerCapability(unavailable, 5, capability) &&
+              capability.generation == 0);
+    auto invalid = sample;
+    invalid.feature_control = 0;
+    Check(state, "timer sampling requires a VMX-ready feature-control sample",
+          !knhv::DecodeVmxProbeTimerCapability(invalid, 5, capability));
+}
+
+void CheckProbeTimerBudget(TestState& state) {
+    const knhv::VmxProbeTimerCapability capability{9, 3, 5};
+    const knhv::VmxProbeTimerRequest request{11, 9, 1, 97, 3, 0};
+    knhv::VmxProbeTimerPlan plan = {};
+    Check(state, "probe budget rounds down in physical TSC ticks",
+          knhv::BuildVmxProbeTimerPlan(capability, request, plan) &&
+              plan.initial_count == 3 && plan.bounded_tsc_ticks == 96 &&
+              plan.required_pin_controls == knhv::kVmxPinActivatePreemptionTimer &&
+              plan.request.session_id == request.session_id &&
+              plan.request.capability_generation == request.capability_generation &&
+              plan.request.logical_index == request.logical_index);
+    auto resumed = request;
+    resumed.entry_sequence = 2;
+    resumed.budget_tsc_ticks = 32;
+    Check(state, "resuming a probe prepares a new entry budget",
+          knhv::BuildVmxProbeTimerPlan(capability, resumed, plan) &&
+              plan.request.entry_sequence == 2 && plan.initial_count == 1);
+    plan.request.entry_sequence = 3;
+    Check(state, "refreshing a plan can reuse its request storage",
+          knhv::BuildVmxProbeTimerPlan(capability, plan.request, plan) &&
+              plan.request.entry_sequence == 3 && plan.initial_count == 1);
+    resumed.budget_tsc_ticks = 31;
+    Check(state, "a budget under one hardware tick invalidates the previous plan",
+          !knhv::BuildVmxProbeTimerPlan(capability, resumed, plan) &&
+              plan.initial_count == 0 && plan.required_pin_controls == 0 &&
+              plan.request.entry_sequence == 0);
+    auto boundary = request;
+    boundary.budget_tsc_ticks = (0xFFFFFFFFULL << 5U) | 31U;
+    Check(state, "the largest representable nonzero probe counter is retained",
+          knhv::BuildVmxProbeTimerPlan(capability, boundary, plan) &&
+              plan.initial_count == 0xFFFFFFFFU &&
+              plan.bounded_tsc_ticks == (0xFFFFFFFFULL << 5U));
+    ++boundary.budget_tsc_ticks;
+    Check(state, "an unrepresentable probe budget is rejected",
+          !knhv::BuildVmxProbeTimerPlan(capability, boundary, plan) &&
+              plan.bounded_tsc_ticks == 0);
+    boundary.budget_tsc_ticks = 1;
+    Check(state, "a zero rate shift keeps the one-tick budget",
+          knhv::BuildVmxProbeTimerPlan({9, 3, 0}, boundary, plan) &&
+              plan.initial_count == 1 && plan.bounded_tsc_ticks == 1);
+    boundary.budget_tsc_ticks = (0xFFFFFFFFULL << 31U) | 0x7FFFFFFFULL;
+    Check(state, "the largest rate shift keeps a bounded countdown",
+          knhv::BuildVmxProbeTimerPlan({9, 3, 31}, boundary, plan) &&
+              plan.initial_count == 0xFFFFFFFFU &&
+              plan.bounded_tsc_ticks == (0xFFFFFFFFULL << 31U));
+    boundary.budget_tsc_ticks = ~0ULL;
+    Check(state, "even the largest rate shift rejects an overflowing count",
+          !knhv::BuildVmxProbeTimerPlan({9, 3, 31}, boundary, plan) &&
+              plan.initial_count == 0);
+}
+
+void CheckProbeTimerIdentity(TestState& state) {
+    const knhv::VmxProbeTimerCapability capability{9, 3, 5};
+    const knhv::VmxProbeTimerRequest request{11, 9, 1, 96, 3, 0};
+    knhv::VmxProbeTimerPlan plan = {};
+    auto invalid = request;
+    ++invalid.logical_index;
+    Check(state, "a probe timer observation is scoped to its CPU",
+          !knhv::BuildVmxProbeTimerPlan(capability, invalid, plan));
+    invalid = request;
+    --invalid.capability_generation;
+    Check(state, "a previous capability generation cannot arm the probe timer",
+          !knhv::BuildVmxProbeTimerPlan(capability, invalid, plan));
+    invalid = request;
+    invalid.guest_activity_state = 3;
+    Check(state, "the isolated timer plan requires an active guest",
+          !knhv::BuildVmxProbeTimerPlan(capability, invalid, plan));
+    invalid = request;
+    invalid.entry_sequence = 0;
+    Check(state, "a timer budget must be tied to an entry attempt",
+          !knhv::BuildVmxProbeTimerPlan(capability, invalid, plan));
+    invalid = request;
+    invalid.session_id = 0;
+    Check(state, "an unidentified session cannot prepare a timer budget",
+          !knhv::BuildVmxProbeTimerPlan(capability, invalid, plan));
+    Check(state, "missing or invalid timer capabilities cannot prepare a budget",
+          !knhv::BuildVmxProbeTimerPlan({}, request, plan) &&
+              !knhv::BuildVmxProbeTimerPlan({9, 3, 32}, request, plan));
 }
 
 void CheckControlEncoding(TestState& state) {
@@ -296,6 +398,9 @@ void CheckNestedRuntimeProfile(TestState& state) {
 }  // namespace
 
 void RunVmxCapabilityModelContract(TestState& state) {
+    CheckProbeTimerCapability(state);
+    CheckProbeTimerBudget(state);
+    CheckProbeTimerIdentity(state);
     CheckControlEncoding(state);
     CheckSampleContract(state);
     CheckControlDependencies(state);

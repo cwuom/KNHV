@@ -1089,6 +1089,16 @@ void CheckVmxCapabilityContract(const fs::path& root, TestState& state) {
               Contains(probe, "CaptureNestedCapabilitySample") &&
               Contains(probe, "BuildNestedRuntimeProfile") &&
               Contains(probe, "&matrix, false"));
+    Check(state, "probe timer samples are separate from native engine admission",
+          ContainsInOrder(probe,
+              {"void CaptureProbeTimerCapability", "kVmxPinActivatePreemptionTimer",
+               "ReadMsrSafe(MSR_IA32_VMX_MISC", "DecodeVmxProbeTimerCapability"}) &&
+              ContainsInOrder(probe,
+              {"void CaptureNestedCapabilitySample", "NestedProbeTimerCapability = {}",
+               "IsVmxCapabilitySampleValid", "CaptureProbeTimerCapability(*vcpu)"}) &&
+              ContainsInOrder(probe,
+              {"bool PublishNestedCapabilityObservation", "BuildNestedRuntimeProfile(",
+               "&matrix, false", "nested probe timer: sampled="}));
     Check(state, "nested capability observation is wired into the build",
           Contains(cmake, "src/vmx/nested_capability_probe.cpp") &&
               Contains(cmake, "src/nested/nested_runtime.cpp") &&
