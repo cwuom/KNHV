@@ -4,6 +4,8 @@
 
 namespace knhv {
 
+struct Ept12Memory;
+
 constexpr u32 kVmxProbeGuestTablePages = 4U;
 constexpr u32 kVmxProbeGuestPageCount = 3U + kVmxProbeGuestTablePages;
 constexpr u32 kVmxProbePageLimit = 16U;
@@ -63,5 +65,9 @@ bool BuildVmxProbeEptImage(const VmxProbePageInventory& inventory,
                            const EptpConfig& eptp, u32 physical_bits,
                            const VmxProbeEptTableFrames& frames,
                            VmxProbeEptImage& image);
+
+// readback must resolve only the four retained control frames
+bool VerifyVmxProbeEptTableCopy(const VmxProbeEptImage& image,
+                                const Ept12Memory& readback);
 
 }  // namespace knhv

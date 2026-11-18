@@ -1,6 +1,6 @@
 #include "knhv_vmx_probe_ept.h"
 
-#include "knhv_vmx_capability.h"
+#include "knhv_ept12_walk.h"
 
 #include <string.h>
 
@@ -163,6 +163,32 @@ bool BuildVmxProbeEptImage(const VmxProbePageInventory& inventory,
     image.identity = plan.identity;
     image.frames = destinations;
     image.ept_pointer = encoded_eptp;
+    return true;
+}
+
+bool VerifyVmxProbeEptTableCopy(const VmxProbeEptImage& image,
+                                const Ept12Memory& readback) {
+    EptpConfig eptp = {};
+    if (readback.read == nullptr || !DecodeEptPointer(image.ept_pointer, &eptp) ||
+        eptp.root_physical != image.frames.physical[0] ||
+        eptp.walk_length != kVmxProbeEptTableCount ||
+        eptp.memory_type != kEptMemoryTypeWb || eptp.flags != 0) {
+        return false;
+    }
+
+    constexpr u64 last_frame = (1ULL << kEptMaxPhysicalAddressBits) - kEptPageSize;
+    for (u32 level = 0; level < kVmxProbeEptTableCount; ++level) {
+        const auto frame = image.frames.physical[level];
+        if (frame == 0 || frame > last_frame || (frame & (kEptPageSize - 1U)) != 0) {
+            return false;
+        }
+        for (u32 index = 0; index < kVmxProbeEptEntriesPerTable; ++index) {
+            u64 entry = 0;
+            const u64 physical = frame + index * sizeof(entry);
+            if (!readback.read(readback.context, physical, &entry, sizeof(entry)) ||
+                entry != image.entries[level][index]) return false;
+        }
+    }
     return true;
 }
 

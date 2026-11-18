@@ -176,6 +176,23 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               {"void KnHvUnloadControlDriver", "IoReleaseRemoveLockAndWait",
                "ReleaseAllSessions(extension)", "FreeSyntheticGuestPages(*extension)",
                "IoDeleteDevice(device)"}));
+    const std::string test_driver =
+        Source(root, "src/test_driver/nested_test_driver.cpp", state);
+    Check(state, "isolated EPT self-test reads back from the owned table destinations",
+          ContainsInOrder(test_driver,
+              {"bool ReadResidentProbeEntry", "physical - base >= PAGE_SIZE",
+               "storage.pages[kVmxProbeGuestPageCount + level] + (physical - base)",
+               "NTSTATUS VerifyResidentProbeTables", "MmGetPhysicalAddress(storage.pages[index])",
+               "BuildVmxProbeEptImage", "RtlCopyMemory(storage.pages[kVmxProbeGuestPageCount + level]",
+               "storage.image.entries[level], PAGE_SIZE",
+               "VerifyVmxProbeEptTableCopy(storage.image, readback)"}) &&
+              !Contains(test_driver, "MmMapIoSpace") && !Contains(test_driver, "__vmx"));
+    Check(state, "isolated EPT self-test releases its temporary pages before device publication",
+          ContainsInOrder(test_driver,
+              {"NTSTATUS RunResidentProbeEptSelftest()", "ExAllocatePool2(POOL_FLAG_NON_PAGED",
+               "VerifyResidentProbeTables(*storage)", "ExFreePoolWithTag(pool, kProbeReadbackTag)",
+               "NTSTATUS DriverEntry", "RunResidentProbeEptSelftest()",
+               "return knhv::KnHvInitializeControlDriver"}));
     Check(state, "failed isolated registration returns the slot without publishing its key",
           ContainsInOrder(control,
               {"NTSTATUS HandleRegisterClient", "HvRegisterClientOut response = {}",

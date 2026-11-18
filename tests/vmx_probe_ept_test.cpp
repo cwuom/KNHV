@@ -257,6 +257,39 @@ void CheckTreeImageRejections(TestState& state) {
     Check(state, "changing the owned-page generation clears the previous image", rejects());
 }
 
+void CheckTableReadback(TestState& state) {
+    auto image = std::make_unique<knhv::VmxProbeEptImage>();
+    const auto inventory = MakeImageInventory();
+    const bool prepared = knhv::BuildVmxProbeEptImage(
+        inventory, kIdentity, MakeEptp(), kPhysicalBits, kTableFrames, *image);
+    auto resident = std::make_unique<knhv::VmxProbeEptImage>(*image);
+    const knhv::Ept12Memory readback{resident.get(), ReadImageEntry};
+    Check(state, "probe EPT readback compares the independently copied table pages",
+          prepared && knhv::VerifyVmxProbeEptTableCopy(*image, readback));
+    resident->entries[3][1] ^= knhv::kEptPermissionWrite;
+    Check(state, "probe EPT readback detects a changed leaf permission",
+          !knhv::VerifyVmxProbeEptTableCopy(*image, readback));
+    resident->entries[3][1] = image->entries[3][1];
+    resident->entries[0][0] = resident->entries[0][1];
+    Check(state, "probe EPT readback checks unused entries for unexpected links",
+          !knhv::VerifyVmxProbeEptTableCopy(*image, readback));
+    resident->entries[0][0] = 0;
+    const auto last = knhv::kVmxProbeEptEntriesPerTable - 1U;
+    resident->entries[3][last] = 1U;
+    Check(state, "probe EPT readback checks the last entry of the last control page",
+          !knhv::VerifyVmxProbeEptTableCopy(*image, readback));
+    resident->entries[3][last] = 0;
+    resident->frames.physical[3] = 0;
+    Check(state, "probe EPT readback rejects an unavailable control frame",
+          !knhv::VerifyVmxProbeEptTableCopy(*image, readback));
+    const knhv::Ept12Memory missing{nullptr, nullptr};
+    Check(state, "probe EPT readback requires a bounded reader",
+          !knhv::VerifyVmxProbeEptTableCopy(*image, missing));
+    image->frames.physical[0] = kTableFrames.physical[1];
+    Check(state, "probe EPT readback rejects a root inconsistent with the EPTP",
+          !knhv::VerifyVmxProbeEptTableCopy(*image, readback));
+}
+
 }  // namespace
 
 void RunVmxProbeEptContract(TestState& state) {
@@ -265,6 +298,7 @@ void RunVmxProbeEptContract(TestState& state) {
     CheckInvalidInventory(state);
     CheckTreeImage(state);
     CheckTreeImageRejections(state);
+    CheckTableReadback(state);
 }
 
 }  // namespace knhv_tests
