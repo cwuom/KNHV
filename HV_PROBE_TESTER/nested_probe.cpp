@@ -436,10 +436,14 @@ bool CheckSyntheticEptReflection(HANDLE device, knhv::u64& request_id,
     packet.guest_rip = kV2GuestRip;
     packet.guest_rsp = kV2GuestRsp;
     packet.guest_rflags = kV2GuestRflags;
+    packet.interruptibility = (1U << 1U) | (1U << 3U);
+    packet.pending_debug = (1U << 12U) | 1U;
     packet.flags = knhv::kNestedExitPacketFlagHasGuestLinear |
                    knhv::kNestedExitPacketFlagHasGuestPhysical |
                    knhv::kNestedExitPacketFlagHasIdtVectoring |
-                   knhv::kNestedExitPacketFlagHasGuestExecutionState;
+                   knhv::kNestedExitPacketFlagDebugPending |
+                   knhv::kNestedExitPacketFlagHasGuestExecutionState |
+                   knhv::kNestedExitPacketFlagHasGuestEventState;
     packet.idt_vectoring_info = (1U << 31U) | (1U << 11U) | (3U << 8U) | 13U;
     packet.idt_vectoring_error_code = 2U;
     if (!SendSyntheticExitV2(device, request_id, request, response)) return false;
@@ -471,7 +475,15 @@ bool CheckSyntheticEptReflection(HANDLE device, knhv::u64& request_id,
                  kV2GuestRsp}, state) &&
            ExpectVmcsReadback(device, request_id, session,
                 {"VMREAD V2 guest RFLAGS", knhv::kVmcsFieldGuestRflags,
-                 kV2GuestRflags}, state);
+                 kV2GuestRflags}, state) &&
+           ExpectVmcsReadback(device, request_id, session,
+                {"VMREAD V2 guest interruptibility",
+                 knhv::kVmcsFieldGuestInterruptibilityInfo,
+                 packet.interruptibility}, state) &&
+           ExpectVmcsReadback(device, request_id, session,
+                {"VMREAD V2 guest pending debug exceptions",
+                 knhv::kVmcsFieldGuestPendingDebugExceptions,
+                 packet.pending_debug}, state);
 }
 
 bool CheckRunningVmcsMutationsRejected(HANDLE device, knhv::u64& request_id,

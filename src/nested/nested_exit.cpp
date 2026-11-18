@@ -1,6 +1,7 @@
 #include "knhv_nested_exit.h"
 
 #include "knhv_vpid.h"
+#include "knhv_vmx_arch.h"
 
 namespace knhv {
 namespace {
@@ -165,7 +166,14 @@ bool IsNestedExitPacketV2Valid(const NestedExitPacketV2* packet,
             InterruptionField::IdtVectoring)) {
         return false;
     }
-    if ((packet->flags & kNestedExitPacketFlagDebugPending) == 0 &&
+    if ((packet->flags & kNestedExitPacketFlagHasGuestEventState) != 0 &&
+        ((packet->flags & kNestedExitPacketFlagHasGuestExecutionState) == 0 ||
+         !IsSyntheticVmcsGuestEventEncodingValid(
+             packet->guest_rflags, packet->interruptibility, packet->pending_debug))) {
+        return false;
+    }
+    if ((packet->flags & (kNestedExitPacketFlagDebugPending |
+                          kNestedExitPacketFlagHasGuestEventState)) == 0 &&
         packet->pending_debug != 0) {
         return false;
     }
@@ -190,7 +198,8 @@ bool InitializeNestedExitPacketV2(
     if (record == nullptr || l0_generation == 0 || vcpu_id == 0 ||
         vmcs12_id == 0 || vmcs02_id == 0 || vmcs12_id == vmcs02_id ||
         (packet_flags & ~kNestedExitPacketKnownFlagMask) != 0 ||
-        (packet_flags & kNestedExitPacketFlagHasGuestExecutionState) != 0 ||
+        (packet_flags & (kNestedExitPacketFlagHasGuestExecutionState |
+                         kNestedExitPacketFlagHasGuestEventState)) != 0 ||
         !IsExitRecordValid(record, 52U, 48U)) {
         return false;
     }

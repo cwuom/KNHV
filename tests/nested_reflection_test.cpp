@@ -427,6 +427,168 @@ void CheckDeviceGuestExecutionState(TestState& state) {
               fixture.Exit() && Readback(fixture, knhv::kVmcsFieldGuestRsp, 0));
 }
 
+knhv::HvSyntheticExitV2In DeviceEventRequest(u64 generation, u64 sequence) {
+    auto request = DeviceEptRequest(generation, sequence);
+    auto& packet = request.packet;
+    packet.flags |= knhv::kNestedExitPacketFlagHasGuestExecutionState |
+                    knhv::kNestedExitPacketFlagHasGuestEventState;
+    packet.guest_rip = 0x1000;
+    packet.guest_rsp = 0x2000;
+    packet.guest_rflags = 0x202;
+    packet.interruptibility = (1U << 1U) | (1U << 3U);
+    packet.pending_debug = (1U << 12U) | 1U;
+    return request;
+}
+
+void CheckDeviceRejectsMalformedGuestEvents(TestState& state) {
+    NestedFixture fixture;
+    Check(state, "guest event validation runs on an active synthetic VMCS12",
+          Launch(fixture, kOwnerEpoch));
+    const auto generation = fixture.cpu.generation;
+    const auto valid = DeviceEventRequest(generation, 1);
+    auto bad = valid;
+    bad.packet.flags &= ~knhv::kNestedExitPacketFlagHasGuestExecutionState;
+    bad.packet.pending_debug = 0;
+    knhv::InterruptState interrupt = {};
+    knhv::HvSyntheticExitV2Out response = {};
+    u64 last_sequence = 0;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                 interrupt, bad, response);
+    Check(state, "explicit guest event state requires the accompanying RFLAGS snapshot",
+          response.status == NestedExecutionStatus::InvalidParameter && last_sequence == 0);
+
+    struct EventShape {
+        knhv::u32 blocking;
+        knhv::u32 debug;
+        u64 rflags;
+    };
+    const EventShape invalid[] = {
+        {3U, 0, 0x202},
+        {1U, 0, 2},
+        {1U << 2U, 0, 2},
+        {1U << 4U, 0, 2},
+        {0, 1U << 16U, 2},
+        {0, 1U << 13U, 2},
+    };
+    for (const auto& shape : invalid) {
+        bad = valid;
+        bad.packet.interruptibility = shape.blocking;
+        bad.packet.pending_debug = shape.debug;
+        bad.packet.guest_rflags = shape.rflags;
+        knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                     interrupt, bad, response);
+        Check(state, "invalid VMCS event state leaves the generation, sequence and fields intact",
+              response.status == NestedExecutionStatus::InvalidParameter && last_sequence == 0 &&
+                  fixture.cpu.generation == generation && fixture.cpu.l2_running != 0 &&
+                  Readback(fixture, knhv::kVmcsFieldGuestInterruptibilityInfo, 0) &&
+                  Readback(fixture, knhv::kVmcsFieldGuestPendingDebugExceptions, 0));
+    }
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                 interrupt, valid, response);
+    Check(state, "a corrected guest event snapshot reuses the original sequence",
+          response.status == NestedExecutionStatus::Success && last_sequence == 1);
+}
+
+void CheckDeviceGuestEventsSurviveResume(TestState& state) {
+    NestedFixture fixture;
+    const bool started = Launch(fixture, kOwnerEpoch);
+    auto request = DeviceEventRequest(fixture.cpu.generation, 1);
+    const u64 blocking = request.packet.interruptibility;
+    const u64 debug = request.packet.pending_debug;
+    knhv::InterruptState interrupt = {};
+    knhv::HvSyntheticExitV2Out response = {};
+    u64 last_sequence = 0;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                 interrupt, request, response);
+    Check(state, "VMREAD exposes VMCS NMI blocking and pending debug after reflection",
+          started && response.status == NestedExecutionStatus::Success &&
+              Readback(fixture, knhv::kVmcsFieldGuestInterruptibilityInfo, blocking) &&
+              Readback(fixture, knhv::kVmcsFieldGuestPendingDebugExceptions, debug));
+
+    fixture.WriteField(knhv::kVmcsFieldVmentryIntrInfo, 0x80000040U);
+    Check(state, "VMRESUME rejects external interrupt injection while MOV SS blocks delivery",
+          fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::ReflectVmexit &&
+              fixture.cpu.l2_running == 0 &&
+              Readback(fixture, knhv::kVmcsFieldGuestInterruptibilityInfo, blocking));
+    fixture.WriteField(knhv::kVmcsFieldVmentryIntrInfo, 0);
+    const bool resumed = fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::EnterL2;
+    const auto legacy = DeviceEptRequest(fixture.cpu.generation, 2);
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                 interrupt, legacy, response);
+    Check(state, "an older packet preserves the saved guest event fields",
+          resumed && response.status == NestedExecutionStatus::Success &&
+              Readback(fixture, knhv::kVmcsFieldGuestInterruptibilityInfo, blocking) &&
+              Readback(fixture, knhv::kVmcsFieldGuestPendingDebugExceptions, debug));
+
+    const bool ran_again = fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::EnterL2;
+    request = DeviceEventRequest(fixture.cpu.generation, 3);
+    request.packet.interruptibility = 0;
+    request.packet.pending_debug = 0;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                 interrupt, request, response);
+    Check(state, "explicit zero event values clear previously saved guest state",
+          ran_again && response.status == NestedExecutionStatus::Success && last_sequence == 3 &&
+              Readback(fixture, knhv::kVmcsFieldGuestInterruptibilityInfo, 0) &&
+              Readback(fixture, knhv::kVmcsFieldGuestPendingDebugExceptions, 0));
+}
+
+void CheckExitSnapshotCanRequireEntryRepair(TestState& state) {
+    NestedFixture fixture;
+    const bool started = Launch(fixture, kOwnerEpoch);
+    auto request = DeviceEventRequest(fixture.cpu.generation, 1);
+    request.packet.guest_rflags = 0x302;
+    request.packet.pending_debug = 0;
+    knhv::InterruptState interrupt = {};
+    knhv::HvSyntheticExitV2Out response = {};
+    u64 last_sequence = 0;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                 interrupt, request, response);
+    Check(state, "an exit can save TF with MOV SS blocking and no pending debug exception",
+          started && response.status == NestedExecutionStatus::Success && last_sequence == 1 &&
+              Readback(fixture, knhv::kVmcsFieldGuestRflags, 0x302) &&
+              Readback(fixture, knhv::kVmcsFieldGuestPendingDebugExceptions, 0));
+    Check(state, "VMRESUME requires a single-step exception when TF is set and BTF is clear",
+          fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::ReflectVmexit &&
+              fixture.cpu.l2_running == 0);
+    fixture.WriteField(knhv::kVmcsFieldGuestPendingDebugExceptions, 1U << 14U);
+    Check(state, "VMRESUME accepts the corrected pending debug exception",
+          fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::EnterL2);
+}
+
+void CheckInactiveGuestEventDelivery(TestState& state) {
+    NestedFixture fixture;
+    const bool stopped = Launch(fixture, kOwnerEpoch) && fixture.Exit();
+    fixture.WriteField(knhv::kVmcsFieldGuestActivityState, 3);
+    fixture.WriteField(knhv::kVmcsFieldGuestRflags, 0x202);
+    fixture.WriteField(knhv::kVmcsFieldVmentryIntrInfo, 0x80000040U);
+    Check(state, "VMRESUME rejects external interrupt injection while waiting for SIPI",
+          stopped && fixture.Run(knhv::VmxOpcode::Vmresume).action ==
+              knhv::NestedAction::ReflectVmexit);
+    fixture.WriteField(knhv::kVmcsFieldGuestActivityState, 2);
+    Check(state, "VMRESUME rejects external interrupt injection during shutdown",
+          fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::ReflectVmexit);
+    fixture.WriteField(knhv::kVmcsFieldGuestActivityState, 1);
+    fixture.WriteField(knhv::kVmcsFieldVmentryIntrInfo, 0x80000306U);
+    Check(state, "VMRESUME rejects #UD injection while halted",
+          fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::ReflectVmexit);
+    fixture.WriteField(knhv::kVmcsFieldVmentryIntrInfo, 0x80000040U);
+    Check(state, "VMRESUME allows external interrupt injection while halted with IF set",
+          fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::EnterL2);
+}
+
+void CheckMalformedEntryEventEncoding(TestState& state) {
+    for (const auto info : {0x80000100U, 0x80000203U, 0x80000320U, 0x80001040U}) {
+        NestedFixture fixture;
+        const bool ready = fixture.Start() && fixture.EntryState();
+        fixture.WriteField(knhv::kVmcsFieldGuestRflags, 0x202);
+        fixture.WriteField(knhv::kVmcsFieldVmentryIntrInfo, info);
+        const auto result = fixture.Run(knhv::VmxOpcode::Vmlaunch);
+        Check(state, "invalid entry event encoding reports VMfailValid with control error 7",
+              ready && result.status == knhv::HvStatus::VmfailValid &&
+                  result.instruction_error == 7 && fixture.cpu.l2_running == 0);
+    }
+}
+
 }  // namespace
 
 void RunSyntheticReflectionContract(TestState& state) {
@@ -439,6 +601,11 @@ void RunSyntheticReflectionContract(TestState& state) {
     CheckDeviceCurrentSlotAndSequenceExhaustion(state);
     CheckDeviceRejectsUnboundVpid(state);
     CheckDeviceGuestExecutionState(state);
+    CheckDeviceRejectsMalformedGuestEvents(state);
+    CheckDeviceGuestEventsSurviveResume(state);
+    CheckExitSnapshotCanRequireEntryRepair(state);
+    CheckInactiveGuestEventDelivery(state);
+    CheckMalformedEntryEventEncoding(state);
 }
 
 }  // namespace knhv_tests

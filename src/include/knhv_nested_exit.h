@@ -19,6 +19,8 @@ constexpr u32 kNestedExitPacketFlagHasEptpId = 1U << 7;
 constexpr u32 kNestedExitPacketFlagHasVpidId = 1U << 8;
 // rip, rsp and rflags hold the complete guest execution snapshot
 constexpr u32 kNestedExitPacketFlagHasGuestExecutionState = 1U << 9;
+// the packet also provides an explicit interruptibility and pending-debug snapshot
+constexpr u32 kNestedExitPacketFlagHasGuestEventState = 1U << 10;
 constexpr u32 kNestedExitPacketKnownFlagMask =
     kNestedExitPacketFlagHostOwned | kNestedExitPacketFlagEntryFailure |
     kNestedExitPacketFlagHasGuestLinear |
@@ -26,7 +28,8 @@ constexpr u32 kNestedExitPacketKnownFlagMask =
     kNestedExitPacketFlagHasInterruption |
     kNestedExitPacketFlagHasIdtVectoring |
     kNestedExitPacketFlagDebugPending | kNestedExitPacketFlagHasEptpId |
-    kNestedExitPacketFlagHasVpidId | kNestedExitPacketFlagHasGuestExecutionState;
+    kNestedExitPacketFlagHasVpidId | kNestedExitPacketFlagHasGuestExecutionState |
+    kNestedExitPacketFlagHasGuestEventState;
 
 enum class NestedExitPacketStatus : u32 {
     Success = 0,

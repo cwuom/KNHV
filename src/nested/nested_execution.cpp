@@ -419,10 +419,16 @@ NestedExecutionStatus NestedExecutionTracker::CommitSyntheticReflection(
     }
 
     const auto& packet = pending_packet_;
-    if ((packet.flags & kNestedExitPacketFlagHasGuestExecutionState) != 0 &&
-        !nested_internal::StoreVmcs12GuestExecutionState(
-            *vmcs, packet.guest_rip, packet.guest_rsp, packet.guest_rflags)) {
-        return NestedExecutionStatus::InvalidParameter;
+    if ((packet.flags & kNestedExitPacketFlagHasGuestExecutionState) != 0) {
+        const bool has_events = (packet.flags & kNestedExitPacketFlagHasGuestEventState) != 0;
+        nested_internal::Vmcs12GuestEventFields events{
+            packet.interruptibility, packet.pending_debug,
+        };
+        if (!nested_internal::StoreVmcs12GuestExecutionState(
+                *vmcs, packet.guest_rip, packet.guest_rsp, packet.guest_rflags,
+                has_events ? &events : nullptr)) {
+            return NestedExecutionStatus::InvalidParameter;
+        }
     }
     nested_internal::StoreVmcs12ExitFields(*vmcs, {
         packet.basic_reason, packet.instruction_length, packet.qualification,

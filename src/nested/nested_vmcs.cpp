@@ -354,14 +354,24 @@ void StoreVmcs12ExitFields(NestedVmcs12& vmcs, const Vmcs12ExitFields& fields) {
     SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitIdtVectoringErrorCode, fields.idt_vectoring_error_code);
 }
 
-bool StoreVmcs12GuestExecutionState(NestedVmcs12& vmcs, u64 rip, u64 rsp, u64 rflags) {
+bool StoreVmcs12GuestExecutionState(NestedVmcs12& vmcs, u64 rip, u64 rsp, u64 rflags,
+                                    const Vmcs12GuestEventFields* events) {
     const auto* rip_rule = FindFieldRule(kVmcsFieldGuestRip);
     const auto* rsp_rule = FindFieldRule(kVmcsFieldGuestRsp);
     const auto* rflags_rule = FindFieldRule(kVmcsFieldGuestRflags);
     if (rip_rule == nullptr || rsp_rule == nullptr || rflags_rule == nullptr) return false;
+    const auto* blocking_rule = FindFieldRule(kVmcsFieldGuestInterruptibilityInfo);
+    const auto* debug_rule = FindFieldRule(kVmcsFieldGuestPendingDebugExceptions);
+    if (events != nullptr && (blocking_rule == nullptr || debug_rule == nullptr)) {
+        return false;
+    }
     WriteStoredField(vmcs, *rip_rule, rip);
     WriteStoredField(vmcs, *rsp_rule, rsp);
     WriteStoredField(vmcs, *rflags_rule, rflags);
+    if (events != nullptr) {
+        WriteStoredField(vmcs, *blocking_rule, events->interruptibility);
+        WriteStoredField(vmcs, *debug_rule, events->pending_debug);
+    }
     return true;
 }
 
