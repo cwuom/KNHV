@@ -523,9 +523,11 @@ the groups. A passing value must be positive and retain its parsed value in
 the decimal representation used to compute loss. A mismatched or invalid
 record blocks the numerical comparison.
 A bound raw candidate failure remains a `fail` even when other observations
-have invalid evidence. A clock digest claimed by different boot IDs blocks
-the comparison and cannot attest a failure for either boot. The report scope is
-`statistical-analysis-with-run-records`.
+have invalid evidence. When two validated raw records with different digests
+claim the same run ID, the comparison is blocked and neither record can
+attest a failure for that run. A clock digest claimed by different boot IDs
+also blocks the comparison and cannot attest a failure for either boot.
+The report scope is `statistical-analysis-with-run-records`.
 
 The statistical report includes per-comparison one-sided 95% bounds from 10,000
 boot-block bootstrap resamples. Exit codes `0`, `1`, `2`, and `3` indicate

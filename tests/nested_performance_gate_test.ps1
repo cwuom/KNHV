@@ -471,6 +471,58 @@ $report = Invoke-Case $plan $records -RequireRunEvidence
 Check 'a failed raw record with unverified clock identity cannot attest a candidate failure' (
     $report.code -eq 2 -and $report.report.functional_failures.Count -eq 0)
 
+$conflictPlan = New-Plan 2
+$conflictPlan.clock_policy = @{ reference_id = 'control-clock'; maximum_error_ppm = 1000 }
+$conflictRows = @(New-Observations 2 100 105 109)
+$conflictRows[5].status = 'fail'
+$conflictRows[5].value = $null
+Write-RunEvidence $conflictRows $conflictPlan {
+    param($run)
+    $run.qpc_frequency_hz = 10000000
+    $run.qpc_start = 20000000
+    $run.qpc_end = 20500000
+}
+Write-ClockEvidence $conflictRows {}
+$conflictingFailure = $conflictRows[2].Clone()
+$rawPath = Join-Path $FixtureDirectory $conflictingFailure.raw_file
+$alternate = Get-Content -LiteralPath $rawPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$alternate.status = 'fail'
+$conflictingFailure.status = 'fail'
+$conflictingFailure.value = $null
+$conflictingFailure.raw_file = 'run-evidence-conflicting-N1.json'
+$rawPath = Join-Path $FixtureDirectory $conflictingFailure.raw_file
+$alternate | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $rawPath -Encoding UTF8
+$conflictingFailure.raw_sha256 = (Get-FileHash -LiteralPath $rawPath -Algorithm SHA256).Hash
+
+$ordered = Invoke-Case $conflictPlan ($conflictRows[0..4] + $conflictingFailure) -RequireRunEvidence
+$reversed = Invoke-Case $conflictPlan (@($conflictingFailure) + $conflictRows[0..4]) -RequireRunEvidence
+Check 'different bound raw digests cannot attest a failure for one run in either order' (
+    $ordered.code -eq 2 -and $reversed.code -eq 2 -and
+    $ordered.report.functional_failures.Count -eq 0 -and $reversed.report.functional_failures.Count -eq 0 -and
+    $ordered.report.reason -like '*raw result digest differs for run*' -and
+    $reversed.report.reason -like '*raw result digest differs for run*')
+
+$conflictRows[2].value = $null
+$report = Invoke-Case $conflictPlan ($conflictRows[0..4] + $conflictingFailure) -RequireClockEvidence
+Check 'a raw digest conflict persists when a competing summary is invalid in clock mode' (
+    $report.code -eq 2 -and $report.report.functional_failures.Count -eq 0 -and
+    $report.report.reason -like '*raw result digest differs for run*')
+$conflictRows[2].value = 109
+
+$report = Invoke-Case $conflictPlan (
+    @($conflictingFailure) + $conflictRows + $conflictingFailure) -RequireClockEvidence
+Check 'repeating a disputed record cannot reinstate its failure or affect an independent failure' (
+    $report.code -eq 1 -and $report.report.functional_failures.Count -eq 1 -and
+    $report.report.functional_failures[0].run_id -ceq 'run-N1-2' -and
+    $report.report.reason -like '*raw result digest differs for run*')
+
+$conflictRows[2].raw_sha256 = 'D' * 64
+$report = Invoke-Case $conflictPlan ($conflictRows[0..4] + $conflictingFailure) -RequireRunEvidence
+Check 'an unverified raw digest cannot dispute a bound candidate failure' (
+    $report.code -eq 1 -and $report.report.functional_failures.Count -eq 1 -and
+    $report.report.functional_failures[0].run_id -ceq 'run-N1-1' -and
+    $report.report.reason -like '*artifact digest mismatch*')
+
 $report = Invoke-ClockCase -Pairs 30
 Check 'clock-backed comparisons accept a calibrated interval on the frozen error limit' (
     $report.code -eq 0 -and $report.report.verdict -eq 'pass' -and

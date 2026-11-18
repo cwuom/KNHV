@@ -295,6 +295,7 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
     $clockEvidence = @{}
     $bootFrequencies = @{}
     $intervalRuns = @{}
+    $rawDigestsByRun = @{}
     $evidenceRawDigests = @{}
     $evidenceClockBoots = @{}
     $pendingFailures = [Collections.Generic.List[object]]::new()
@@ -303,11 +304,19 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
     $failureKeys = @{}
     $firstError = $null
     $clockConflict = $null
+    $rawRunConflict = $null
     foreach ($row in $Observations) {
         try {
             Confirm-RowIdentity $row $FrozenPlan $Metrics
             if ($needsRunEvidence) {
                 $raw = Read-RunEvidence $row $Metrics[$row.metric].definition $Directory $runEvidence
+                # a conflicting record remains evidence of ambiguous identity even if its summary is invalid
+                if (!$rawDigestsByRun.ContainsKey($row.run_id)) {
+                    $rawDigestsByRun[$row.run_id] = $row.raw_sha256
+                } elseif ($rawDigestsByRun[$row.run_id] -ne $row.raw_sha256) {
+                    $rawDigestsByRun[$row.run_id] = $null
+                    $rawRunConflict = "raw result digest differs for run: $($row.run_id)"
+                }
             } else {
                 $measurement = Read-RowMeasurement $row
                 Confirm-Artifact $Directory $row.raw_file $row.raw_sha256 $artifactHashes
@@ -389,6 +398,7 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
         $validClock = !$RequireClockEvidence -or ($null -ne $bootFrequencies[$row.boot_id] -and
             $intervalRuns[$pending.interval_key] -ceq $row.run_id)
         if ($validClock -and
+            $rawDigestsByRun[$row.run_id] -eq $row.raw_sha256 -and
             $evidenceClockBoots[$row.clock_sha256] -eq $row.boot_id -and
             !$evidenceRawDigests.ContainsKey($row.clock_sha256) -and
             !$evidenceClockBoots.ContainsKey($row.raw_sha256)) {
@@ -396,6 +406,7 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
         }
     }
     if ($null -ne $clockConflict) { throw $clockConflict }
+    if ($null -ne $rawRunConflict) { throw $rawRunConflict }
     if ($null -ne $firstError) { throw $firstError }
 }
 
