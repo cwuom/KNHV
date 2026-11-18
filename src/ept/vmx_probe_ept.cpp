@@ -59,15 +59,19 @@ bool OwnsControlFrame(const VmxProbePageInventory& inventory, u64 physical) {
     return false;
 }
 
+bool ReusesTableFrame(const VmxProbeEptTableFrames& frames, u32 level) {
+    for (u32 previous = 0; previous < level; ++previous) {
+        if (frames.physical[previous] == frames.physical[level]) return true;
+    }
+    return false;
+}
+
 bool HasOwnedTableFrames(const VmxProbePageInventory& inventory,
                           const VmxProbeEptTableFrames& frames, u64 root) {
     if (frames.physical[0] != root) return false;
     for (u32 level = 0; level < kVmxProbeEptTableCount; ++level) {
-        const u64 frame = frames.physical[level];
-        if (!OwnsControlFrame(inventory, frame)) return false;
-        for (u32 previous = 0; previous < level; ++previous) {
-            if (frames.physical[previous] == frame) return false;
-        }
+        if (!OwnsControlFrame(inventory, frames.physical[level]) ||
+            ReusesTableFrame(frames, level)) return false;
     }
     return true;
 }
@@ -167,24 +171,32 @@ bool BuildVmxProbeEptImage(const VmxProbePageInventory& inventory,
 }
 
 bool VerifyVmxProbeEptTableCopy(const VmxProbeEptImage& image,
+                                const VmxProbeEptTableFrames& registered_frames,
+                                u32 physical_bits,
                                 const Ept12Memory& readback) {
+    const auto frames = registered_frames;
     EptpConfig eptp = {};
-    if (readback.read == nullptr || !DecodeEptPointer(image.ept_pointer, &eptp) ||
-        eptp.root_physical != image.frames.physical[0] ||
+    if (readback.read == nullptr || physical_bits < 32U ||
+        physical_bits > kEptMaxPhysicalAddressBits ||
+        !DecodeEptPointer(image.ept_pointer, &eptp) || eptp.root_physical != frames.physical[0] ||
         eptp.walk_length != kVmxProbeEptTableCount ||
         eptp.memory_type != kEptMemoryTypeWb || eptp.flags != 0) {
         return false;
     }
 
-    constexpr u64 last_frame = (1ULL << kEptMaxPhysicalAddressBits) - kEptPageSize;
+    const u64 last_frame = (1ULL << physical_bits) - kEptPageSize;
+    // a failed registration must leave the readback untouched
     for (u32 level = 0; level < kVmxProbeEptTableCount; ++level) {
-        const auto frame = image.frames.physical[level];
-        if (frame == 0 || frame > last_frame || (frame & (kEptPageSize - 1U)) != 0) {
+        const auto frame = frames.physical[level];
+        if (frame != image.frames.physical[level] || frame == 0 || frame > last_frame ||
+            (frame & (kEptPageSize - 1U)) != 0 || ReusesTableFrame(frames, level)) {
             return false;
         }
+    }
+    for (u32 level = 0; level < kVmxProbeEptTableCount; ++level) {
         for (u32 index = 0; index < kVmxProbeEptEntriesPerTable; ++index) {
             u64 entry = 0;
-            const u64 physical = frame + index * sizeof(entry);
+            const u64 physical = frames.physical[level] + index * sizeof(entry);
             if (!readback.read(readback.context, physical, &entry, sizeof(entry)) ||
                 entry != image.entries[level][index]) return false;
         }

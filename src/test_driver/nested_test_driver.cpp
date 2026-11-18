@@ -104,7 +104,9 @@ NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
     }
     ResidentEptReadback view{storage, frames};
     const Ept12Memory readback{&view, ReadResidentProbeEntry};
-    if (!VerifyVmxProbeEptTableCopy(storage.image, readback)) return STATUS_DATA_ERROR;
+    if (!VerifyVmxProbeEptTableCopy(storage.image, frames, address.physical_bits, readback)) {
+        return STATUS_DATA_ERROR;
+    }
     if (address.nx != VmxProbeNxState::Supported) {
         combined = STATUS_NOT_SUPPORTED;
         return STATUS_SUCCESS;

@@ -268,30 +268,85 @@ void CheckTableReadback(TestState& state) {
         inventory, kIdentity, MakeEptp(), kPhysicalBits, kTableFrames, *image);
     auto resident = std::make_unique<knhv::VmxProbeEptImage>(*image);
     const knhv::Ept12Memory readback{resident.get(), ReadImageEntry};
+    const auto verify = [&] {
+        return knhv::VerifyVmxProbeEptTableCopy(*image, kTableFrames, kPhysicalBits, readback);
+    };
     Check(state, "probe EPT readback compares the independently copied table pages",
-          prepared && knhv::VerifyVmxProbeEptTableCopy(*image, readback));
+          prepared && verify());
     resident->entries[3][1] ^= knhv::kEptPermissionWrite;
-    Check(state, "probe EPT readback detects a changed leaf permission",
-          !knhv::VerifyVmxProbeEptTableCopy(*image, readback));
+    Check(state, "probe EPT readback detects a changed leaf permission", !verify());
     resident->entries[3][1] = image->entries[3][1];
     resident->entries[0][0] = resident->entries[0][1];
-    Check(state, "probe EPT readback checks unused entries for unexpected links",
-          !knhv::VerifyVmxProbeEptTableCopy(*image, readback));
+    Check(state, "probe EPT readback checks unused entries for unexpected links", !verify());
     resident->entries[0][0] = 0;
     const auto last = knhv::kVmxProbeEptEntriesPerTable - 1U;
     resident->entries[3][last] = 1U;
-    Check(state, "probe EPT readback checks the last entry of the last control page",
-          !knhv::VerifyVmxProbeEptTableCopy(*image, readback));
+    Check(state, "probe EPT readback checks the last entry of the last control page", !verify());
     resident->entries[3][last] = 0;
     resident->frames.physical[3] = 0;
-    Check(state, "probe EPT readback rejects an unavailable control frame",
-          !knhv::VerifyVmxProbeEptTableCopy(*image, readback));
+    Check(state, "probe EPT readback rejects an unavailable control frame", !verify());
     const knhv::Ept12Memory missing{nullptr, nullptr};
     Check(state, "probe EPT readback requires a bounded reader",
-          !knhv::VerifyVmxProbeEptTableCopy(*image, missing));
-    image->frames.physical[0] = kTableFrames.physical[1];
-    Check(state, "probe EPT readback rejects a root inconsistent with the EPTP",
-          !knhv::VerifyVmxProbeEptTableCopy(*image, readback));
+          !knhv::VerifyVmxProbeEptTableCopy(*image, kTableFrames, kPhysicalBits, missing));
+}
+
+void CheckTableReadbackFrames(TestState& state) {
+    using namespace knhv;
+    constexpr u32 width = 40;
+    constexpr u64 last_frame = (1ULL << width) - kEptPageSize;
+    auto frames = kTableFrames;
+    frames.physical[3] = last_frame;
+    auto inventory = MakeImageInventory();
+    inventory.pages[inventory.count - 1U].backing_physical = last_frame;
+    auto image = std::make_unique<VmxProbeEptImage>();
+    const bool prepared = BuildVmxProbeEptImage(inventory, kIdentity, MakeEptp(), width,
+                                                frames, *image);
+    auto resident = std::make_unique<VmxProbeEptImage>(*image);
+    struct ReadbackFixture {
+        VmxProbeEptImage* image;
+        u32 reads;
+    } fixture{resident.get(), 0};
+    const Ept12Memory readback{&fixture,
+        [](void* context, u64 physical, void* destination, u32 size) {
+            auto& reader = *static_cast<ReadbackFixture*>(context);
+            ++reader.reads;
+            return ReadImageEntry(reader.image, physical, destination, size);
+        }};
+    const auto rejects_without_reads = [&](u32 physical_bits) {
+        fixture.reads = 0;
+        return !VerifyVmxProbeEptTableCopy(*image, frames, physical_bits, readback) &&
+               fixture.reads == 0;
+    };
+    Check(state, "EPT readback covers the full last page within the observed width",
+          prepared && VerifyVmxProbeEptTableCopy(*image, frames, width, readback) &&
+              fixture.reads == kVmxProbeEptTableCount * kVmxProbeEptEntriesPerTable);
+    const u64 original_eptp = image->ept_pointer;
+    auto other_root = MakeEptp();
+    other_root.root_physical = frames.physical[2];
+    const bool changed_root = BuildEptPointer(&other_root, &image->ept_pointer);
+    Check(state, "an EPTP redirected to another registered page is rejected before any read",
+          changed_root && rejects_without_reads(width));
+    image->ept_pointer = original_eptp;
+    Check(state, "an unavailable physical width is rejected before EPT readback",
+          rejects_without_reads(0));
+    image->frames.physical[3] = frames.physical[2];
+    Check(state, "an image frame that differs from the independent registration is rejected",
+          rejects_without_reads(width));
+    image->frames.physical[3] = frames.physical[3] = 0;
+    Check(state, "an invalid last EPT frame is rejected before the first read",
+          rejects_without_reads(width));
+    image->frames.physical[3] = frames.physical[3] = 1ULL << width;
+    Check(state, "a late EPT frame outside the observed width is rejected before any read",
+          rejects_without_reads(width));
+    image->frames.physical[3] = frames.physical[3] = kTableFrames.physical[3] + sizeof(u64);
+    Check(state, "a misaligned last EPT frame is rejected before any read",
+          rejects_without_reads(width));
+
+    image->frames.physical[3] = frames.physical[3] = frames.physical[2];
+    resident->frames = frames;
+    memcpy(image->entries[3], image->entries[2], sizeof(image->entries[3]));
+    Check(state, "identical rows cannot authorize reading one EPT frame twice",
+          rejects_without_reads(width));
 }
 
 void CheckGuestPageTables(TestState& state) {
@@ -471,6 +526,7 @@ void RunVmxProbeEptContract(TestState& state) {
     CheckTreeImage(state);
     CheckTreeImageRejections(state);
     CheckTableReadback(state);
+    CheckTableReadbackFrames(state);
     CheckGuestPageTables(state);
     CheckCombinedProbeTranslations(state);
     CheckProbePayload(state);

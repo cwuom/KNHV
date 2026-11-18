@@ -187,7 +187,7 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
                "RtlCopyMemory(storage.ept_tables[level]",
                "storage.image.entries[level], PAGE_SIZE",
                "ResidentEptReadback view{storage, frames}",
-               "VerifyVmxProbeEptTableCopy(storage.image, readback)",
+               "VerifyVmxProbeEptTableCopy(storage.image, frames, address.physical_bits, readback)",
                "address.nx != VmxProbeNxState::Supported",
                "bound_space.max_physical_address_bits = address.physical_bits",
                "VerifyVmxProbeCombinedTranslations(bound_space, storage.guest_tables",

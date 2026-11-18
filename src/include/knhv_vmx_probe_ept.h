@@ -66,8 +66,10 @@ bool BuildVmxProbeEptImage(const VmxProbePageInventory& inventory,
                            const VmxProbeEptTableFrames& frames,
                            VmxProbeEptImage& image);
 
-// readback must resolve only the four retained control frames
+// registered frames are independent of the image and remain owned throughout readback
 bool VerifyVmxProbeEptTableCopy(const VmxProbeEptImage& image,
+                                const VmxProbeEptTableFrames& registered_frames,
+                                u32 physical_bits,
                                 const Ept12Memory& readback);
 
 }  // namespace knhv
