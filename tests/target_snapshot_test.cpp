@@ -551,6 +551,86 @@ void CheckOwnerEvidenceAgreement(TestState& state) {
               Status::GenerationMismatch);
 }
 
+void CheckNativeOwnerAgainstCpuSamples(TestState& state) {
+    const std::array<knhv::VmxCapabilitySample, 2> vmx_samples = {
+        MakeVmxSample(0U, 19U), MakeVmxSample(1U, 19U)};
+    std::array<knhv::CpuMatrixSample, 2> cpu_samples = {
+        MakeCpuSample(0U), MakeCpuSample(1U)};
+    using Status = knhv::TargetEvidenceSnapshotStatus;
+    knhv::TargetEvidenceSnapshotResult result{};
+    const auto build = [&](const knhv::TargetEvidenceSnapshot& snapshot) {
+        return knhv::BuildTargetEvidenceManifestFromSnapshot(
+            &snapshot, cpu_samples.data(), 2U, vmx_samples.data(), 2U, &result);
+    };
+    const auto owner_verified = [&] {
+        return (result.manifest.flags & knhv::kTargetEvidenceFlagOwnerVerified) != 0U;
+    };
+
+    for (auto& sample : cpu_samples) {
+        sample.feature_flags |= knhv::kCpuMatrixFeatureHypervisor;
+    }
+    auto snapshot = MakeNativeRelease(cpu_samples, vmx_samples);
+    Check(state, "native ownership cannot pass with hypervisor-present CPU features",
+          !build(snapshot) &&
+              result.status == static_cast<std::uint32_t>(Status::OwnerEvidenceInvalid));
+
+    for (auto& sample : cpu_samples) {
+        sample.feature_flags &= ~knhv::kCpuMatrixFeatureHypervisor;
+        sample.leaf1_ecx |= 1U << 31;
+    }
+    snapshot = MakeNativeRelease(cpu_samples, vmx_samples);
+    Check(state, "a true CPUID presence bit cannot be lost in the CPU summary",
+          !build(snapshot) &&
+              result.status == static_cast<std::uint32_t>(Status::OwnerEvidenceInvalid));
+    snapshot.stage = static_cast<std::uint32_t>(knhv::TargetEvidenceStage::Capability);
+    Check(state, "capability evidence retains a conflicting owner without verifying it",
+          build(snapshot) && result.status == static_cast<std::uint32_t>(Status::Success) &&
+              !owner_verified());
+
+    cpu_samples[0].leaf1_ecx = 0U;
+    snapshot = MakeNativeRelease(cpu_samples, vmx_samples);
+    snapshot.verdict = static_cast<std::uint32_t>(knhv::TargetEvidenceVerdict::Blocked);
+    Check(state, "one collected processor can invalidate the native owner flag in a blocked record",
+          build(snapshot) && result.status == static_cast<std::uint32_t>(Status::Success) &&
+              !owner_verified());
+
+    cpu_samples[1].status = knhv::kCpuMatrixSampleMigrated;
+    snapshot = MakeNativeRelease(cpu_samples, vmx_samples);
+    snapshot.verdict = static_cast<std::uint32_t>(knhv::TargetEvidenceVerdict::Blocked);
+    snapshot.flags &= ~knhv::kTargetEvidenceSnapshotFlagDeviceProfiles;
+    Check(state, "an uncollected CPUID sample cannot contradict the owner observation",
+          build(snapshot) && result.status == static_cast<std::uint32_t>(Status::Success) &&
+              owner_verified());
+}
+
+void CheckWhpOwnerAgainstCpuSamples(TestState& state) {
+    std::array<knhv::CpuMatrixSample, 2> cpu_samples = {
+        MakeCpuSample(0U), MakeCpuSample(1U)};
+    const std::array<knhv::VmxCapabilitySample, 2> vmx_samples = {
+        MakeVmxSample(0U, 19U), MakeVmxSample(1U, 19U)};
+    for (auto& sample : cpu_samples) {
+        sample.leaf1_ecx |= 1U << 31;
+        sample.feature_flags |= knhv::kCpuMatrixFeatureHypervisor;
+    }
+    auto snapshot = MakeNativeCapability(cpu_samples, vmx_samples);
+    snapshot.profile = static_cast<std::uint32_t>(knhv::TargetEvidenceProfile::WhpManaged);
+    snapshot.flags |= knhv::kTargetEvidenceSnapshotFlagOwnerObservation |
+                      knhv::kTargetEvidenceSnapshotFlagOwnerGate;
+    snapshot.owner_observation = MakeOwnerObservation(
+        knhv::HvOwnerKindV2::WhpManaged, knhv::HvProviderStateV2::Active,
+        snapshot.generation);
+    snapshot.owner_observation.cpuid_hypervisor =
+        static_cast<std::uint32_t>(knhv::OwnerEvidenceState::Present);
+    knhv::EvaluateOwnerGate(&snapshot.owner_observation, &snapshot.owner_gate);
+    knhv::TargetEvidenceSnapshotResult result{};
+    Check(state, "WHP evidence permits a disclosed hypervisor",
+          knhv::BuildTargetEvidenceManifestFromSnapshot(
+              &snapshot, cpu_samples.data(), 2U, vmx_samples.data(), 2U, &result) &&
+              result.status == static_cast<std::uint32_t>(
+                                   knhv::TargetEvidenceSnapshotStatus::Success) &&
+              (result.manifest.flags & knhv::kTargetEvidenceFlagOwnerVerified) != 0U);
+}
+
 void CheckMalformedSnapshot(TestState& state) {
     auto snapshot = MakeSyntheticRelease();
     auto bad_flags = snapshot;
@@ -619,6 +699,8 @@ void RunTargetEvidenceSnapshotContract(TestState& state) {
     CheckCrossMatrixCoverage(state);
     CheckReleaseAndOwnerPath(state);
     CheckOwnerEvidenceAgreement(state);
+    CheckNativeOwnerAgainstCpuSamples(state);
+    CheckWhpOwnerAgainstCpuSamples(state);
     CheckMalformedSnapshot(state);
     CheckInventoryPath(state);
 }

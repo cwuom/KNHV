@@ -102,6 +102,33 @@ bool IsOwnerEvidencePresent(const TargetEvidenceSnapshot& snapshot) {
            HasFlag(snapshot, kTargetEvidenceSnapshotFlagOwnerGate);
 }
 
+bool IsSnapshotOwnerVerified(const TargetEvidenceSnapshot& snapshot,
+                             const CpuMatrixSample* cpu_samples) {
+    const auto profile = static_cast<TargetEvidenceProfile>(snapshot.profile);
+    if (!IsOwnerEvidencePresent(snapshot) ||
+        !IsOwnerActionForProfile(profile, snapshot.owner_gate)) {
+        return false;
+    }
+    if (profile != TargetEvidenceProfile::NativeIntelL0 ||
+        !HasFlag(snapshot, kTargetEvidenceSnapshotFlagCpuMatrix)) {
+        return true;
+    }
+    if ((snapshot.cpu_matrix.flags & kCpuMatrixSummaryAnyHypervisor) != 0U) {
+        return false;
+    }
+
+    // the recorded summary can omit a set bit from an otherwise valid sample
+    constexpr u32 kHypervisorPresent = 1U << 31;
+    for (u32 index = 0U; index < snapshot.cpu_matrix.sample_count; ++index) {
+        const auto& sample = cpu_samples[index];
+        if ((sample.leaf1_ecx & kHypervisorPresent) != 0U &&
+            IsCpuMatrixSampleUsable(&sample)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool HaveMatchingProcessorSamples(const CpuMatrixSample* cpu_samples,
                                   const VmxCapabilitySample* vmx_samples,
                                   u32 count) {
@@ -140,7 +167,7 @@ bool IsCapabilityComplete(const TargetEvidenceSnapshot& snapshot,
 }
 
 u32 BuildManifestFlags(const TargetEvidenceSnapshot& snapshot,
-                       bool capability_complete) {
+                       bool capability_complete, bool owner_verified) {
     u32 flags = 0U;
     if (HasFlag(snapshot, kTargetEvidenceSnapshotFlagArtifacts)) {
         flags |= kTargetEvidenceFlagArtifactsVerified |
@@ -158,10 +185,7 @@ u32 BuildManifestFlags(const TargetEvidenceSnapshot& snapshot,
     if (HasFlag(snapshot, kTargetEvidenceSnapshotFlagHardwareEvidence)) {
         flags |= kTargetEvidenceFlagHardwareTarget;
     }
-    if (IsOwnerEvidencePresent(snapshot) &&
-        IsOwnerActionForProfile(
-            static_cast<TargetEvidenceProfile>(snapshot.profile),
-            snapshot.owner_gate)) {
+    if (owner_verified) {
         flags |= kTargetEvidenceFlagOwnerVerified;
     }
     if (HasFlag(snapshot, kTargetEvidenceSnapshotFlagTimeSynchronized)) {
@@ -192,14 +216,17 @@ u32 BuildManifestFlags(const TargetEvidenceSnapshot& snapshot,
 }
 
 TargetEvidenceManifest MakeManifest(const TargetEvidenceSnapshot& snapshot,
-                                    bool capability_complete) {
+                                    const CpuMatrixSample* cpu_samples,
+                                    const VmxCapabilitySample* vmx_samples) {
     TargetEvidenceManifest manifest{};
     manifest.size = sizeof(manifest);
     manifest.version = kTargetEvidenceContractVersion;
     manifest.profile = snapshot.profile;
     manifest.stage = snapshot.stage;
     manifest.verdict = snapshot.verdict;
-    manifest.flags = BuildManifestFlags(snapshot, capability_complete);
+    manifest.flags = BuildManifestFlags(
+        snapshot, IsCapabilityComplete(snapshot, cpu_samples, vmx_samples),
+        IsSnapshotOwnerVerified(snapshot, cpu_samples));
     if (IsOwnerEvidencePresent(snapshot)) {
         manifest.owner_kind = snapshot.owner_observation.provider_owner;
         manifest.owner_state = snapshot.owner_observation.provider_state;
@@ -513,8 +540,7 @@ TargetEvidenceSnapshotStatus ValidateTargetEvidenceSnapshot(
         return TargetEvidenceSnapshotStatus::CoverageIncomplete;
     }
     if (IsRequiredForPass(*snapshot, kTargetEvidenceFlagOwnerVerified) &&
-        (!owner_observation ||
-         !IsOwnerActionForProfile(profile, snapshot->owner_gate))) {
+        !IsSnapshotOwnerVerified(*snapshot, cpu_samples)) {
         return TargetEvidenceSnapshotStatus::OwnerEvidenceInvalid;
     }
     if (IsRequiredForPass(*snapshot, kTargetEvidenceFlagRecoveryReady) &&
@@ -605,8 +631,8 @@ bool BuildTargetEvidenceManifestFromSnapshot(
         return false;
     }
 
-    const TargetEvidenceManifest candidate = MakeManifest(
-        *snapshot, IsCapabilityComplete(*snapshot, cpu_samples, vmx_samples));
+    const TargetEvidenceManifest candidate =
+        MakeManifest(*snapshot, cpu_samples, vmx_samples);
     if (!IsTargetEvidenceManifestValid(&candidate)) {
         SetFailure(result, TargetEvidenceSnapshotStatus::WriterRejected,
                    TargetEvidenceReason::InvalidManifest);

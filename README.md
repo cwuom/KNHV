@@ -651,6 +651,12 @@ capabilities require CPUID VMX support, complete logical indices in the range
 across both matrices. The adapter runs on the host. Privileged collection and
 hardware execution run on the target.
 
+A native owner claim requires agreement with the attached CPU evidence. A
+hypervisor presence bit in a collected processor sample or a positive matrix
+summary prevents the snapshot from verifying native ownership. Diagnostic
+snapshots can retain the conflicting records. Stages that require verified
+ownership reject the conflict.
+
 The collector binding contract is the provenance boundary after package
 verification. A target-side collector supplies its identity, capture id,
 generation, timestamp window, sample counts, package digest, artifact hash, and
