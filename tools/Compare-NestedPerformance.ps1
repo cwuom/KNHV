@@ -294,6 +294,7 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
     $runEvidence = @{}
     $clockEvidence = @{}
     $bootFrequencies = @{}
+    $intervalRuns = @{}
     $evidenceRawDigests = @{}
     $evidenceClockBoots = @{}
     $pendingFailures = [Collections.Generic.List[object]]::new()
@@ -311,6 +312,7 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
                 $measurement = Read-RowMeasurement $row
                 Confirm-Artifact $Directory $row.raw_file $row.raw_sha256 $artifactHashes
             }
+            $intervalKey = $null
             if ($RequireClockEvidence) {
                 $frequency = Confirm-RunClock $row $raw.record $ClockPolicy $Directory $clockEvidence
                 if ($bootFrequencies.ContainsKey($row.boot_id) -and $bootFrequencies[$row.boot_id] -ne $frequency) {
@@ -318,6 +320,14 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
                     throw "QPC frequency differs within one boot: $($row.boot_id)"
                 }
                 $bootFrequencies[$row.boot_id] = $frequency
+                $intervalKey = "$($row.boot_id)|$($raw.record.qpc_start)|$($raw.record.qpc_end)"
+                if ($intervalRuns.ContainsKey($intervalKey) -and
+                    $intervalRuns[$intervalKey] -cne $row.run_id) {
+                    $intervalRuns[$intervalKey] = $null
+                    $clockConflict = "QPC interval reused by different runs on boot: $($row.boot_id)"
+                } else {
+                    $intervalRuns[$intervalKey] = $row.run_id
+                }
             } else {
                 Confirm-Artifact $Directory $row.clock_file $row.clock_sha256 $artifactHashes
             }
@@ -332,7 +342,7 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
                     $clockConflict = "clock record digest reused across boots: $clockDigest"
                 }
                 if ($row.group -ceq 'N1' -and $raw.status -ceq 'fail') {
-                    $pendingFailures.Add($row)
+                    $pendingFailures.Add(@{ row = $row; interval_key = $intervalKey })
                 }
                 $measurement = Read-RowMeasurement $row
                 if ($raw.status -cne $row.status) { throw "raw run status mismatch: $($row.run_id)" }
@@ -374,8 +384,11 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
             if ($null -eq $firstError) { $firstError = $_ }
         }
     }
-    foreach ($row in $pendingFailures) {
-        if ((!$RequireClockEvidence -or $null -ne $bootFrequencies[$row.boot_id]) -and
+    foreach ($pending in $pendingFailures) {
+        $row = $pending.row
+        $validClock = !$RequireClockEvidence -or ($null -ne $bootFrequencies[$row.boot_id] -and
+            $intervalRuns[$pending.interval_key] -ceq $row.run_id)
+        if ($validClock -and
             $evidenceClockBoots[$row.clock_sha256] -eq $row.boot_id -and
             !$evidenceRawDigests.ContainsKey($row.clock_sha256) -and
             !$evidenceClockBoots.ContainsKey($row.raw_sha256)) {

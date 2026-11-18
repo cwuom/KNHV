@@ -171,20 +171,33 @@ function Write-ClockEvidence($Rows, [scriptblock]$Change, [switch]$PerRun,
 
 function Invoke-ClockCase([scriptblock]$ChangeClock = {}, [scriptblock]$ChangeRun = {},
                           [switch]$Unstructured, [switch]$ClockPerRun,
+                          [switch]$ReverseRows, [switch]$MultipleMetrics,
                           [scriptblock]$ChangeClockJson, [int]$Pairs = 1) {
     $clockPlan = New-Plan $Pairs
     $clockPlan.clock_policy = @{ reference_id = 'control-clock'; maximum_error_ppm = 1000 }
     $clockRows = @(New-Observations $Pairs 100 105 109)
+    if ($MultipleMetrics) {
+        $otherMetric = $clockPlan.metrics[0].Clone()
+        $otherMetric.id = 'P01.p95'
+        $clockPlan.metrics += $otherMetric
+        $clockRows += @(foreach ($row in $clockRows) {
+            $other = $row.Clone()
+            $other.metric = $otherMetric.id
+            $other
+        })
+    }
     Write-RunEvidence $clockRows $clockPlan {
         param($run)
         $run.qpc_frequency_hz = 10000000
-        $run.qpc_start = 20000000
-        $run.qpc_end = 80000000
+        $pairIndex = [int]($run.pair_id.Substring(5)) - 1
+        $run.qpc_start = 20000000 + $pairIndex * 1000000
+        $run.qpc_end = $run.qpc_start + 500000
         & $ChangeRun $run
     }
     if (!$Unstructured) {
         Write-ClockEvidence $clockRows $ChangeClock -PerRun:$ClockPerRun -ChangeJson $ChangeClockJson
     }
+    if ($ReverseRows) { [Array]::Reverse($clockRows) }
     return Invoke-Case $clockPlan $clockRows -RequireClockEvidence
 }
 
@@ -520,6 +533,44 @@ $report = Invoke-ClockCase -Pairs 4 -ClockPerRun -ChangeClock {
 }
 Check 'separately calibrated intervals cannot disagree on the frequency of one boot' (
     $report.code -eq 2 -and $report.report.reason -like '*frequency differs within one boot*')
+
+$sharedWindow = {
+    param($run)
+    if ($run.run_id -ceq 'run-N1-4') {
+        $run.qpc_start = 20000000
+        $run.qpc_end = 20500000
+    }
+}
+$report = Invoke-ClockCase -Pairs 4 -ChangeRun $sharedWindow
+Check 'different runs in one boot cannot claim the same QPC interval' (
+    $report.code -eq 2 -and $report.report.reason -like '*QPC interval reused by different runs*')
+
+$sharedWindowFailure = {
+    param($run)
+    & $sharedWindow $run
+    if ($run.run_id -ceq 'run-N1-1') { $run.status = 'fail' }
+}
+$ordered = Invoke-ClockCase -Pairs 4 -ChangeRun $sharedWindowFailure
+$reversed = Invoke-ClockCase -Pairs 4 -ChangeRun $sharedWindowFailure -ReverseRows
+Check 'a disputed QPC interval cannot attest a failure in either row order' (
+    $ordered.code -eq 2 -and $reversed.code -eq 2 -and
+    @($ordered.report.functional_failures).Count -eq 0 -and
+    @($reversed.report.functional_failures).Count -eq 0)
+
+$report = Invoke-ClockCase -Pairs 4 -ChangeRun {
+    param($run)
+    & $sharedWindow $run
+    if ($run.run_id -ceq 'run-N1-2') { $run.status = 'fail' }
+}
+Check 'an unrelated QPC conflict preserves a bound candidate failure' (
+    $report.code -eq 1 -and $report.report.reason -like '*QPC interval reused by different runs*' -and
+    @($report.report.functional_failures).Count -eq 1 -and
+    $report.report.functional_failures[0].run_id -ceq 'run-N1-2')
+
+$report = Invoke-ClockCase -MultipleMetrics
+Check 'multiple metrics from one run reuse its QPC interval' (
+    $report.code -eq 3 -and $report.report.comparisons.Count -eq 4 -and
+    @($report.report.comparisons | Where-Object pairs -eq 1).Count -eq 4)
 
 $report = Invoke-ClockCase -ChangeRun {
     param($run)
