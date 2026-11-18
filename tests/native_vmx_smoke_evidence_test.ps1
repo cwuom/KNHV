@@ -54,15 +54,55 @@ function New-Round([string]$Id) {
     }
 }
 
+function New-CandidatePeFixture([string]$File) {
+    $bytes = [byte[]]::new(512)
+    [BitConverter]::GetBytes([uint16]0x5a4d).CopyTo($bytes, 0)
+    [BitConverter]::GetBytes([uint32]0x80).CopyTo($bytes, 0x3c)
+    [BitConverter]::GetBytes([uint32]0x4550).CopyTo($bytes, 0x80)
+    [BitConverter]::GetBytes([uint16]0x8664).CopyTo($bytes, 0x84)
+    [BitConverter]::GetBytes([uint32]0x638f9f4e).CopyTo($bytes, 0x88)
+    [BitConverter]::GetBytes([uint16]0xf0).CopyTo($bytes, 0x94)
+    [BitConverter]::GetBytes([uint16]0x020b).CopyTo($bytes, 0x98)
+    [BitConverter]::GetBytes([uint32]0x30000).CopyTo($bytes, 0xd0)
+    [BitConverter]::GetBytes([uint32]0x123456).CopyTo($bytes, 0xd8)
+    [IO.File]::WriteAllBytes($File, $bytes)
+}
+
+$lmiOutput = @(
+    '10: kd> !lmi KNHV'
+    'Loaded Module Info: [KNHV]'
+    '         Module: KNHV'
+    '   Base Address: fffff800`10000000'
+    '     Image Name: KNHV.sys'
+    '   Machine Type: 34404 (X64)'
+    '     Time Stamp: 638f9f4e (reproducible build)'
+    '           Size: 30000'
+    '       CheckSum: 123456'
+    '     Image Type: MEMORY - Image read successfully from loaded memory.'
+    '    Symbol Type: DEFERRED'
+) -join $nl
+
 function Invoke-Case([string]$Name, [int]$Expected, [scriptblock]$Change = {},
-                     [switch]$ExpectGrace) {
+                     [switch]$ExpectGrace, [switch]$VerifyLoadedImage,
+                     [string]$ExpectedReason) {
     $dir = Join-Path $FixtureDirectory ([Guid]::NewGuid().ToString('N'))
     [void](New-Item -ItemType Directory -Path $dir -Force)
     $fixture = @{
         driver_sha256 = $driverHash
+        expected_driver_sha256 = $driverHash
         config = $scm + $nl + '        BINARY_PATH_NAME : "' + $path + '"'
         rounds = @((New-Round '01'), (New-Round '02'))
         tamper = ''
+    }
+    if ($VerifyLoadedImage) {
+        $fixture.driver_file = Join-Path $dir 'archive.sys'
+        New-CandidatePeFixture $fixture.driver_file
+        $fixture.driver_sha256 = (Get-FileHash -LiteralPath $fixture.driver_file).Hash
+        $fixture.expected_driver_sha256 = $fixture.driver_sha256
+        foreach ($round in $fixture.rounds) {
+            $round.logs.kd = $round.logs.kd.Replace(
+                '[KNHV] Unloading...', $lmiOutput + $nl + '[KNHV] Unloading...')
+        }
     }
     [void](& $Change $fixture)
     $config = Join-Path $dir 'service-config.txt'
@@ -89,15 +129,31 @@ function Invoke-Case([string]$Name, [int]$Expected, [scriptblock]$Change = {},
         Add-Content -LiteralPath (Join-Path $dir $fixture.tamper) -Value 'changed after capture' -Encoding Unicode
     }
     $argsForTool = @{
-        EvidenceDirectory = $dir; ExpectedDriverSha256 = $driverHash; ExpectedProbeSha256 = $probeHash
+        EvidenceDirectory = $dir; ExpectedDriverSha256 = $fixture.expected_driver_sha256
+        ExpectedProbeSha256 = $probeHash
         ServiceName = $service; ExpectedProcessorCount = $processorCount
     }
-    $output = & $tool @argsForTool
-    $code = $LASTEXITCODE
+    $scope = 'native-vmx-smoke'
+    if ($VerifyLoadedImage) {
+        $argsForTool.ExpectedDriverBinary = $fixture.driver_file
+        $scope = 'native-vmx-smoke-with-loaded-pe-fields'
+    }
+    try {
+        $output = & $tool @argsForTool
+        $code = $LASTEXITCODE
+    } catch {
+        ++$script:fail
+        Write-Host "FAIL  $Name ($($_.Exception.Message))"
+        return
+    }
     $report = ConvertFrom-Json -InputObject ($output | Out-String)
     $verdict = @('pass', 'fail', 'blocked')[$Expected]
     $matches = $code -eq $Expected -and $report.verdict -ceq $verdict -and
-        $report.scope -ceq 'native-vmx-smoke'
+        $report.scope -ceq $scope
+    if ($matches -and $ExpectedReason) {
+        $reasons = @($report.reason) + @($report.rounds | ForEach-Object { $_.reason })
+        $matches = @($reasons -like $ExpectedReason).Count -gt 0
+    }
     if ($matches -and $Expected -eq 0) {
         $matches = $report.rounds.Count -eq 2 -and $report.rounds[1].id -ceq '02' -and
             $report.rounds[0].processors -eq $processorCount -and
@@ -286,6 +342,82 @@ Invoke-Case 'a successful first round does not hide failure on restart' 1 {
     $f.rounds[1] = @{ id = '02'; exit_codes = @{ start = 31 };
                       logs = @{ start = '[SC] StartService FAILED 31:' } }
 }
+
+Invoke-Case 'both in-memory headers match the archived PE32+ image' 0 -VerifyLoadedImage
+Invoke-Case 'a debugger heading can identify the loaded image by base address' 0 {
+    param($f)
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        'Loaded Module Info: [KNHV]', 'Loaded Module Info: [fffff80010000000]')
+} -VerifyLoadedImage
+Invoke-Case 'a heading for an unrelated module blocks the PE comparison' 2 {
+    param($f)
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        'Loaded Module Info: [KNHV]', 'Loaded Module Info: [Different]')
+} -VerifyLoadedImage -ExpectedReason '*!lmi heading*'
+Invoke-Case 'contradictory memory source text cannot attest the PE fields' 2 {
+    param($f)
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        'MEMORY - Image read successfully from loaded memory.',
+        'MEMORY - Image read successfully from symbol server.')
+} -VerifyLoadedImage -ExpectedReason '*memory*'
+Invoke-Case 'path evidence alone cannot satisfy the loaded PE mode' 2 {
+    param($f)
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace($lmiOutput + $nl, '')
+} -VerifyLoadedImage -ExpectedReason '*one !lmi KNHV query*'
+Invoke-Case 'a header read from a symbol source cannot attest live memory' 2 {
+    param($f)
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        'MEMORY - Image read successfully from loaded memory.',
+        'DBG - Image read successfully from symbol server.')
+} -VerifyLoadedImage -ExpectedReason '*memory*'
+Invoke-Case 'an unreadable loaded header cannot pass' 2 {
+    param($f)
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        $lmiOutput, @('10: kd> !lmi KNHV', 'Could not read image header') -join $nl)
+} -VerifyLoadedImage -ExpectedReason '*!lmi fields*'
+Invoke-Case 'headers must describe the same loaded mapping' 2 {
+    param($f)
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        'Base Address: fffff800`10000000', 'Base Address: fffff800`20000000')
+} -VerifyLoadedImage -ExpectedReason '*base address*'
+Invoke-Case 'a different COFF stamp rejects a same-path candidate' 2 {
+    param($f)
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace('Time Stamp: 638f9f4e', 'Time Stamp: 638f9f4f')
+} -VerifyLoadedImage -ExpectedReason '*Time Stamp*'
+Invoke-Case 'the observed virtual size must agree with the archive' 2 {
+    param($f)
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace('Size: 30000', 'Size: 31000')
+} -VerifyLoadedImage -ExpectedReason '*Size*'
+Invoke-Case 'the debugger mapping extent must match SizeOfImage' 2 {
+    param($f)
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        'fffff80010030000   KNHV', 'fffff80010030001   KNHV')
+} -VerifyLoadedImage -ExpectedReason '*address range*SizeOfImage*'
+Invoke-Case 'a different checksum rejects a same-path candidate' 2 {
+    param($f)
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace('CheckSum: 123456', 'CheckSum: 123457')
+} -VerifyLoadedImage -ExpectedReason '*CheckSum*'
+Invoke-Case 'a repeated PE field is ambiguous even when the copies agree' 2 {
+    param($f)
+    $field = '       CheckSum: 123456'
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace($field, @($field, $field) -join $nl)
+} -VerifyLoadedImage -ExpectedReason '*duplicate !lmi field*'
+Invoke-Case 'the archived binary itself must match the independent digest' 2 {
+    param($f)
+    Add-Content -LiteralPath $f.driver_file -Value 'changed archive' -Encoding ASCII
+} -VerifyLoadedImage -ExpectedReason '*archived driver SHA-256*'
+Invoke-Case 'a matching digest does not make a truncated PE header readable' 2 {
+    param($f)
+    $bytes = [IO.File]::ReadAllBytes($f.driver_file)
+    [IO.File]::WriteAllBytes($f.driver_file, [byte[]]$bytes[0..155])
+    $f.driver_sha256 = (Get-FileHash -LiteralPath $f.driver_file).Hash
+    $f.expected_driver_sha256 = $f.driver_sha256
+} -VerifyLoadedImage -ExpectedReason '*invalid PE32+ optional header*'
+Invoke-Case 'a recorded startup failure stays visible without a loaded image' 1 {
+    param($f)
+    $f.rounds = @(@{ id = '01'; exit_codes = @{ start = 5 };
+                     logs = @{ start = '[SC] StartService FAILED 5:' } })
+} -VerifyLoadedImage -ExpectedReason '*start command failed*'
 
 Write-Host "Native smoke evidence tests: $pass passed, $fail failed"
 if ($fail) { exit 1 }

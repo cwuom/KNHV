@@ -397,6 +397,22 @@ WinDbg 停止回调计数须至少达到同轮探针终值。同核重试的计�
 是否在该轮观察到 `executing_on_timeout=1` 的停止确认。包和日志来源、
 模块符号与签名后的制品身份仍由测试记录独立核对。
 
+要同时核对驻留映像头，在各轮 `lmof m KNHV` 之后、卸载前执行一次
+`!lmi KNHV`，并在离线核查时传入独立归档的最终 SYS。
+
+```powershell
+.\tools\Test-NativeVmxSmokeEvidence.ps1 -EvidenceDirectory .\capture `
+    -ExpectedDriverSha256 $expectedDriverHash -ExpectedProbeSha256 $expectedProbeHash `
+    -ServiceName $svc -ExpectedProcessorCount 28 `
+    -ExpectedDriverBinary $archivedSys
+```
+
+此模式把报告范围标为 `native-vmx-smoke-with-loaded-pe-fields`。
+通过时两轮均须有 `Image Type: MEMORY`，且核对基址、映像大小、
+COFF 时间戳和 PE 校验和。映像头不可读或字段不符时证据阻塞，已捕获的
+命令失败仍可报告。SYS 的 SHA-256 来自归档文件，驻留证据覆盖上述头字段。
+[WinDbg 内核输出示例](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/ndis-extensions--ndiskd-dll-)
+
 ### 📊 Nested performance comparisons from target data
 
 `Compare-NestedPerformance.ps1` evaluates N1 against the applicable B0 and B1

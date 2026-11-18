@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$ExpectedDriverSha256,
     [Parameter(Mandatory)][string]$ExpectedProbeSha256,
     [Parameter(Mandatory)][string]$ServiceName,
-    [Parameter(Mandatory)][ValidateRange(1, 4096)][int]$ExpectedProcessorCount
+    [Parameter(Mandatory)][ValidateRange(1, 4096)][int]$ExpectedProcessorCount,
+    [string]$ExpectedDriverBinary
 )
 
 Set-StrictMode -Version Latest
@@ -36,6 +37,7 @@ function Read-CaptureArtifact([string]$Directory, [string]$Name) {
 
 $shaPattern = '\A[0-9a-fA-F]{64}\z'
 $kdPrefix = '^[ \t]*(?:[0-9]+:[ \t]*kd>[ \t]*(?:g[ \t]+)?)?\[KNHV\][ \t]+'
+$kdPrompt = '^[ \t]*(?:[0-9]+:[ \t]*)?kd>[ \t]*'
 $roundFiles = [ordered]@{
     start = 'start-{0}.txt'; probe = 'probe-{0}.txt'; stop = 'stop-{0}.txt'
     service = 'stopped-{0}.txt'; kd = 'windbg-{0}.txt'
@@ -48,6 +50,53 @@ function Confirm-CapturedArtifact([string]$Name, $Digest) {
     $artifact = Read-CaptureArtifact $EvidenceDirectory $Name
     if ($artifact.sha256 -ine $Digest) { throw "capture log digest mismatch: $Name" }
     return $artifact
+}
+
+function Read-ArchivedDriverPe([string]$Path, [string]$ExpectedHash) {
+    $file = Get-Item -LiteralPath $Path
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'the archived driver must be a regular file'
+    }
+    # bind the digest and PE fields to the same open file
+    $stream = $file.Open([IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $reader = [IO.BinaryReader]::new($stream)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $digest = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+        finally { $sha.Dispose() }
+        if ($digest -ine $ExpectedHash) { throw 'archived driver SHA-256 does not match the expected digest' }
+
+        $stream.Position = 0
+        if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5a4d) {
+            throw 'invalid DOS header in the archived driver'
+        }
+        $stream.Position = 0x3c
+        $pe = [long]$reader.ReadUInt32()
+        if ($pe -lt 64 -or $pe + 24 -gt $stream.Length) {
+            throw 'invalid PE header offset in the archived driver'
+        }
+        $stream.Position = $pe
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+            throw 'the archived driver must be an AMD64 PE image'
+        }
+        $stream.Position = $pe + 8
+        $stamp = $reader.ReadUInt32()
+        $stream.Position = $pe + 20
+        $optionalSize = $reader.ReadUInt16()
+        $optional = $pe + 24
+        $stream.Position = $optional
+        if ($optionalSize -lt 68 -or $optional + $optionalSize -gt $stream.Length -or
+            $reader.ReadUInt16() -ne 0x20b) {
+            throw 'invalid PE32+ optional header in the archived driver'
+        }
+        $stream.Position = $optional + 56
+        $size = $reader.ReadUInt32()
+        if ($size -eq 0) { throw 'the archived driver has an empty virtual image' }
+        $stream.Position = $optional + 64
+        return @{ time_date_stamp = $stamp; size_of_image = $size; checksum = $reader.ReadUInt32() }
+    } finally {
+        $reader.Dispose()
+    }
 }
 
 function Get-ScmField([string]$Text, [string]$Field) {
@@ -133,16 +182,17 @@ function Find-KdRecord([string[]]$Lines, [string]$Marker, [string]$Suffix) {
     return $indices[0]
 }
 
-function Assert-KdModule([string[]]$Lines, [int]$Start, [int]$End, [string]$ImagePath) {
+function Read-KdLoadedModule([string[]]$Lines, [int]$Start, [int]$End, [string]$ImagePath) {
     $address = '(?:[0-9a-f]{8,16}|[0-9a-f]{8}\x60[0-9a-f]{8})'
     $pattern = "^[ \t]*($address)[ \t]+($address)[ \t]+KNHV[ \t]+(.+)$"
-    $prompt = '^[ \t]*(?:[0-9]+:[ \t]*)?kd>[ \t]*'
     $queries = [Collections.Generic.List[object]]::new()
     $loadedRows = $null
+    $firstQuery = -1
     for ($i = $Start; $i -lt $End; ++$i) {
-        if ($Lines[$i] -imatch $prompt) {
+        if ($Lines[$i] -imatch $kdPrompt) {
             $loadedRows = $null
-            if ($Lines[$i] -imatch ($prompt + 'lmof[ \t]+m[ \t]+KNHV[ \t]*$')) {
+            if ($Lines[$i] -imatch ($kdPrompt + 'lmof[ \t]+m[ \t]+KNHV[ \t]*$')) {
+                if ($firstQuery -lt 0) { $firstQuery = $i }
                 $loadedRows = [Collections.Generic.List[object]]::new()
                 $queries.Add($loadedRows)
             }
@@ -171,6 +221,71 @@ function Assert-KdModule([string[]]$Lines, [int]$Start, [int]$End, [string]$Imag
             throw 'WinDbg queries disagree on the loaded module address range'
         }
         $mapping = $row
+    }
+    $mapping.first_query = $firstQuery
+    return $mapping
+}
+
+function Read-KdPeFields([string[]]$Lines, [int]$Start, [int]$End) {
+    $queryPattern = $kdPrompt + '!lmi[ \t]+KNHV[ \t]*$'
+    $indices = @(for ($i = $Start; $i -lt $End; ++$i) {
+        if ($Lines[$i] -imatch $queryPattern) { $i }
+    })
+    if ($indices.Count -ne 1) { throw 'expected one !lmi KNHV query after the loaded-module query' }
+    $fields = @{}
+    $heading = $null
+    $fieldPattern = '^[ \t]*(Module|Base Address|Time Stamp|Size|CheckSum|Image Type)[ \t]*:[ \t]*(.*)$'
+    for ($i = $indices[0] + 1; $i -lt $End; ++$i) {
+        $line = $Lines[$i]
+        if ($line -imatch $kdPrompt) { break }
+        if ($line -imatch '^[ \t]*Loaded Module Info[ \t]*:') {
+            if ($null -ne $heading) { throw 'multiple loaded module records in the !lmi output' }
+            if ($line -inotmatch '^[ \t]*Loaded Module Info[ \t]*:[ \t]*\[([^\]]+)\][ \t]*$') {
+                throw 'invalid !lmi heading for the loaded image'
+            }
+            $heading = $Matches[1]
+        } elseif ($null -ne $heading -and $line -imatch $fieldPattern) {
+            $field = $Matches[1]
+            if ($fields.ContainsKey($field)) { throw "duplicate !lmi field: $field" }
+            $fields[$field] = $Matches[2].Trim()
+        }
+    }
+    if ($fields.Count -ne 6) { throw 'missing !lmi fields for the loaded image' }
+    $fields.heading = $heading
+    return $fields
+}
+
+function Assert-KdPeIdentity([hashtable]$Fields, [hashtable]$Mapping, [hashtable]$ExpectedPe) {
+    $addressPattern = '\A(?:0x)?([0-9a-f]{1,16}|[0-9a-f]{8}\x60[0-9a-f]{8})\z'
+    $memoryType = '\AMEMORY(?:[ \t]+-[ \t]+Image read successfully from loaded memory\.?)?\z'
+    if ($Fields.Module -ine 'KNHV' -or $Fields.'Image Type' -inotmatch $memoryType) {
+        throw 'the !lmi image header must be read from the loaded KNHV module in memory'
+    }
+    if ($Fields.heading -ine 'KNHV' -and
+        ($Fields.heading -inotmatch $addressPattern -or
+         [Convert]::ToUInt64($Matches[1].Replace([string][char]0x60, ''), 16) -ne $Mapping.start)) {
+        throw 'WinDbg !lmi heading does not identify the loaded KNHV module'
+    }
+    $expectedFields = @{
+        'Base Address' = $Mapping.start
+        'Time Stamp' = $ExpectedPe.time_date_stamp
+        Size = $ExpectedPe.size_of_image
+        CheckSum = $ExpectedPe.checksum
+    }
+    $hexPatterns = @{
+        'Base Address' = $addressPattern
+        'Time Stamp' = '\A(?:0x)?([0-9a-f]{1,8})(?:[ \t]+.+)?\z'
+        Size = '\A(?:0x)?([0-9a-f]{1,8})\z'
+        CheckSum = '\A(?:0x)?([0-9a-f]{1,8})\z'
+    }
+    foreach ($name in @('Base Address', 'Time Stamp', 'Size', 'CheckSum')) {
+        if ($Fields[$name] -inotmatch $hexPatterns[$name] -or
+            [Convert]::ToUInt64($Matches[1].Replace([string][char]0x60, ''), 16) -ne $expectedFields[$name]) {
+            throw "WinDbg !lmi $name does not match the candidate mapping or archived PE"
+        }
+    }
+    if (([decimal]$Mapping.end - [decimal]$Mapping.start) -ne $ExpectedPe.size_of_image) {
+        throw 'loaded module address range does not match the archived SizeOfImage'
     }
 }
 
@@ -206,7 +321,8 @@ function Read-KdStopCoverage([string[]]$Lines, [int]$Start, [int]$End,
     return $observedGrace
 }
 
-function Read-KdEvidence([string]$Text, [string]$ImagePath, [hashtable]$ProbeCounters) {
+function Read-KdEvidence([string]$Text, [string]$ImagePath, [hashtable]$ProbeCounters,
+                         [hashtable]$ExpectedPe) {
     $lines = $Text -split '\r?\n'
     $fullCount = "$ExpectedProcessorCount/$ExpectedProcessorCount"
     $entry = Find-KdRecord $lines 'Driver Entry.' ' contract=\S+'
@@ -217,7 +333,11 @@ function Read-KdEvidence([string]$Text, [string]$ImagePath, [hashtable]$ProbeCou
     if ($entry -ge $runtime -or $runtime -ge $unload -or $unload -ge $stopped) {
         throw 'WinDbg startup and shutdown records are out of order'
     }
-    Assert-KdModule $lines ($runtime + 1) $unload $ImagePath
+    $mapping = Read-KdLoadedModule $lines ($runtime + 1) $unload $ImagePath
+    if ($null -ne $ExpectedPe) {
+        $fields = Read-KdPeFields $lines ($mapping.first_query + 1) $unload
+        Assert-KdPeIdentity $fields $mapping $ExpectedPe
+    }
     return Read-KdStopCoverage $lines ($unload + 1) $stopped $ProbeCounters
 }
 
@@ -287,7 +407,8 @@ function Assert-RoundServiceStates([hashtable]$Logs) {
     }
 }
 
-function Test-SmokeRound($Round, [string]$ImagePath, [Collections.Generic.HashSet[string]]$KdDigests) {
+function Test-SmokeRound($Round, [string]$ImagePath, [Collections.Generic.HashSet[string]]$KdDigests,
+                         [hashtable]$ExpectedPe) {
     $result = [ordered]@{
         id = $Round.id
         verdict = 'blocked'
@@ -321,7 +442,7 @@ function Test-SmokeRound($Round, [string]$ImagePath, [Collections.Generic.HashSe
         }
         Assert-RoundServiceStates $logs
         $probeCounters = Read-ProbeCounters $logs.probe
-        $result.executing_stop_grace_observed = Read-KdEvidence $logs.kd $ImagePath $probeCounters
+        $result.executing_stop_grace_observed = Read-KdEvidence $logs.kd $ImagePath $probeCounters $ExpectedPe
         $result.processors = $ExpectedProcessorCount
         $result.verdict = 'pass'
         $result.reason = 'native startup, all-processor probe and shutdown records match'
@@ -340,10 +461,20 @@ $report = [ordered]@{
     service_config_sha256 = $null
     rounds = @()
 }
+$verifyLoadedPe = $PSBoundParameters.ContainsKey('ExpectedDriverBinary')
+if ($verifyLoadedPe) {
+    $report.scope = 'native-vmx-smoke-with-loaded-pe-fields'
+    $report.archived_driver_pe = $null
+}
 try {
     if ($ExpectedDriverSha256 -cnotmatch $shaPattern -or $ExpectedProbeSha256 -cnotmatch $shaPattern -or
         $ServiceName -cnotmatch '\A[A-Za-z0-9_.-]{1,128}\z') {
         throw 'invalid expected candidate or service identity'
+    }
+    $expectedPe = $null
+    if ($verifyLoadedPe) {
+        $expectedPe = Read-ArchivedDriverPe $ExpectedDriverBinary $ExpectedDriverSha256
+        $report.archived_driver_pe = $expectedPe
     }
     $manifest = Read-CaptureArtifact $EvidenceDirectory 'capture.json'
     $report.capture_sha256 = $manifest.sha256
@@ -368,7 +499,9 @@ try {
     Assert-ScmIdentity $config.text
     $imagePath = ConvertTo-ImagePath (Get-ScmField $config.text 'BINARY_PATH_NAME')
     $kdDigests = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $report.rounds = @(foreach ($round in $capture.rounds) { Test-SmokeRound $round $imagePath $kdDigests })
+    $report.rounds = @(foreach ($round in $capture.rounds) {
+        Test-SmokeRound $round $imagePath $kdDigests $expectedPe
+    })
     $verdicts = @($report.rounds | ForEach-Object { $_.verdict })
     if ($verdicts -ccontains 'fail') {
         $report.verdict = 'fail'
