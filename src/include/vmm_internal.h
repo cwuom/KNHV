@@ -618,7 +618,7 @@ NTSTATUS QuarantineUnresolvedTargetWork();
 bool LaunchResultNeedsDetail(u32 processor_index, const VcpuContext& vcpu);
 void PrintLaunchResult(u32 processor_index, const VcpuContext& vcpu);
 NTSTATUS StartRuntimeWatchdog(u32 target_cpu);
-void StopRuntimeWatchdog();
+bool StopRuntimeWatchdog();
 NTSTATUS QueueTargetLaunchDpc(u32 processor_index);
 NTSTATUS WaitTargetLaunchDpc(u32 processor_index, u64 deadline,
                              bool* unresolved);

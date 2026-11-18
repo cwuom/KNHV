@@ -438,8 +438,6 @@ extern "C" NTSTATUS StartHypervisor() {
                 "[KNHV] nested capability observation is incomplete; "
                 "native baseline remains active\n");
         }
-        InterlockedExchange(&g_HvLifecycle, kHvLifecycleRunning);
-
         KNHV_PASSIVE_PRINT(
             "[KNHV] DEBUG single-CPU runtime contract passed: cpu=%u "
             "vmexits=%ld resumes=%ld waitpkg_ctl=%ld\n",
@@ -458,6 +456,7 @@ extern "C" NTSTATUS StartHypervisor() {
             debugCpu, kCoordinatorCpuIndex,
             static_cast<ULONG>(watchdogStatus));
 
+        InterlockedExchange(&g_HvLifecycle, kHvLifecycleRunning);
         ReleaseCoordinatorAffinity(&coordinatorAffinity,
                                     &coordinatorBound);
         return STATUS_SUCCESS;
@@ -989,7 +988,10 @@ void StopHypervisorInternal(bool startRollback) {
         return;
     }
 
-    StopRuntimeWatchdog();
+    if (!StopRuntimeWatchdog()) {
+        (void)QuarantineUnresolvedTargetWork();
+        return;
+    }
 
     if (!g_VcpuData) {
         g_ProcessorCount = 0;
@@ -1138,6 +1140,7 @@ extern "C" bool IsHypervisorStopComplete() {
     if (lifecycle != kHvLifecycleIdle) return false;
     MemoryBarrier();
     return g_VcpuData == nullptr &&
+           g_HvRuntimeWatchdogThread == nullptr &&
            InterlockedCompareExchange(&g_HvImagePinned, 0, 0) == 0;
 }
 

@@ -272,8 +272,9 @@ NTSTATUS StartRuntimeWatchdog(u32 targetCpu) {
                                nullptr, nullptr);
 
     HANDLE threadHandle = nullptr;
-    const NTSTATUS status = IoCreateSystemThread(
-        g_HvDriverObject, &threadHandle, SYNCHRONIZE, &attributes,
+    // the unload path owns the stop signal and joins the watchdog before reclamation
+    const NTSTATUS status = PsCreateSystemThread(
+        &threadHandle, SYNCHRONIZE, &attributes,
         nullptr, nullptr, RuntimeWatchdogThread,
         reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(targetCpu)));
     if (!NT_SUCCESS(status)) {
@@ -285,14 +286,25 @@ NTSTATUS StartRuntimeWatchdog(u32 targetCpu) {
     return STATUS_SUCCESS;
 }
 
-void StopRuntimeWatchdog() {
+bool StopRuntimeWatchdog() {
     HANDLE threadHandle = g_HvRuntimeWatchdogThread;
-    if (!threadHandle) return;
+    if (!threadHandle) return true;
 
     InterlockedExchange(&g_HvRuntimeWatchdogStop, 1);
-    (void)ZwWaitForSingleObject(threadHandle, FALSE, nullptr);
-    ZwClose(threadHandle);
+    const NTSTATUS waitStatus = ZwWaitForSingleObject(threadHandle, FALSE, nullptr);
+    if (waitStatus != STATUS_SUCCESS) {
+        KNHV_PASSIVE_PRINT("[KNHV] native watchdog join failed: status=0x%08X\n",
+                           static_cast<ULONG>(waitStatus));
+        return false;
+    }
+    const NTSTATUS closeStatus = ZwClose(threadHandle);
+    if (closeStatus != STATUS_SUCCESS) {
+        KNHV_PASSIVE_PRINT("[KNHV] native watchdog handle close failed: status=0x%08X\n",
+                           static_cast<ULONG>(closeStatus));
+        return false;
+    }
     g_HvRuntimeWatchdogThread = nullptr;
+    return true;
 }
 
 // Public API

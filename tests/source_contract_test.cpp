@@ -742,6 +742,28 @@ void CheckTeardownContract(const fs::path& root, TestState& state) {
           Contains(stop, "kTargetOperationTimeout100ns") &&
               Contains(stop, "kStopRetryLimit") &&
               Contains(stop, "WaitTargetOperation"));
+    Check(state, "the persistent watchdog uses the driver-managed system thread lifetime",
+          ContainsInOrder(stop, {"VOID RuntimeWatchdogThread", "PsTerminateSystemThread(STATUS_SUCCESS)",
+              "NTSTATUS StartRuntimeWatchdog", "PsCreateSystemThread(",
+              "nullptr, nullptr, RuntimeWatchdogThread", "g_HvRuntimeWatchdogThread = threadHandle"}) &&
+          ContainsInOrder(stop, {"NTSTATUS QueueTargetOperation", "IoCreateSystemThread(",
+              "TargetCpuWorker"}));
+    Check(state, "an interrupted watchdog join cannot permit storage reclamation",
+          ContainsInOrder(stop, {"bool StopRuntimeWatchdog", "if (!threadHandle) return true;",
+              "InterlockedExchange(&g_HvRuntimeWatchdogStop, 1)",
+              "ZwWaitForSingleObject(threadHandle, FALSE, nullptr)",
+              "waitStatus != STATUS_SUCCESS", "return false;", "ZwClose(threadHandle)",
+              "closeStatus != STATUS_SUCCESS", "return false;", "g_HvRuntimeWatchdogThread = nullptr",
+              "return true;"}) &&
+          ContainsInOrder(lifecycle, {"void StopHypervisorInternal(bool startRollback)",
+              "if (!StopRuntimeWatchdog())", "QuarantineUnresolvedTargetWork()", "return;",
+              "MmFreeContiguousMemory"}) &&
+          ContainsInOrder(lifecycle, {"bool IsHypervisorStopComplete",
+              "g_HvRuntimeWatchdogThread == nullptr"}));
+    Check(state, "single CPU startup publishes its watchdog before entering the running lifecycle",
+          ContainsInOrder(lifecycle, {"DEBUG single-CPU runtime contract passed",
+              "StartRuntimeWatchdog(debugCpu)", "kHvLifecycleRunning",
+              "ReleaseCoordinatorAffinity", "return STATUS_SUCCESS;", "ALLCPU staged bring-up"}));
     Check(state, "stop recognizes confirmed completion only after joining the worker",
           ContainsInOrder(stop, {"NTSTATUS WaitTargetOperation",
               "const bool stopExecuting", "work->Operation == TargetOperationStop",
