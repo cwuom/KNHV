@@ -127,6 +127,35 @@ void CheckPublication(TestState& state) {
                              2, 0x3001, 0x239C27EB);
 }
 
+void CheckRollbackDiagnostics(const fs::path& root, TestState& state) {
+    const auto lifecycle = ReadText(root / "src/core/vmm.cpp", state);
+    const auto crash = ReadText(root / "src/vmx/vmx_crash.cpp", state);
+    Check(state, "early startup rejection runs rollback under the lifecycle owner",
+          ContainsInOrder(lifecycle, {"auto rejectStart = [](NTSTATUS status)",
+              "StopHypervisorInternal(true);", "return status;",
+              "BeginNestedCapabilityObservation();"}));
+    Check(state, "both stop paths finish diagnostic cleanup before publishing idle",
+          ContainsInOrder(lifecycle, {"static void CompleteNativeStop()",
+              "g_ProcessorCount = 0", "g_HostCr3 = 0", "g_VmxBasic = 0",
+              "ResetNestedCapabilityObservation();", "ReleaseStoppedHvCrashBlob();",
+              "InterlockedExchange(&g_HvLifecycle, kHvLifecycleIdle);"}) &&
+          ContainsInOrder(lifecycle, {"void StopHypervisorInternal(bool startRollback)",
+              "if (!g_VcpuData)", "CompleteNativeStop();", "return;",
+              "ExFreePoolWithTag(g_VcpuData, TAG_HV00);", "g_VcpuData = nullptr;",
+              "CompleteNativeStop();"}) &&
+          !Contains(lifecycle, "ReleaseHvCrashBlob();"));
+    Check(state, "crash storage release requires a quiesced stop owner without a callback",
+          ContainsInOrder(crash, {"void ReleaseStoppedHvCrashBlob()",
+              "kHvLifecycleStopping", "g_VcpuData != nullptr", "IsHypervisorQuarantined()",
+              "g_HvBugCheckReasonRegistered", "ExFreePoolWithTag(g_HvCrashBlob, TAG_HVCB)"}));
+    Check(state, "callback removal holds the lifecycle through diagnostic cleanup",
+          ContainsInOrder(crash, {"void UnregisterSecondaryDumpCallback()",
+              "IsHypervisorQuarantined()", "InterlockedCompareExchange(", "&g_HvLifecycle,",
+              "kHvLifecycleStopping", "kHvLifecycleIdle", "KeDeregisterBugCheckReasonCallback(",
+              "KeBugCheckEx(", "g_HvBugCheckReasonRegistered = false;",
+              "ReleaseStoppedHvCrashBlob();", "InterlockedExchange(&g_HvLifecycle, kHvLifecycleIdle);"}));
+}
+
 }  // namespace
 
 void RunLaunchRejectionContract(const fs::path& root, TestState& state) {
@@ -143,6 +172,7 @@ void RunLaunchRejectionContract(const fs::path& root, TestState& state) {
     CheckPlainXsaveDiagnostics(state);
     CheckLaunchXssDiagnostics(state);
     CheckPublication(state);
+    CheckRollbackDiagnostics(root, state);
 }
 
 }  // namespace knhv_tests

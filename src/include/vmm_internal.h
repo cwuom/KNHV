@@ -441,7 +441,6 @@ extern bool g_HvBugCheckReasonRegistered;
 extern HvCrashBlob* g_HvCrashBlob;
 extern SIZE_T g_HvCrashBlobSize;
 extern volatile LONG g_HvCrashBlobCaptured;
-extern volatile LONG g_HvCrashBlobReleaseAuthorized;
 extern HANDLE g_HvRuntimeWatchdogThread;
 extern volatile LONG g_HvRuntimeWatchdogStop;
 extern volatile LONG g_HvRuntimeWatchdogTicks;
@@ -606,7 +605,7 @@ bool VerifyFirstExitProbeReturn(VcpuContext* vcpu, u32 cpu_id,
 bool RunFirstExitProbe(VcpuContext* vcpu, u32 cpu_id);
 void RequestFatalStop(GuestContext* context);
 void RequestAuthenticatedUnload(GuestContext* context, u32 exit_reason);
-void ReleaseHvCrashBlob();
+void ReleaseStoppedHvCrashBlob();
 bool InitializeHvCrashBlob(u32 cpu_count);
 void CaptureHvCrashBlob(ULONG_PTR bugcheck_code, ULONG_PTR bugcheck_arg1,
                         ULONG_PTR bugcheck_arg2, ULONG_PTR bugcheck_arg3,

@@ -15,11 +15,7 @@ extern "C" NTSTATUS StartHypervisor() {
         return STATUS_DEVICE_BUSY;
     }
     auto rejectStart = [](NTSTATUS status) -> NTSTATUS {
-        InterlockedCompareExchange(&g_HvLifecycle,
-                                   kHvLifecycleIdle,
-                                   kHvLifecycleStarting);
-        ResetNestedCapabilityObservation();
-        ReleaseHvCrashBlob();
+        StopHypervisorInternal(true);
         return status;
     };
     BeginNestedCapabilityObservation();
@@ -224,7 +220,6 @@ extern "C" NTSTATUS StartHypervisor() {
                           g_VcpuData[i].TraceRing ? 1U : 0U,
                           g_VcpuData[i].NestedState ? 1U : 0U);
                 StopHypervisorInternal(true);
-                ReleaseHvCrashBlob();
                 return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
@@ -917,7 +912,6 @@ extern "C" NTSTATUS StartHypervisor() {
                          ok, expected);
 
         StopHypervisorInternal(true);
-        ReleaseHvCrashBlob();
         ReleaseCoordinatorAffinity(&coordinatorAffinity, &coordinatorBound);
         return STATUS_NOT_SUPPORTED;
     }
@@ -1025,6 +1019,16 @@ static bool StopUnreleasedProcessors() {
     return !unresolved && !stopFailed;
 }
 
+static void CompleteNativeStop() {
+    g_ProcessorCount = 0;
+    g_HostCr3 = 0;
+    g_VmxBasic = 0;
+    g_VmxRequires32BitPhysicalAddress = false;
+    ResetNestedCapabilityObservation();
+    ReleaseStoppedHvCrashBlob();
+    InterlockedExchange(&g_HvLifecycle, kHvLifecycleIdle);
+}
+
 void StopHypervisorInternal(bool startRollback) {
     const LONG expected = startRollback ? kHvLifecycleStarting
                                         : kHvLifecycleRunning;
@@ -1042,12 +1046,7 @@ void StopHypervisorInternal(bool startRollback) {
     }
 
     if (!g_VcpuData) {
-        g_ProcessorCount = 0;
-        g_HostCr3 = 0;
-        g_VmxBasic = 0;
-        g_VmxRequires32BitPhysicalAddress = false;
-        ResetNestedCapabilityObservation();
-        InterlockedExchange(&g_HvLifecycle, kHvLifecycleIdle);
+        CompleteNativeStop();
         return;
     }
 
@@ -1110,13 +1109,7 @@ void StopHypervisorInternal(bool startRollback) {
     }
     ExFreePoolWithTag(g_VcpuData, TAG_HV00);
     g_VcpuData = nullptr;
-    g_ProcessorCount = 0;
-    g_HostCr3 = 0;
-    g_VmxBasic = 0;
-    g_VmxRequires32BitPhysicalAddress = false;
-    ResetNestedCapabilityObservation();
-    ReleaseHvCrashBlob();
-    InterlockedExchange(&g_HvLifecycle, kHvLifecycleIdle);
+    CompleteNativeStop();
 }
 
 extern "C" void StopHypervisor() {

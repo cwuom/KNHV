@@ -16,30 +16,20 @@ bool g_HvBugCheckReasonRegistered = false;
 HvCrashBlob* g_HvCrashBlob = nullptr;
 SIZE_T g_HvCrashBlobSize = 0;
 volatile LONG g_HvCrashBlobCaptured = 0;
-volatile LONG g_HvCrashBlobReleaseAuthorized = 0;
-void ReleaseHvCrashBlob() {
+
+void ReleaseStoppedHvCrashBlob() {
     const LONG lifecycle =
         InterlockedCompareExchange(&g_HvLifecycle, 0, 0);
-    const bool deregisteredOwner =
-        InterlockedCompareExchange(&g_HvCrashBlobReleaseAuthorized, 0, 0) != 0;
-    // A registered callback may still publish this buffer at bugcheck time.
-    // Quarantine likewise retains every diagnostic allocation used by a live
-    // or parked VCPU. A never-registered startup failure may free only after
-    // the lifecycle has completed its transition back to Idle.
-    if (g_HvBugCheckReasonRegistered ||
-        lifecycle == kHvLifecycleQuarantined ||
-        (!deregisteredOwner && lifecycle != kHvLifecycleIdle)) {
-        return;
-    }
-    if (!g_HvCrashBlob) {
-        InterlockedExchange(&g_HvCrashBlobReleaseAuthorized, 0);
+    // the stop owner keeps callback storage resident until its last producer is gone
+    if (lifecycle != kHvLifecycleStopping || g_VcpuData != nullptr ||
+        g_HvRuntimeWatchdogThread != nullptr || IsHypervisorQuarantined() ||
+        g_HvBugCheckReasonRegistered || !g_HvCrashBlob) {
         return;
     }
     ExFreePoolWithTag(g_HvCrashBlob, TAG_HVCB);
     g_HvCrashBlob = nullptr;
     g_HvCrashBlobSize = 0;
     InterlockedExchange(&g_HvCrashBlobCaptured, HvCrashBlobCaptureIdle);
-    InterlockedExchange(&g_HvCrashBlobReleaseAuthorized, 0);
 }
 bool InitializeHvCrashBlob(u32 cpuCount) {
     if (cpuCount == 0) {
@@ -549,18 +539,13 @@ extern "C" bool RegisterSecondaryDumpCallback() {
 }
 
 extern "C" void UnregisterSecondaryDumpCallback() {
-    if (!g_HvBugCheckReasonRegistered) {
-        ReleaseHvCrashBlob();
-        return;
-    }
-
-    if (InterlockedCompareExchange(&g_HvLifecycle, 0, 0) ==
-        kHvLifecycleQuarantined) {
-        return;
-    }
-    if (!KeDeregisterBugCheckReasonCallback(&g_HvBugCheckReasonRecord)) {
-        // Returning would let later teardown free callback-owned nonpaged
-        // storage. Keep ownership intact and use the driver's bugcheck code.
+    if (IsHypervisorQuarantined()) return;
+    const LONG lifecycle = InterlockedCompareExchange(
+        &g_HvLifecycle, kHvLifecycleStopping, kHvLifecycleIdle);
+    if (lifecycle != kHvLifecycleIdle ||
+        (g_HvBugCheckReasonRegistered &&
+         !KeDeregisterBugCheckReasonCallback(&g_HvBugCheckReasonRecord))) {
+        // unload cannot release the image while the callback may still execute
         KeBugCheckEx(kHvFatalBugCheck,
                      0xCB01,
                      reinterpret_cast<ULONG_PTR>(&g_HvBugCheckReasonRecord),
@@ -569,8 +554,8 @@ extern "C" void UnregisterSecondaryDumpCallback() {
         __assume(0);
     }
     g_HvBugCheckReasonRegistered = false;
-    InterlockedExchange(&g_HvCrashBlobReleaseAuthorized, 1);
-    ReleaseHvCrashBlob();
+    ReleaseStoppedHvCrashBlob();
+    InterlockedExchange(&g_HvLifecycle, kHvLifecycleIdle);
 }
 
 // Capture the VMCS while VMX is still active. The fatal assembly path calls
