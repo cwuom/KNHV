@@ -84,7 +84,7 @@ $lmiOutput = @(
 
 function Invoke-Case([string]$Name, [int]$Expected, [scriptblock]$Change = {},
                      [switch]$ExpectGrace, [switch]$VerifyLoadedImage,
-                     [string]$ExpectedReason) {
+                     [string]$ExpectedReason, [scriptblock]$ChangeCaptureJson) {
     $dir = Join-Path $FixtureDirectory ([Guid]::NewGuid().ToString('N'))
     [void](New-Item -ItemType Directory -Path $dir -Force)
     $fixture = @{
@@ -123,8 +123,9 @@ function Invoke-Case([string]$Name, [int]$Expected, [scriptblock]$Change = {},
             @{ id = $round.id; exit_codes = $round.exit_codes; log_sha256 = $hashes }
         })
     }
-    $manifest | ConvertTo-Json -Depth 6 |
-        Set-Content -LiteralPath (Join-Path $dir 'capture.json') -Encoding UTF8
+    $manifestJson = ConvertTo-Json -InputObject $manifest -Depth 6
+    if ($ChangeCaptureJson) { $manifestJson = & $ChangeCaptureJson $manifestJson }
+    Set-Content -LiteralPath (Join-Path $dir 'capture.json') -Encoding UTF8 -Value $manifestJson
     if ($fixture.tamper) {
         Add-Content -LiteralPath (Join-Path $dir $fixture.tamper) -Value 'changed after capture' -Encoding Unicode
     }
@@ -507,6 +508,15 @@ Invoke-Case 'a startup error after the terminal record cannot bind to the old en
         '[KNHV] Failed to start: 0xC0000001'
     ) -join $nl } })
 } -VerifyLoadedImage -ExpectedReason '*WinDbg records a driver failure*shutdown boundary*'
+
+Invoke-Case 'conflicting driver identities cannot be overwritten in the capture' 2 -ChangeCaptureJson {
+    param($json)
+    $json.Insert(1, '"driver_sha256":"' + ('d' * 64) + '",')
+} -ExpectedReason '*duplicate JSON property in capture.json: driver_sha256*'
+Invoke-Case 'an escaped probe key cannot overwrite a failed exit code' 2 -VerifyLoadedImage -ChangeCaptureJson {
+    param($json)
+    [regex]::Replace($json, '"probe"\s*:\s*0(?=\s*[,}])', '"pr\u006fbe":1,$0')
+} -ExpectedReason '*duplicate JSON property in capture.json: probe*'
 
 Write-Host "Native smoke evidence tests: $pass passed, $fail failed"
 if ($fail) { exit 1 }

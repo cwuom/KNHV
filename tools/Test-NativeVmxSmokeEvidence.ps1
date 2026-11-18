@@ -539,6 +539,8 @@ try {
     }
     $manifest = Read-CaptureArtifact $EvidenceDirectory 'capture.json'
     $report.capture_sha256 = $manifest.sha256
+    . (Join-Path $PSScriptRoot 'EvidenceJson.ps1')
+    Assert-UniqueJsonProperties $manifest.text 'capture.json'
     $capture = ConvertFrom-Json -InputObject $manifest.text
     if ($capture -isnot [pscustomobject] -or $capture.schema -cne 'knhv-native-vmx-smoke-capture-1' -or
         $capture.service_name -isnot [string] -or $capture.service_name -ine $ServiceName -or

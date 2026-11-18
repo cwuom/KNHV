@@ -259,6 +259,11 @@ finite p50 throughput values. The percentage is a host diagnostic.
 
 ### 🧪 Isolated VHD probe evidence
 
+单独复制验收脚本做离线核对时，把 `EvidenceJson.ps1` 与
+`Test-NestedProbeEvidence.ps1`、`Test-NativeVmxSmokeEvidence.ps1` 或
+`Compare-NestedPerformance.ps1` 放在同一目录。两类 `capture.json`
+中的每个对象都须使用唯一字段名，忽略大小写并解码后同名也会阻止验收。
+
 Keep the original `caps.txt`, `nested-v1.txt`, `nested-v2.txt`, and
 `service-stopped.txt` from one run of the candidate on the isolated VHD.
 Save the last file with `sc.exe query <service-name>` after stopping the service.

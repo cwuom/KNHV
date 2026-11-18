@@ -454,6 +454,8 @@ try {
     if ($needsLoadedDriver) { $expectedPath = ConvertTo-IsolatedDriverImagePath $ExpectedDriverImagePath }
     $captureFile = Read-CaptureArtifact $EvidenceDirectory 'capture.json'
     $report.capture_sha256 = $captureFile.sha256
+    . (Join-Path $PSScriptRoot 'EvidenceJson.ps1')
+    Assert-UniqueJsonProperties $captureFile.text 'capture.json'
     $capture = ConvertFrom-Json -InputObject $captureFile.text
     if ($capture -isnot [pscustomobject] -or $capture.schema -cne 'knhv-isolated-probe-capture-1' -or
         $capture.service_name -isnot [string] -or $capture.service_name -ine $ServiceName -or

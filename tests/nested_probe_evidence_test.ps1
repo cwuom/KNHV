@@ -147,7 +147,7 @@ function New-Fixture {
 function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
                      [scriptblock]$Mutate = {}, [switch]$Paging, [switch]$Resident,
                      [switch]$Vmx, [switch]$SessionLifecycle, [switch]$VmcsPage, [switch]$LoadedDriver,
-                     [string]$Reason = '') {
+                     [string]$Reason = '', [scriptblock]$ChangeCaptureJson) {
     $fixture = New-Fixture
     $withSessions = $SessionLifecycle -or $VmcsPage -or $LoadedDriver
     if ($Resident -or $Vmx -or $withSessions) {
@@ -196,6 +196,7 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
     }
     if ($fixture.omit -notcontains 'capture') {
         $json = $fixture.capture | ConvertTo-Json -Depth 8
+        if ($ChangeCaptureJson) { $json = & $ChangeCaptureJson $json }
         [IO.File]::WriteAllText((Join-Path $directory 'capture.json'), $json,
                                [Text.UTF8Encoding]::new($false, $true))
     }
@@ -793,6 +794,15 @@ Invoke-Case 'a module query after session activity does not establish the probe 
     $fixture.logs.kd = $fixture.logs.kd.Replace($kdModuleBlock, '').
         Replace($firstRelease, "$firstRelease$kdModuleBlock")
 } -LoadedDriver -Reason 'loaded-module query'
+
+Invoke-Case 'a failed nested exit code cannot be overwritten by a duplicate key' 'blocked' 2 -ChangeCaptureJson {
+    param($json)
+    $json.Insert(1, '"v2_\u0065xit":5,')
+} -Reason 'duplicate JSON property in capture.json: v2_exit'
+Invoke-Case 'a repeated raw-log digest cannot replace a conflicting one' 'blocked' 2 -ChangeCaptureJson {
+    param($json)
+    $json.Replace('"caps":', '"caps":"' + ('e' * 64) + '","caps":')
+} -Reason 'duplicate JSON property in capture.json: caps'
 
 Write-Host "Probe evidence tests: $($checks.passed) passed, $($checks.failed) failed"
 if ($checks.failed -ne 0) { exit 1 }
