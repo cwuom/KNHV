@@ -88,16 +88,22 @@ function New-Observations([int]$Pairs, [double]$B0, [double]$B1, [double]$N1) {
 }
 
 function Invoke-Case($FrozenPlan, $Observations, [string]$PlanHashOverride = '',
-                     [switch]$RequireRunEvidence, [switch]$RequireClockEvidence) {
-    $FrozenPlan | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $planPath -Encoding UTF8
+                     [switch]$RequireRunEvidence, [switch]$RequireClockEvidence,
+                     [scriptblock]$ChangePlanJson, [scriptblock]$ChangeSampleJson) {
+    $planJson = ConvertTo-Json -InputObject $FrozenPlan -Depth 8
+    if ($ChangePlanJson) { $planJson = & $ChangePlanJson $planJson }
+    Set-Content -LiteralPath $planPath -Encoding UTF8 -Value $planJson
     $planHash = if ($PlanHashOverride) { $PlanHashOverride } else {
         (Get-FileHash -LiteralPath $planPath -Algorithm SHA256).Hash
     }
-    @{
+    $sampleDocument = @{
         schema = 'knhv-nested-performance-samples-1'
         plan_sha256 = $planHash
         observations = @($Observations)
-    } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $samplesPath -Encoding UTF8
+    }
+    $sampleJson = ConvertTo-Json -InputObject $sampleDocument -Depth 8
+    if ($ChangeSampleJson) { $sampleJson = & $ChangeSampleJson $sampleJson }
+    Set-Content -LiteralPath $samplesPath -Encoding UTF8 -Value $sampleJson
     $arguments = @{ Plan = $planPath; Samples = $samplesPath; RequireRunEvidence = $RequireRunEvidence }
     if ($RequireClockEvidence) { $arguments.RequireClockEvidence = $true }
     try {
@@ -134,7 +140,8 @@ function Write-RunEvidence($Rows, $FrozenPlan, [scriptblock]$Change = {}) {
     }
 }
 
-function Write-ClockEvidence($Rows, [scriptblock]$Change, [switch]$PerRun) {
+function Write-ClockEvidence($Rows, [scriptblock]$Change, [switch]$PerRun,
+                             [scriptblock]$ChangeJson) {
     foreach ($group in ($Rows | Group-Object { if ($PerRun) { $_.run_id } else { $_.boot_id } })) {
         $row = $group.Group[0]
         $record = [ordered]@{
@@ -151,7 +158,9 @@ function Write-ClockEvidence($Rows, [scriptblock]$Change, [switch]$PerRun) {
         & $Change $record $row
         $name = "clock-evidence-$($group.Name).json"
         $path = Join-Path $FixtureDirectory $name
-        $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $path -Encoding UTF8
+        $json = ConvertTo-Json -InputObject $record -Depth 4
+        if ($ChangeJson) { $json = & $ChangeJson $json $row }
+        Set-Content -LiteralPath $path -Encoding UTF8 -Value $json
         $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
         foreach ($entry in $group.Group) {
             $entry.clock_file = $name
@@ -161,7 +170,8 @@ function Write-ClockEvidence($Rows, [scriptblock]$Change, [switch]$PerRun) {
 }
 
 function Invoke-ClockCase([scriptblock]$ChangeClock = {}, [scriptblock]$ChangeRun = {},
-                          [switch]$Unstructured, [switch]$ClockPerRun) {
+                          [switch]$Unstructured, [switch]$ClockPerRun,
+                          [scriptblock]$ChangeClockJson) {
     $clockPlan = New-Plan
     $clockPlan.clock_policy = @{ reference_id = 'control-clock'; maximum_error_ppm = 1000 }
     $clockRows = @(New-Observations 30 100 105 109)
@@ -172,7 +182,9 @@ function Invoke-ClockCase([scriptblock]$ChangeClock = {}, [scriptblock]$ChangeRu
         $run.qpc_end = 80000000
         & $ChangeRun $run
     }
-    if (!$Unstructured) { Write-ClockEvidence $clockRows $ChangeClock -PerRun:$ClockPerRun }
+    if (!$Unstructured) {
+        Write-ClockEvidence $clockRows $ChangeClock -PerRun:$ClockPerRun -ChangeJson $ChangeClockJson
+    }
     return Invoke-Case $clockPlan $clockRows -RequireClockEvidence
 }
 
@@ -477,6 +489,73 @@ $report = Invoke-ClockCase -ChangeRun {
 Check 'a failure in a clock-bound raw record remains attributable to the candidate' (
     $report.code -eq 1 -and $report.report.verdict -eq 'fail' -and
     @($report.report.functional_failures).Count -eq 1)
+
+$duplicatePlan = New-Plan
+$duplicateRows = @(New-Observations 30 100 105 109)
+$report = Invoke-Case $duplicatePlan $duplicateRows -ChangePlanJson {
+    param($json)
+    $json.Insert(1, '"minimum_pairs":1,')
+}
+Check 'a contradictory plan key cannot be replaced by its last value' (
+    $report.code -eq 2 -and $report.report.reason -like '*duplicate JSON*plan.json*')
+
+$report = Invoke-Case $duplicatePlan $duplicateRows -ChangeSampleJson {
+    param($json)
+    $json.Replace('"status":', '"status":"fail","status":')
+}
+Check 'duplicate status inside a sample row blocks adjudication' (
+    $report.code -eq 2 -and $report.report.reason -like '*duplicate JSON*samples.json*')
+
+Write-RunEvidence $duplicateRows $duplicatePlan
+$path = Join-Path $FixtureDirectory $duplicateRows[2].raw_file
+$json = Get-Content -LiteralPath $path -Raw -Encoding UTF8
+Set-Content -LiteralPath $path -Encoding UTF8 -Value (
+    $json.Replace('"value":', '"value":9999,"value":'))
+$duplicateRows[2].raw_sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+$report = Invoke-Case $duplicatePlan $duplicateRows -RequireRunEvidence
+Check 'even matching digests cannot validate duplicate raw metric properties' (
+    $report.code -eq 2 -and $report.report.reason -like '*duplicate JSON*run-evidence-run-N1-1.json*')
+
+$failureRow = $duplicateRows[5]
+$failureRow.status = 'fail'
+$failureRow.value = $null
+Write-RunEvidence @($failureRow) $duplicatePlan
+$report = Invoke-Case $duplicatePlan $duplicateRows -RequireRunEvidence
+Check 'a duplicate elsewhere cannot suppress an independently bound candidate failure' (
+    $report.code -eq 1 -and $report.report.reason -like '*duplicate JSON*' -and
+    @($report.report.functional_failures).Count -eq 1 -and
+    $report.report.functional_failures[0].run_id -ceq $failureRow.run_id)
+
+$report = Invoke-ClockCase -ChangeClockJson {
+    param($json, $row)
+    if ($row.boot_id -ceq 'boot-N1-0') { $json.Insert(1, '"qpc\u005fend":1,') }
+    else { $json }
+}
+Check 'an escaped key that decodes to a duplicate invalidates clock evidence' (
+    $report.code -eq 2 -and $report.report.reason -like '*duplicate JSON*clock-evidence-boot-N1-0.json*')
+
+$report = Invoke-Case $duplicatePlan @(New-Observations 30 100 105 109) -ChangePlanJson {
+    param($json)
+    $json.Insert(1, 'minimum_pairs:1,')
+}
+Check 'legacy unquoted keys cannot bypass the JSON field check' (
+    $report.code -eq 2 -and $report.report.reason -like '*invalid JSON token*plan.json*')
+
+$report = Invoke-Case $duplicatePlan @(New-Observations 30 100 105 109) -ChangePlanJson {
+    param($json)
+    $json.Insert(1, '"/Date(0)/":1,"\/Date(0)\/":2,')
+}
+Check 'date-shaped names compare as decoded keys' (
+    $report.code -eq 2 -and $report.report.reason -like '*duplicate JSON*plan.json*')
+
+$duplicatePlan.note = '"status": {"minimum_pairs":30}'
+$duplicatePlan['metadata key'] = @{ origin = 'fixture' }
+$report = Invoke-Case $duplicatePlan @(New-Observations 30 100 105 109) -ChangePlanJson {
+    param($json)
+    $json.Insert(1, '"\/Date(0)\/":1,"\/Date(1)\/":2,')
+}
+Check 'key-like text and distinct date-shaped metadata keys remain valid' (
+    $report.code -eq 0 -and $report.report.verdict -ceq 'pass')
 
 Write-Host "Performance gate tests: $($checks.passed) passed, $($checks.failed) failed"
 if ($checks.failed -ne 0) { exit 1 }

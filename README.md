@@ -428,6 +428,10 @@ associations follow content hashes across filenames. Keep raw-result and
 clock-record content digests distinct. Archive the tool-generated records
 unchanged, including their run or boot identifiers.
 
+Use standard JSON for the plan, samples, and any structured evidence read
+by the comparison tool. Each object must have unique property names, even
+after decoding escapes and comparing names without case differences.
+
 Use `-RequireRunEvidence` when the measurement tool writes a UTF-8
 `knhv-nested-performance-run-1` JSON object for each run. Refer to that file
 by `raw_file` and its exact byte digest by `raw_sha256`. Multiple metrics
