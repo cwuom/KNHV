@@ -837,6 +837,14 @@ if(KNHV_BUILD_BENCHMARKS)
     knhv_add_benchmark(KNHV_TscQpcBench tsc_qpc_bench.cpp)
     knhv_add_benchmark(KNHV_EptHookBench ept_hook_bench.cpp)
     knhv_add_benchmark(KNHV_DeviceIoBench device_io_bench.cpp)
+    if(KNHV_BUILD_TESTS AND KNHV_WINDOWS_POWERSHELL)
+        add_test(NAME KNHV_NativeBenchmarkCompareTests
+            COMMAND "${KNHV_WINDOWS_POWERSHELL}" -NoProfile -NonInteractive
+                -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_benchmark_compare_test.ps1"
+                -Executable "$<TARGET_FILE:KNHV_NativeLikeBench>"
+                -FixtureDirectory "${CMAKE_CURRENT_BINARY_DIR}/native-benchmark-fixtures")
+        set_tests_properties(KNHV_NativeBenchmarkCompareTests PROPERTIES TIMEOUT 60)
+    endif()
 endif()
 
 # Preflight is a read-only user-mode executable. It reports unknown privileged

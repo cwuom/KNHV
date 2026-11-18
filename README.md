@@ -245,7 +245,8 @@ closed when a verified provider, owner, or nested capability is unavailable.
 The device-I/O tool accepts only its explicit virtual profile; it never
 detaches, resets, or transfers data to a physical device. Comparison mode
 requires matching workload, scope, configuration, and host provenance before
-reporting a result.
+reporting a result. It also requires complete sample counts and positive,
+finite p50 throughput values. The percentage is a host diagnostic.
 
 ### 🧪 Isolated VHD probe evidence
 

@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
@@ -639,13 +641,36 @@ std::string ExtractString(const std::string& json, std::string_view key) {
 }
 
 std::string ExtractNumber(const std::string& json, std::string_view key) {
-    const std::regex expression("\\\"" + std::string(key) +
-                               "\\\"\\s*:\\s*(-?[0-9]+(\\.[0-9]+)?)");
+    const std::regex expression("\"" + std::string(key) +
+        R"("\s*:\s*(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=\s*[,}]))");
     std::smatch match;
     if (!std::regex_search(json, match, expression) || match.size() < 2U) {
         return {};
     }
     return match[1].str();
+}
+
+template <typename T>
+bool ParseCompleteNumber(std::string_view text, T& value) {
+    if (text.empty()) return false;
+    const auto* end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    return result.ec == std::errc{} && result.ptr == end;
+}
+
+bool CalculateRateDelta(const std::string& baseline, const std::string& candidate, double& delta) {
+    double baseline_rate = 0.0;
+    double candidate_rate = 0.0;
+    if (!ParseCompleteNumber(ExtractNumber(baseline, "p50"), baseline_rate) ||
+        !ParseCompleteNumber(ExtractNumber(candidate, "p50"), candidate_rate) ||
+        !std::isfinite(baseline_rate) || !std::isfinite(candidate_rate) ||
+        baseline_rate <= 0.0 || candidate_rate <= 0.0) {
+        return false;
+    }
+    const double measured_delta = (candidate_rate - baseline_rate) / baseline_rate * 100.0;
+    if (!std::isfinite(measured_delta)) return false;
+    delta = measured_delta;
+    return true;
 }
 
 bool ReadText(const std::wstring& path, std::string& text) {
@@ -874,41 +899,24 @@ int Compare(const Options& options, const wchar_t* name) {
             ExtractString(baseline, "source_dirty") == "false" &&
             ExtractString(candidate, "source_dirty") == "false";
         const auto HasSamples = [](const std::string& json) {
-            const std::string count = ExtractNumber(json, "count");
-            if (count.empty()) return false;
-            try {
-                return std::stoull(count) > 0U;
-            } catch (const std::exception&) {
-                return false;
-            }
+            std::uint32_t count = 0;
+            std::uint32_t repeat = 0;
+            return ParseCompleteNumber(ExtractNumber(json, "count"), count) &&
+                   ParseCompleteNumber(ExtractNumber(json, "repeat"), repeat) &&
+                   repeat > 0 && repeat <= kMaxRepeats && count == repeat;
         };
         if (baseline_status != "pass" || candidate_status != "pass" ||
             baseline_mode != "baseline" || candidate_mode != "native-l0" ||
             !metadata_match || !provenance_match || !source_clean ||
             !HasSamples(baseline) || !HasSamples(candidate)) {
             info.reason = "modes, provenance, cleanliness or workload metadata are not comparable";
+        } else if (!CalculateRateDelta(baseline, candidate, info.comparison_delta_percent)) {
+            info.reason = "both p50 rates must be positive and the comparison must be finite";
         } else {
-            const std::string base_rate = ExtractNumber(baseline, "p50");
-            const std::string candidate_rate = ExtractNumber(candidate, "p50");
-            if (base_rate.empty() || candidate_rate.empty()) {
-                info.reason = "p50 is missing from one result";
-            } else {
-                info.status = "pass";
-                info.verdict = "pass";
-                info.reason = "metadata and p50 are comparable";
-                try {
-                    const double baseline_value = std::stod(base_rate);
-                    const double candidate_value = std::stod(candidate_rate);
-                    const double delta = baseline_value == 0.0
-                                             ? 0.0
-                                             : (candidate_value - baseline_value) /
-                                                   baseline_value * 100.0;
-                    info.has_comparison = true;
-                    info.comparison_delta_percent = delta;
-                } catch (const std::exception&) {
-                    info.reason = "p50 is not a valid number";
-                }
-            }
+            info.status = "pass";
+            info.verdict = "pass";
+            info.reason = "metadata and p50 are comparable";
+            info.has_comparison = true;
         }
     }
     info.executable_path = CurrentExecutablePath();
