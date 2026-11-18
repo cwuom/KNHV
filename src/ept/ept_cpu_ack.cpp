@@ -12,6 +12,25 @@ u32 CountBits(u64 value) {
     return count;
 }
 
+bool IsInvalidationIdentityValid(const EptInvalidationIdentity& identity) {
+    return identity.owner_id != 0 && identity.binding_epoch != 0 &&
+           identity.operation_id != 0 && identity.topology_epoch != 0 &&
+           (identity.scope == EptInvalidationScope::EptContext ||
+            identity.scope == EptInvalidationScope::EptAndVpidContext);
+}
+
+bool SameBinding(const EptInvalidationIdentity& left,
+                 const EptInvalidationIdentity& right) {
+    return left.owner_id == right.owner_id &&
+           left.binding_epoch == right.binding_epoch;
+}
+
+bool SameInvalidation(const EptInvalidationIdentity& left,
+                      const EptInvalidationIdentity& right) {
+    return SameBinding(left, right) && left.operation_id == right.operation_id &&
+           left.topology_epoch == right.topology_epoch && left.scope == right.scope;
+}
+
 }  // namespace
 
 bool InitializeEptCpuAckSet(u64 generation, const u32* logical_cpu_indices,
@@ -112,6 +131,56 @@ bool PublishEptGenerationWithCpuAcks(EptGeneration* pending,
     staged.observed_cpu_acks = ack_set->acknowledged_count;
     if (!PublishEptGeneration(&staged)) return false;
     *pending = staged;
+    return true;
+}
+
+bool EptInvalidationUpdate::Begin(EptGeneration& current,
+                                  const EptInvalidationIdentity& identity,
+                                  const u32* logical_cpu_indices, u32 cpu_count) {
+    if (!IsInvalidationIdentityValid(identity) ||
+        pending_.state == static_cast<u32>(EptGenerationState::Pending)) {
+        return false;
+    }
+    if (pending_.state == static_cast<u32>(EptGenerationState::Active) &&
+        (active_generation_ != &current || !SameBinding(identity_, identity) ||
+         current.generation != pending_.generation ||
+         identity.operation_id <= identity_.operation_id ||
+         identity.topology_epoch < identity_.topology_epoch)) {
+        return false;
+    }
+    EptGeneration staged = {};
+    if (!BeginEptGeneration(&current, &staged) ||
+        !InitializeEptCpuAckSet(staged.generation, logical_cpu_indices,
+                               cpu_count, &acks_)) {
+        return false;
+    }
+    staged.required_cpu_acks = acks_.target_count;
+    active_generation_ = &current;
+    pending_ = staged;
+    identity_ = identity;
+    return true;
+}
+
+bool EptInvalidationUpdate::Acknowledge(const EptInvalidationReceipt& receipt) {
+    return pending_.state == static_cast<u32>(EptGenerationState::Pending) &&
+           receipt.succeeded && SameInvalidation(identity_, receipt.identity) &&
+           AcknowledgeEptCpu(&acks_, receipt.generation, receipt.logical_cpu_index);
+}
+
+bool EptInvalidationUpdate::Publish(const EptInvalidationIdentity& identity,
+                                    EptGeneration* current) {
+    if (current == nullptr || current != active_generation_ ||
+        pending_.state != static_cast<u32>(EptGenerationState::Pending) ||
+        !SameInvalidation(identity_, identity) ||
+        current->generation != pending_.parent_generation) {
+        return false;
+    }
+    EptGeneration next = {};
+    if (!BeginEptGeneration(current, &next) ||
+        !PublishEptGenerationWithCpuAcks(&pending_, &acks_)) {
+        return false;
+    }
+    *current = pending_;
     return true;
 }
 

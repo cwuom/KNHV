@@ -203,6 +203,128 @@ void CheckPublicationContract(TestState& state) {
     reject("EPT publication rejects quarantined generations", pending);
 }
 
+knhv::EptGeneration MakeActive() {
+    auto current = MakePending();
+    current.generation = 7;
+    current.parent_generation = 6;
+    current.state = static_cast<knhv::u32>(knhv::EptGenerationState::Active);
+    current.observed_cpu_acks = current.required_cpu_acks;
+    return current;
+}
+
+void CheckBoundPublication(TestState& state) {
+    using knhv::EptInvalidationIdentity;
+    using knhv::EptInvalidationReceipt;
+    using knhv::EptInvalidationScope;
+    auto current = MakeActive();
+    const auto before = current;
+    const EptInvalidationIdentity identity{11, 12, 13, 14,
+                                           EptInvalidationScope::EptAndVpidContext};
+    knhv::u32 cpus[] = {0, 65, 4095};
+    knhv::EptInvalidationUpdate update;
+    auto unknown_scope = identity;
+    unknown_scope.scope = static_cast<EptInvalidationScope>(0);
+    Check(state, "bound EPT publication rejects missing targets and unsupported scopes",
+          !update.Begin(current, identity, cpus, 0) &&
+              !update.Begin(current, unknown_scope, cpus, 3) &&
+              !update.Publish(identity, nullptr));
+    Check(state, "bound EPT publication captures identities and CPU enrollment",
+          update.Begin(current, identity, cpus, 3));
+
+    const EptInvalidationReceipt receipt{identity, 8, 65, true};
+    auto changed = receipt;
+    changed.identity.owner_id++;
+    Check(state, "bound EPT ACK refuses a different owner", !update.Acknowledge(changed));
+    changed = receipt;
+    changed.identity.binding_epoch++;
+    Check(state, "bound EPT ACK refuses a recycled binding", !update.Acknowledge(changed));
+    changed = receipt;
+    changed.identity.operation_id++;
+    Check(state, "bound EPT ACK refuses a different operation", !update.Acknowledge(changed));
+    changed = receipt;
+    changed.identity.topology_epoch++;
+    Check(state, "bound EPT ACK refuses a different topology epoch",
+          !update.Acknowledge(changed));
+    changed = receipt;
+    changed.identity.scope = EptInvalidationScope::EptContext;
+    Check(state, "bound EPT ACK refuses narrower invalidation", !update.Acknowledge(changed));
+    changed = receipt;
+    changed.generation--;
+    Check(state, "bound EPT ACK refuses a different generation", !update.Acknowledge(changed));
+    changed = receipt;
+    changed.succeeded = false;
+    Check(state, "bound EPT ACK refuses a failed operation", !update.Acknowledge(changed));
+
+    cpus[1] = 66;
+    changed = receipt;
+    changed.logical_cpu_index = cpus[1];
+    Check(state, "bound EPT ACK refuses an equal-size replacement CPU set",
+          !update.Begin(current, identity, cpus, 3) && !update.Acknowledge(changed));
+    Check(state, "bound EPT publication leaves the active generation intact while pending",
+          !update.Publish(identity, &current) &&
+              std::memcmp(&current, &before, sizeof(current)) == 0);
+    Check(state, "bound EPT ACK accepts a successful retry exactly once",
+          update.Acknowledge(receipt) && !update.Acknowledge(receipt) &&
+              update.Acknowledge({identity, 8, 0, true}) &&
+              update.Acknowledge({identity, 8, 4095, true}));
+
+    auto bad_parent = current;
+    bad_parent.generation++;
+    Check(state, "bound EPT publication rejects a changed active generation",
+          !update.Publish(identity, &bad_parent) && bad_parent.generation == 8);
+    auto wrong_topology = identity;
+    wrong_topology.topology_epoch++;
+    Check(state, "bound EPT publication requires the original topology identity",
+          !update.Publish(wrong_topology, &current) &&
+              std::memcmp(&current, &before, sizeof(current)) == 0);
+    auto same_generation = current;
+    Check(state, "bound EPT publication rejects another active object of the same generation",
+          !update.Publish(identity, &same_generation) &&
+              std::memcmp(&same_generation, &before, sizeof(same_generation)) == 0 &&
+              std::memcmp(&current, &before, sizeof(current)) == 0);
+    Check(state, "bound EPT publication only commits after all matching CPUs reply",
+          update.Publish(identity, &current) && current.generation == 8 &&
+              current.parent_generation == 7 && current.observed_cpu_acks == 3 &&
+              current.state == static_cast<knhv::u32>(knhv::EptGenerationState::Active));
+    Check(state, "bound EPT publication consumes its pending stage once",
+          !update.Publish(identity, &current) && !update.Acknowledge(receipt));
+}
+
+void CheckBoundPublicationReuse(TestState& state) {
+    using knhv::EptInvalidationIdentity;
+    using knhv::EptInvalidationScope;
+    auto current = MakeActive();
+    const EptInvalidationIdentity first{21, 22, 23, 24, EptInvalidationScope::EptContext};
+    knhv::EptInvalidationUpdate update;
+    const knhv::u32 first_cpu = 2;
+    const knhv::u32 next_cpu = 3;
+    Check(state, "bound EPT publication can commit a sparse first generation",
+          update.Begin(current, first, &first_cpu, 1) &&
+              update.Acknowledge({first, 8, first_cpu, true}) &&
+              update.Publish(first, &current));
+    auto next = first;
+    next.operation_id++;
+    next.topology_epoch++;
+    auto old = MakeActive();
+    auto foreign = next;
+    foreign.binding_epoch++;
+    auto old_topology = next;
+    old_topology.topology_epoch = first.topology_epoch - 1;
+    auto other_current = current;
+    Check(state, "bound EPT publication refuses rebinding and replay",
+          !update.Begin(current, first, &next_cpu, 1) &&
+              !update.Begin(old, next, &next_cpu, 1) &&
+              !update.Begin(current, foreign, &next_cpu, 1) &&
+              !update.Begin(current, old_topology, &next_cpu, 1) &&
+              !update.Begin(other_current, next, &next_cpu, 1));
+    Check(state, "bound EPT publication freezes a new topology for the next update",
+          update.Begin(current, next, &next_cpu, 1) &&
+              !update.Acknowledge({first, 9, next_cpu, true}) &&
+              !update.Acknowledge({next, 9, first_cpu, true}) &&
+              update.Acknowledge({next, 9, next_cpu, true}) &&
+              update.Publish(next, &current) && current.generation == 9);
+}
+
 void CheckFullCapacity(TestState& state) {
     std::array<knhv::u32, 4096> cpus = {};
     for (knhv::u32 index = 0; index < cpus.size(); ++index) {
@@ -228,6 +350,8 @@ void RunEptCpuAckContract(TestState& state) {
     CheckPublication(state);
     CheckCorruptCoverage(state);
     CheckPublicationContract(state);
+    CheckBoundPublication(state);
+    CheckBoundPublicationReuse(state);
     CheckFullCapacity(state);
 }
 
