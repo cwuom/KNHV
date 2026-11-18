@@ -9,7 +9,8 @@ param(
     [switch]$RequireVmxCapabilityObservation,
     [switch]$RequireResidentSessionLifecycle,
     [switch]$RequireVmcsPagePreparation,
-    [string]$ExpectedDriverImagePath
+    [string]$ExpectedDriverImagePath,
+    [switch]$RequireSyntheticQuarantine
 )
 
 Set-StrictMode -Version Latest
@@ -234,12 +235,21 @@ function Read-ResidentSessionKey([Text.RegularExpressions.Match]$Match) {
 function Read-ProbeSessionKeys([hashtable]$Logs) {
     $sessions = @{}
     $clients = @{}
+    $quarantined = $null
+    $quarantinePattern = '^probe quarantine(?=[: \t]|$)'
+    if ($RequireSyntheticQuarantine) {
+        foreach ($name in @('caps', 'v1')) {
+            $lines = @($Logs[$name] -split '\r?\n' | ForEach-Object Trim)
+            if ($lines -cmatch $quarantinePattern) { throw 'quarantine record outside the V2 log' }
+        }
+    }
     foreach ($mode in @('v1', 'v2')) {
         $lines = @($Logs[$mode] -split '\r?\n' | ForEach-Object Trim)
         if (@($lines -ceq 'PASS  closing a file returns all session slots').Count -ne 1) {
             throw "missing $mode session slot check"
         }
         $counts = @(0, 0, 0)
+        $first = @($null, $null, $null)
         foreach ($line in @($lines -cmatch '^probe session(?=[: \t]|$)')) {
             $match = [regex]::Match($line, '^probe session:[ \t]*' + $sessionKeyFields +
                 '[ \t]+phase=([012])$')
@@ -249,13 +259,26 @@ function Read-ProbeSessionKeys([hashtable]$Logs) {
             $phase = [int]$match.Groups[3].Value
             $clients[$client] = $true
             $sessions[$key] = if ($phase -eq 0) { 1 } else { 2 }
+            if ($counts[$phase] -eq 0) { $first[$phase] = @{ key = $key; record = $line } }
             ++$counts[$phase]
         }
         if ($counts[0] -ne 1 -or $counts[1] -ne 4 -or $counts[2] -ne 4) {
             throw "incomplete $mode session phases"
         }
+        if ($RequireSyntheticQuarantine -and $mode -ceq 'v2') {
+            $records = @($lines -cmatch $quarantinePattern)
+            if ($records.Count -ne 1) { throw 'expected one V2 quarantine record' }
+            $match = [regex]::Match($records[0], '^probe quarantine:[ \t]*' + $sessionKeyFields + '$')
+            $quarantined = Read-ResidentSessionKey $match
+            if ($quarantined -cne $first[1].key) { throw 'quarantine record must match the first V2 cleanup session' }
+            $index = [Array]::IndexOf($lines, $records[0])
+            if ($index -le [Array]::IndexOf($lines, $first[1].record) -or
+                $index -ge [Array]::IndexOf($lines, $first[2].record)) {
+                throw 'quarantine record is outside the first V2 cleanup round'
+            }
+        }
     }
-    return $sessions
+    return @{ release_paths = $sessions; quarantined = $quarantined }
 }
 
 function Read-KdSessionRecords([string[]]$Lines, [string]$Name, [string]$Fields) {
@@ -442,7 +465,8 @@ $report = [ordered]@{
     log_sha256 = [ordered]@{}
 }
 $needsLoadedDriver = $PSBoundParameters.ContainsKey('ExpectedDriverImagePath')
-$needsSessionLifecycle = $RequireResidentSessionLifecycle -or $RequireVmcsPagePreparation -or $needsLoadedDriver
+$needsSessionLifecycle = $RequireResidentSessionLifecycle -or $RequireVmcsPagePreparation -or
+    $RequireSyntheticQuarantine -or $needsLoadedDriver
 $needsResident = $RequireResidentSelftests -or $RequireVmxCapabilityObservation -or $needsSessionLifecycle
 $needsWinDbg = $RequirePagingSelftests -or $needsResident
 if ($needsResident) {
@@ -464,6 +488,7 @@ if ($RequireVmcsPagePreparation) {
     $report.vmcs_page_preparation = $null
 }
 if ($needsLoadedDriver) { $report.loaded_driver = $null }
+if ($RequireSyntheticQuarantine) { $report.synthetic_quarantine_session = $null }
 try {
     $shaPattern = '\A[0-9a-fA-F]{64}\z'
     if ($ExpectedDriverSha256 -cnotmatch $shaPattern -or $ExpectedProbeSha256 -cnotmatch $shaPattern -or
@@ -585,15 +610,19 @@ try {
             $report.reason = 'capture logs match the isolated probe and resident self-tests'
         }
         if ($needsSessionLifecycle) {
-            $sessions = Read-ProbeSessionKeys $logs
+            $sessionEvidence = Read-ProbeSessionKeys $logs
             $prepared = Read-KdSessionRecords $kdLines 'probe session backing' 'prepared=([01])'
-            $lifecycle = Read-ResidentSessionLifecycle $sessions $prepared $kdLines
+            $lifecycle = Read-ResidentSessionLifecycle $sessionEvidence.release_paths $prepared $kdLines
             $report.resident_session_lifecycle = $lifecycle
             if ($lifecycle.failures.Count -ne 0) {
                 $report.verdict = 'fail'
                 throw ($lifecycle.failures -join ', ')
             }
             $report.reason = 'capture matches the R3 sessions, resident preparations and pool releases'
+            if ($RequireSyntheticQuarantine) {
+                $report.synthetic_quarantine_session = $sessionEvidence.quarantined
+                $report.reason = 'capture matches the quarantined V2 session and its cleanup release'
+            }
         }
         if ($RequireVmcsPagePreparation) {
             $vmcsPages = Read-VmcsPagePreparation $prepared $kdLines $readyIndex

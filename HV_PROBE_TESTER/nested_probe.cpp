@@ -563,9 +563,45 @@ bool PrepareSoftwareEntryEvent(HANDLE device, knhv::u64& request_id,
         state);
 }
 
+bool QuarantineSyntheticSession(HANDLE device, knhv::u64& request_id,
+                                const knhv::HvSessionKey& session, ProbeState* state) {
+    knhv::NestedResult result{};
+    const auto resume = MakeInstruction(knhv::VmxOpcode::Vmresume);
+    if (!SendInstruction(device, request_id++, session, resume, &result) ||
+        !ExpectResult(state, "VMRESUME for quarantine check", result, knhv::HvStatus::Success,
+                      knhv::NestedAction::EnterL2)) return false;
+
+    knhv::HvSyntheticExitV2In request{};
+    knhv::HvSyntheticExitV2Out response{};
+    request.session = session;
+    request.operation = knhv::SyntheticExitOperation::Query;
+    if (!SendSyntheticExitV2(device, request_id, request, response) ||
+        response.status != knhv::NestedExecutionStatus::Success ||
+        response.generation == 0 || response.last_sequence == ~0ULL) return false;
+
+    const auto previous_sequence = response.last_sequence;
+    request.operation = knhv::SyntheticExitOperation::Reflect;
+    request.sequence = previous_sequence + 1U;
+    auto& packet = request.packet;
+    packet.size = static_cast<knhv::u32>(sizeof(packet));
+    packet.version = knhv::kNestedExitPacketVersion;
+    packet.l1_generation = response.generation;
+    packet.basic_reason = static_cast<knhv::u32>(knhv::ExitReason::EptMisconfiguration);
+    packet.flags = knhv::kNestedExitPacketFlagHasGuestPhysical;
+    packet.guest_physical = 0x6123U;
+    packet.guest_rip = kV2GuestRip;
+    packet.guest_rsp = kV2GuestRsp;
+    packet.guest_rflags = kV2GuestRflags;
+    const bool quarantined = SendSyntheticExitV2(device, request_id, request, response) &&
+        response.status == knhv::NestedExecutionStatus::QuarantineRequired &&
+        response.generation == packet.l1_generation && response.last_sequence == previous_sequence;
+    Check(state, "synthetic exit quarantines the session", quarantined);
+    return quarantined;
+}
+
 bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
                        const knhv::HvSessionKey& session, ProbeState* state,
-                       bool exit_v2) {
+                       bool exit_v2, bool end_in_quarantine = false) {
     if (request_id == nullptr) return false;
     knhv::NestedResult result = {};
     knhv::VmxInstruction instruction = MakeInstruction(knhv::VmxOpcode::Vmxon);
@@ -709,6 +745,9 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
         return false;
     }
 
+    if (end_in_quarantine) {
+        return QuarantineSyntheticSession(device, *request_id, session, state);
+    }
     instruction = MakeInstruction(knhv::VmxOpcode::Vmxoff);
     if (!SendInstruction(device, (*request_id)++, session, instruction, &result) ||
         !ExpectResult(state, "VMXOFF", result, knhv::HvStatus::Success,
@@ -719,7 +758,7 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
 }
 
 void PrintUsage() {
-    std::puts("KNHV_NestedProbe [--caps-only] [--exit-v2] "
+    std::puts("KNHV_NestedProbe [--caps-only] [--exit-v2 [--verify-quarantine]] "
               "[--device \\\\.\\KNHVNestedTest]");
 }
 
@@ -744,7 +783,40 @@ void PrintSessionForEvidence(const knhv::HvSessionKey& session, unsigned phase) 
                 static_cast<unsigned long long>(session.client_id), session.generation, phase);
 }
 
-bool CheckReclaimedSessionSlots(const wchar_t* device_name, knhv::u64& request_id) {
+bool CheckQuarantinedSlot(HANDLE device, knhv::u64& request_id,
+                          const knhv::HvSessionKey& session, ProbeState* state) {
+    knhv::HvAcquireLeaseV2Out lease_response{};
+    const bool acquired = AcquireSyntheticLease(device, request_id++, session, &lease_response) &&
+        lease_response.response.status == knhv::HvStatus::Success &&
+        (lease_response.response.lease.flags & knhv::kLeaseFlagSynthetic) != 0;
+    Check(state, "acquire lease for the quarantine check", acquired);
+    if (!acquired) return false;
+    const auto lease = lease_response.response.lease;
+
+    const bool quarantined = RunNestedSequence(device, &request_id, session, state, true, true);
+    knhv::HvSessionStatusOut status{};
+    const bool queried = quarantined && QuerySession(device, request_id++, session, &status) &&
+        status.status == knhv::HvStatus::Quarantined && status.client_id == session.client_id &&
+        status.generation == session.generation && status.registration_ready != 0;
+    Check(state, "session query reports quarantine", queried);
+    const bool released = ReleaseLeaseV2(device, request_id++, session, lease);
+    Check(state, "quarantined session releases its existing lease", released);
+    if (!queried || !released) return false;
+
+    const knhv::HvOwnerLeaseV2 empty{};
+    const bool denied = AcquireSyntheticLease(device, request_id++, session, &lease_response) &&
+        lease_response.response.status == knhv::HvStatus::Quarantined &&
+        lease_response.response.provider == knhv::HvProviderKind::None &&
+        std::memcmp(&lease_response.response.lease, &empty, sizeof(empty)) == 0;
+    Check(state, "quarantined session cannot acquire another lease", denied);
+    if (!denied) return false;
+    std::printf("probe quarantine: client=%llu generation=%u\n",
+                static_cast<unsigned long long>(session.client_id), session.generation);
+    return true;
+}
+
+bool CheckReclaimedSessionSlots(const wchar_t* device_name, knhv::u64& request_id,
+                                bool verify_quarantine, ProbeState* state) {
     constexpr unsigned expected_slots = 4U;
     knhv::u64 last_client = 0;
     for (unsigned round = 0; round < 2U; ++round) {
@@ -759,7 +831,11 @@ bool CheckReclaimedSessionSlots(const wchar_t* device_name, knhv::u64& request_i
             last_client = response.client_id;
             const knhv::HvSessionKey key{response.client_id, response.generation, 0};
             PrintSessionForEvidence(key, round + 1U);
-            if (!CheckSlotOperands(device, request_id, key)) break;
+            const bool check_quarantine = verify_quarantine && round == 0 && registered == 0;
+            const bool checked = check_quarantine
+                ? CheckQuarantinedSlot(device, request_id, key, state)
+                : CheckSlotOperands(device, request_id, key);
+            if (!checked) break;
         }
         knhv::HvRegisterClientOut overflow = {};
         const bool bounded = registered == expected_slots &&
@@ -780,6 +856,7 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t* device_name = kDefaultDeviceName;
     bool caps_only = false;
     bool exit_v2 = false;
+    bool verify_quarantine = false;
     for (int index = 1; index < argc; ++index) {
         if (std::wcscmp(argv[index], L"--help") == 0 ||
             std::wcscmp(argv[index], L"-h") == 0) {
@@ -794,10 +871,18 @@ int wmain(int argc, wchar_t** argv) {
             exit_v2 = true;
             continue;
         }
+        if (std::wcscmp(argv[index], L"--verify-quarantine") == 0) {
+            verify_quarantine = true;
+            continue;
+        }
         if (std::wcscmp(argv[index], L"--device") == 0 && index + 1 < argc) {
             device_name = argv[++index];
             continue;
         }
+        PrintUsage();
+        return 2;
+    }
+    if (verify_quarantine && (caps_only || !exit_v2)) {
         PrintUsage();
         return 2;
     }
@@ -927,7 +1012,7 @@ int wmain(int argc, wchar_t** argv) {
     CloseHandle(device);
     if (sequence_completed && state.failed == 0 && !caps_only) {
         Check(&state, "closing a file returns all session slots",
-              CheckReclaimedSessionSlots(device_name, request_id));
+              CheckReclaimedSessionSlots(device_name, request_id, verify_quarantine, &state));
     }
 
     std::printf("\nSummary: %u passed, %u failed\n", state.passed, state.failed);

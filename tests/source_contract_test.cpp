@@ -1559,10 +1559,10 @@ void CheckAbiV2Contract(const fs::path& root, TestState& state) {
               Contains(control, "output->request_id = request.request_id;") &&
               !Contains(control, "output->request_id = input->request_id;"));
     Check(state, "nested probe exercises the v2 lease lifecycle",
-          Contains(probe, "QueryCapsV2") &&
-              Contains(probe, "QueryNestedRuntime") &&
-              Contains(probe, "AcquireSyntheticLease") &&
-              Contains(probe, "ReleaseLeaseV2") &&
+          Contains(probe, "QueryCapsV2") && Contains(probe, "QueryNestedRuntime") &&
+              ContainsInOrder(probe, {"bool CheckQuarantinedSlot", "AcquireSyntheticLease(",
+                  "QuerySession(", "ReleaseLeaseV2(", "AcquireSyntheticLease(",
+                  "knhv::HvStatus::Quarantined", "probe quarantine:"}) &&
               Contains(probe, "IOCTL_KNHV_ACQUIRE_LEASE_V2"));
 }
 

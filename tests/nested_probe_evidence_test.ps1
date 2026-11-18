@@ -60,6 +60,7 @@ $kdModuleQuery = '10: kd> lmof m KNHV*'
 $kdModuleRow = 'fffff800`00100000 fffff800`0011e000 KNHV_NestedTest ' + $candidateImagePath
 $kdModuleBlock = (@($kdModuleQuery, 'start end module name',
     'fffff800`00080000 fffff800`000a0000 KNHV C:\Other\KNHV.sys', $kdModuleRow) -join "`r`n") + "`r`n"
+$quarantineRecord = 'probe quarantine: client=11 generation=9'
 
 function Check([string]$Name, [bool]$Condition) {
     if ($Condition) {
@@ -145,9 +146,9 @@ function New-Fixture {
 function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
                      [scriptblock]$Mutate = {}, [switch]$Paging, [switch]$Resident,
                      [switch]$Vmx, [switch]$SessionLifecycle, [switch]$VmcsPage, [switch]$LoadedDriver,
-                     [string]$Reason = '', [scriptblock]$ChangeCaptureJson) {
+                     [switch]$Quarantine, [string]$Reason = '', [scriptblock]$ChangeCaptureJson) {
     $fixture = New-Fixture
-    $withSessions = $SessionLifecycle -or $VmcsPage -or $LoadedDriver
+    $withSessions = $SessionLifecycle -or $VmcsPage -or $LoadedDriver -or $Quarantine
     if ($Resident -or $Vmx -or $withSessions) {
         $fixture.logs.kd = "$kdAddress`r`n$($fixture.logs.kd)$kdPayload`r`n"
     }
@@ -160,6 +161,10 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
             ('  BINARY_PATH_NAME : "\??\' + $candidateImagePath + '"')) -join "`r`n") + "`r`n"
     }
     if ($withSessions) { Add-ResidentSessionFixture $fixture $VmcsPage.IsPresent }
+    if ($Quarantine) {
+        $session = 'probe session: client=11 generation=9 phase=1'
+        $fixture.logs.v2 = $fixture.logs.v2.Replace($session, "$session`r`n$quarantineRecord")
+    }
     [void](& $Mutate $fixture)
     ++$script:caseSequence
     $directory = Join-Path $FixtureDirectory "case-$script:caseSequence-$fixtureRun"
@@ -211,6 +216,7 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
         if ($SessionLifecycle) { $arguments.RequireResidentSessionLifecycle = $true }
         if ($VmcsPage) { $arguments.RequireVmcsPagePreparation = $true }
         if ($LoadedDriver) { $arguments.ExpectedDriverImagePath = $fixture.expected_image_path }
+        if ($Quarantine) { $arguments.RequireSyntheticQuarantine = $true }
         $output = & $tool @arguments | Out-String
         $code = $LASTEXITCODE
         $report = ConvertFrom-Json -InputObject $output
@@ -257,6 +263,7 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
                 $matches = $matches -and $report.loaded_driver.image_path -ieq $candidateImagePath -and
                     $report.log_sha256.service_config -ceq $fixture.capture.log_sha256.service_config
             }
+            if ($Quarantine) { $matches = $matches -and $report.synthetic_quarantine_session -ceq '11/9' }
         }
         Check $Name $matches
         if (!$matches) {
@@ -676,6 +683,36 @@ Invoke-Case 'session lifecycle detects a slot carried into driver unload' 'fail'
     $fixture.logs.kd = $fixture.logs.kd.Replace('client=2 generation=9 source=2 released=1',
                                                'client=2 generation=9 source=3 released=1')
 } -SessionLifecycle -Reason 'release path'
+
+Invoke-Case 'quarantine evidence binds the V2 session to its cleanup release' 'pass' 0 -Quarantine
+Invoke-Case 'quarantine evidence also verifies loaded VMCS preparation' 'pass' 0 -Quarantine -VmcsPage -LoadedDriver
+Invoke-Case 'quarantine evidence requires its R3 record' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.v2 = $fixture.logs.v2.Replace("$quarantineRecord`r`n", '')
+} -Quarantine -Reason 'expected one V2 quarantine record'
+Invoke-Case 'quarantine evidence blocks duplicate R3 records' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.v2 = $fixture.logs.v2.Replace($quarantineRecord, "$quarantineRecord`r`n$quarantineRecord")
+} -Quarantine -Reason 'expected one V2 quarantine record'
+Invoke-Case 'quarantine evidence cannot name a V1 session' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.v2 = $fixture.logs.v2.Replace($quarantineRecord, 'probe quarantine: client=2 generation=9')
+} -Quarantine -Reason 'first V2 cleanup session'
+Invoke-Case 'quarantine evidence blocks a record after slot reuse begins' 'blocked' 2 {
+    param($fixture)
+    $next = 'probe session: client=15 generation=9 phase=2'
+    $fixture.logs.v2 = $fixture.logs.v2.Replace("$quarantineRecord`r`n", '').
+        Replace($next, "$next`r`n$quarantineRecord")
+} -Quarantine -Reason 'outside the first V2 cleanup round'
+Invoke-Case 'quarantine evidence rejects a record in the V1 log' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.v1 = "$quarantineRecord`r`n$($fixture.logs.v1)"
+} -Quarantine -Reason 'quarantine record outside the V2 log'
+Invoke-Case 'quarantine evidence requires the recorded session to return by cleanup' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('client=11 generation=9 source=2 released=1',
+                                               'client=11 generation=9 source=1 released=1')
+} -Quarantine -Reason 'unexpected session release path: 11/9'
 
 Invoke-Case 'VMCS page evidence accepts distinct startup and session revisions' 'pass' 0 -VmcsPage
 Invoke-Case 'VMCS page evidence accepts the accompanying hardware prerequisites' 'pass' 0 -VmcsPage -Vmx

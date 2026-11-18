@@ -361,6 +361,13 @@ R3 探针。脚本在判定探针结果前核对服务名、驱动类型、配�
 它校验捕获记录中的路径一致性，候选二进制的哈希仍取自独立部署记录。
 [WinDbg 模块命令](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/lm--list-loaded-modules-)
 
+验收隔离状态和句柄回收时，用 `KNHV_NestedProbe.exe --exit-v2 --verify-quarantine`
+生成 `nested-v2.txt`，并为离线校验加上 `-RequireSyntheticQuarantine`。
+探针在第一轮四槽中验证隔离状态、归还已有租约和拒绝新租约，再关闭句柄并完成
+下一轮四槽注册。校验器按会话键核对 WinDbg 中的关闭回收记录，并在
+`synthetic_quarantine_session` 中报告通过的键。使用支持 `Quarantined` 状态的
+隔离驱动运行该检查。 [Windows 句柄清理](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/irp-mj-cleanup)
+
 ### 🧪 原生 VHD 两轮启停证据
 
 在目标机按原生测试包步骤完成两轮启动、全核探针和停止。保留
