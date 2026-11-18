@@ -82,6 +82,11 @@ bool IsControlFileOpen(PFILE_OBJECT file) {
     return ReadPointerAcquire(&file->FsContext) == file;
 }
 
+bool SessionMatchesKey(const KnHvClientSession& session, const HvSessionKey& key) {
+    return session.status.client_id == key.client_id &&
+           session.status.generation == key.generation;
+}
+
 KnHvClientSession* FindSession(KnHvDeviceExtension* extension,
                                const HvSessionKey& key,
                                PFILE_OBJECT owner_file) {
@@ -91,10 +96,9 @@ KnHvClientSession* FindSession(KnHvDeviceExtension* extension,
     }
     for (u32 index = 0; index < kMaxClientSessions; ++index) {
         KnHvClientSession* session = &extension->sessions[index];
-        if (session->active != 0 &&
+        if (session->state == KnHvClientSessionState::Published &&
             session->owner_file == owner_file &&
-            session->status.client_id == key.client_id &&
-            session->status.generation == key.generation) {
+            SessionMatchesKey(*session, key)) {
             return session;
         }
     }
@@ -116,9 +120,9 @@ KnHvClientSession* AllocateSession(KnHvDeviceExtension* extension,
     }
     for (u32 index = 0; index < kMaxClientSessions; ++index) {
         KnHvClientSession* session = &extension->sessions[index];
-        if (session->active == 0) {
+        if (session->state == KnHvClientSessionState::Empty) {
             RtlZeroMemory(session, sizeof(*session));
-            session->active = 1;
+            session->state = KnHvClientSessionState::Preparing;
             session->owner_file = owner_file;
             ++extension->active_sessions;
             return session;
@@ -148,20 +152,23 @@ bool InitializeNestedSession(KnHvDeviceExtension& extension, KnHvClientSession* 
     return true;
 }
 
-void ResetClientSession(KnHvClientSession* session) {
+void ResetClientSession(const KnHvDeviceExtension& extension, KnHvClientSession* session) {
+    if (session->resident_probe != nullptr) {
+        extension.resident_lifecycle.release(session->resident_probe);
+    }
     ResetSyntheticGuestBacking(session->guest_memory);
     RtlZeroMemory(session, sizeof(*session));
 }
 
 void ReleaseClientSession(KnHvDeviceExtension& extension, KnHvClientSession* session) {
-    ResetClientSession(session);
+    ResetClientSession(extension, session);
     if (extension.active_sessions != 0) --extension.active_sessions;
 }
 
 void ReleaseAllSessions(KnHvDeviceExtension* extension) {
     if (extension == nullptr) return;
     for (u32 index = 0; index < kMaxClientSessions; ++index) {
-        ResetClientSession(&extension->sessions[index]);
+        ResetClientSession(*extension, &extension->sessions[index]);
     }
     extension->active_sessions = 0;
 }
@@ -171,10 +178,46 @@ void ReleaseSessionsForFile(KnHvDeviceExtension* extension,
     if (extension == nullptr || owner_file == nullptr) return;
     for (u32 index = 0; index < kMaxClientSessions; ++index) {
         KnHvClientSession* session = &extension->sessions[index];
-        if (session->active != 0 && session->owner_file == owner_file) {
+        if (session->owner_file != owner_file) continue;
+        if (session->state == KnHvClientSessionState::Preparing) {
+            // the registration still holds this slot until its preparation finishes
+            session->state = KnHvClientSessionState::Cancelled;
+        } else if (session->state == KnHvClientSessionState::Published) {
             ReleaseClientSession(*extension, session);
         }
     }
+}
+
+bool CompleteResidentProbeRegistration(KnHvDeviceExtension& extension,
+                                        KnHvClientSession& session, PFILE_OBJECT owner_file,
+                                        const HvSessionKey& key) {
+    void* staged = extension.resident_lifecycle.prepare(key);
+    const bool prepared = staged != nullptr;
+    KIRQL old_irql = PASSIVE_LEVEL;
+    KeAcquireSpinLock(&extension.state_lock, &old_irql);
+    const auto completion = DecideResidentProbeCompletion(session.state,
+        IsControlFileOpen(owner_file),
+        session.owner_file == owner_file && SessionMatchesKey(session, key));
+    const bool published = completion == ResidentProbeCompletion::Publish;
+    if (published) {
+        // the synthetic session can still be used if optional preparation was unavailable
+        session.resident_probe = staged;
+        session.state = KnHvClientSessionState::Published;
+        staged = nullptr;
+    }
+    KeReleaseSpinLock(&extension.state_lock, old_irql);
+    if (staged != nullptr) extension.resident_lifecycle.release(staged);
+    if (completion == ResidentProbeCompletion::Cancel) {
+        // keep the cancelled slot occupied until its private allocation has been freed
+        KeAcquireSpinLock(&extension.state_lock, &old_irql);
+        ReleaseClientSession(extension, &session);
+        KeReleaseSpinLock(&extension.state_lock, old_irql);
+    }
+    if (published) {
+        KNHV_PASSIVE_PRINT("[KNHV] probe session backing: client=%llu generation=%u prepared=%u\n",
+                          key.client_id, key.generation, prepared ? 1U : 0U);
+    }
+    return published;
 }
 
 void FreeSyntheticGuestPages(KnHvDeviceExtension& extension) {
@@ -518,6 +561,7 @@ NTSTATUS HandleRegisterClient(KnHvDeviceExtension* extension,
     response.size = sizeof(response);
     response.request_id = request_id;
     response.load_success = 1;
+    KnHvClientSession* pending = nullptr;
     KIRQL old_irql = PASSIVE_LEVEL;
     KeAcquireSpinLock(&extension->state_lock, &old_irql);
     if (!IsControlFileOpen(owner_file)) {
@@ -560,10 +604,21 @@ NTSTATUS HandleRegisterClient(KnHvDeviceExtension* extension,
                 response.virtualization_ready = session->status.virtualization_ready;
                 response.client_id = client_id;
                 response.generation = generation;
+                if (session->nested_ready != 0 && old_irql == PASSIVE_LEVEL &&
+                    extension->resident_lifecycle.prepare != nullptr) {
+                    pending = session;
+                } else {
+                    session->state = KnHvClientSessionState::Published;
+                }
             }
         }
     }
     KeReleaseSpinLock(&extension->state_lock, old_irql);
+    if (pending != nullptr &&
+        !CompleteResidentProbeRegistration(*extension, *pending, owner_file,
+            {response.client_id, response.generation, 0})) {
+        return SetIrpResult(irp, STATUS_INVALID_HANDLE, 0);
+    }
     *output = response;
     return SetIrpResult(irp, STATUS_SUCCESS, sizeof(*output));
 }
@@ -736,11 +791,9 @@ NTSTATUS HandleSyntheticExitV2(KnHvDeviceExtension* extension,
     return SetIrpResult(irp, STATUS_SUCCESS, sizeof(response));
 }
 
-}  // namespace
-
-extern "C" NTSTATUS KnHvInitializeControlDriver(
+NTSTATUS InitializeControlDriver(
     PDRIVER_OBJECT driver_object, PUNICODE_STRING registry_path,
-    BOOLEAN nested_test_driver) {
+    BOOLEAN nested_test_driver, const KnHvResidentProbeLifecycle* resident_lifecycle) {
     UNREFERENCED_PARAMETER(registry_path);
     if (driver_object == nullptr) return STATUS_INVALID_PARAMETER;
 
@@ -770,6 +823,7 @@ extern "C" NTSTATUS KnHvInitializeControlDriver(
     IoInitializeRemoveLock(&extension->remove_lock, kRemoveLockTag, 0, 0);
     extension->device = device;
     extension->nested_test_driver = nested_test_driver ? 1U : 0U;
+    if (resident_lifecycle != nullptr) extension->resident_lifecycle = *resident_lifecycle;
     extension->dos_name = dos_name;
     extension->capabilities =
         // WHP is a user-mode API and is not probed from this kernel image
@@ -820,6 +874,23 @@ extern "C" NTSTATUS KnHvInitializeControlDriver(
                            kMaxClientSessions, pages_per_slot);
     }
     return STATUS_SUCCESS;
+}
+
+}  // namespace
+
+extern "C" NTSTATUS KnHvInitializeControlDriver(
+    PDRIVER_OBJECT driver_object, PUNICODE_STRING registry_path,
+    BOOLEAN nested_test_driver) {
+    return InitializeControlDriver(driver_object, registry_path, nested_test_driver, nullptr);
+}
+
+NTSTATUS KnHvInitializeControlDriverWithProbe(
+    PDRIVER_OBJECT driver_object, PUNICODE_STRING registry_path,
+    const KnHvResidentProbeLifecycle& resident_lifecycle) {
+    if (resident_lifecycle.prepare == nullptr || resident_lifecycle.release == nullptr) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return InitializeControlDriver(driver_object, registry_path, TRUE, &resident_lifecycle);
 }
 
 extern "C" void KnHvUnloadControlDriver(PDRIVER_OBJECT driver_object) {

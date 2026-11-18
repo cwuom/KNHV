@@ -27,6 +27,7 @@ struct ProbeSelftestStorage {
     VmxProbeGuestPageTables guest_tables;
     UCHAR ept_tables[kVmxProbeEptTableCount][PAGE_SIZE];
     VmxProbeEptImage image;
+    VmxProbeRoundTrip trial;
 };
 static_assert(PAGE_SIZE == kEptPageSize);
 static_assert(offsetof(ProbeSelftestStorage, guest_tables) == kVmxProbePayloadPageCount * PAGE_SIZE);
@@ -157,30 +158,64 @@ NTSTATUS PrepareResidentProbePayload(ProbeSelftestStorage& storage,
                ? STATUS_SUCCESS : STATUS_DATA_ERROR;
 }
 
-ResidentProbeSelftestResult RunResidentProbeSelftest(const VmxProbeAddressSample& address) {
-    const VmxProbeEptIdentity identity{kSelfCheckSession, address.generation, address.logical_index};
+ResidentProbeSelftestResult PrepareResidentProbe(ProbeSelftestStorage& storage,
+                                                 const VmxProbeEptIdentity& identity,
+                                                 const VmxProbeAddressSample& address) {
+    ResidentProbeSelftestResult result{STATUS_INVALID_DEVICE_STATE, STATUS_INVALID_DEVICE_STATE,
+        STATUS_INVALID_DEVICE_STATE, STATUS_INVALID_DEVICE_STATE, address};
+    result.payload = PrepareResidentProbePayload(storage, identity, storage.trial);
+    const auto space = PrepareVmxProbeGuestTables(storage.guest_tables);
+    result.guest = VerifyVmxProbeGuestTranslations(space, storage.guest_tables)
+                               ? STATUS_SUCCESS : STATUS_DATA_ERROR;
+    result.ept = VerifyResidentProbeTables(storage, space, identity, storage.trial, result);
+    return result;
+}
+
+ProbeSelftestStorage* AllocateResidentProbe() {
     void* pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ProbeSelftestStorage),
                                  kProbeReadbackTag);
-    if (pool == nullptr) {
+    return pool != nullptr ? new (pool) ProbeSelftestStorage : nullptr;
+}
+
+bool FreeResidentProbe(ProbeSelftestStorage& storage) {
+    storage.trial.Abort();
+    if (!storage.trial.TryReleasePages()) return false;
+    void* pool = &storage;
+    storage.~ProbeSelftestStorage();
+    ExFreePoolWithTag(pool, kProbeReadbackTag);
+    return true;
+}
+
+ResidentProbeSelftestResult RunResidentProbeSelftest(const VmxProbeAddressSample& address) {
+    const VmxProbeEptIdentity identity{kSelfCheckSession, address.generation, address.logical_index};
+    auto* storage = AllocateResidentProbe();
+    if (storage == nullptr) {
         return {STATUS_INSUFFICIENT_RESOURCES, STATUS_INSUFFICIENT_RESOURCES,
                 STATUS_INSUFFICIENT_RESOURCES, STATUS_INSUFFICIENT_RESOURCES, address};
     }
-    auto* storage = new (pool) ProbeSelftestStorage;
-    VmxProbeRoundTrip trial;
-    ResidentProbeSelftestResult result{STATUS_INVALID_DEVICE_STATE, STATUS_INVALID_DEVICE_STATE,
-        STATUS_INVALID_DEVICE_STATE, STATUS_INVALID_DEVICE_STATE, address};
-    result.payload = PrepareResidentProbePayload(*storage, identity, trial);
-    const auto space = PrepareVmxProbeGuestTables(storage->guest_tables);
-    result.guest = VerifyVmxProbeGuestTranslations(space, storage->guest_tables)
-                               ? STATUS_SUCCESS : STATUS_DATA_ERROR;
-    result.ept = VerifyResidentProbeTables(*storage, space, identity, trial, result);
-    trial.Abort();
-    if (trial.TryReleasePages()) {
-        ExFreePoolWithTag(pool, kProbeReadbackTag);
-    } else {
-        result.payload = STATUS_DEVICE_BUSY;
-    }
+    auto result = PrepareResidentProbe(*storage, identity, address);
+    if (!FreeResidentProbe(*storage)) result.payload = STATUS_DEVICE_BUSY;
     return result;
+}
+
+void* PrepareSessionResidentProbe(const HvSessionKey& key) {
+    const auto address = CaptureVmxProbeCapabilityObservation(key.client_id).address;
+    if (!IsVmxProbePhysicalWidthValid(address.physical_bits) ||
+        address.nx != VmxProbeNxState::Supported) return nullptr;
+    auto* storage = AllocateResidentProbe();
+    if (storage == nullptr) return nullptr;
+    const VmxProbeEptIdentity identity{key, address.generation, address.logical_index};
+    const auto result = PrepareResidentProbe(*storage, identity, address);
+    if (NT_SUCCESS(result.ept) && NT_SUCCESS(result.guest) &&
+        NT_SUCCESS(result.combined) && NT_SUCCESS(result.payload)) {
+        return storage;
+    }
+    (void)FreeResidentProbe(*storage);
+    return nullptr;
+}
+
+void ReleaseSessionResidentProbe(void* backing) {
+    (void)FreeResidentProbe(*static_cast<ProbeSelftestStorage*>(backing));
 }
 
 }  // namespace
@@ -215,6 +250,8 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver_object,
                        static_cast<ULONG>(selftest.payload),
                        NT_SUCCESS(selftest.payload) ? knhv::kVmxProbePayloadCodeBytes : 0U,
                        NT_SUCCESS(selftest.payload) ? knhv::kVmxProbePayloadMarkerCount : 0U);
-    return knhv::KnHvInitializeControlDriver(driver_object, registry_path,
-                                             TRUE);
+    const KnHvResidentProbeLifecycle resident_lifecycle{
+        PrepareSessionResidentProbe, ReleaseSessionResidentProbe};
+    return knhv::KnHvInitializeControlDriverWithProbe(driver_object, registry_path,
+                                                    resident_lifecycle);
 }

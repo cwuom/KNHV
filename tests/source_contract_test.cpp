@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include "resident_probe_session.h"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +11,23 @@ namespace {
 std::string Source(const fs::path& root, std::string_view relative,
                    TestState& state) {
     return ReadText(root / relative, state);
+}
+
+void CheckResidentProbeCompletion(TestState& state) {
+    using knhv::DecideResidentProbeCompletion;
+    using State = knhv::KnHvClientSessionState;
+    using Action = knhv::ResidentProbeCompletion;
+    Check(state, "resident preparation publishes on the original open reservation",
+          DecideResidentProbeCompletion(State::Preparing, true, true) == Action::Publish);
+    Check(state, "a closed file or changed binding cannot publish a resident preparation",
+          DecideResidentProbeCompletion(State::Preparing, false, true) == Action::Discard &&
+              DecideResidentProbeCompletion(State::Preparing, true, false) == Action::Discard);
+    Check(state, "only the original preparation can return its cancelled slot",
+          DecideResidentProbeCompletion(State::Cancelled, false, true) == Action::Cancel &&
+              DecideResidentProbeCompletion(State::Cancelled, false, false) == Action::Discard);
+    Check(state, "an old preparation cannot modify an empty or published slot",
+          DecideResidentProbeCompletion(State::Empty, true, true) == Action::Discard &&
+              DecideResidentProbeCompletion(State::Published, true, true) == Action::Discard);
 }
 
 void CheckLineLimits(const fs::path& root, TestState& state) {
@@ -158,7 +176,7 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               !Contains(control, "*guest_physical = linear;"));
     Check(state, "isolated backing is allocated in complete pages before device publication",
           ContainsInOrder(control,
-              {"NTSTATUS KnHvInitializeControlDriver", "if (nested_test_driver != FALSE)",
+              {"NTSTATUS InitializeControlDriver", "if (nested_test_driver != FALSE)",
                "ExAllocatePool2(", "POOL_FLAG_NON_PAGED",
                "sizeof(SyntheticGuestPagePool)", "STATUS_INSUFFICIENT_RESOURCES",
                "SyntheticGuestPagePool)->slots",
@@ -201,15 +219,18 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               {"NTSTATUS PrepareResidentProbePayload", "storage.payload[kCodePageIndex]",
                "storage.payload[kResultPageIndex]", "request{identity,",
                "PrepareVmxProbePayload(request.ticket", "trial.Begin(request, code, result)",
+               "ResidentProbeSelftestResult PrepareResidentProbe(",
+               "PrepareResidentProbePayload(storage, identity, storage.trial)",
+               "PrepareVmxProbeGuestTables(storage.guest_tables)",
+               "VerifyVmxProbeGuestTranslations(space, storage.guest_tables)",
+               "VerifyResidentProbeTables(storage, space, identity, storage.trial, result)",
+               "ExAllocatePool2(POOL_FLAG_NON_PAGED", "bool FreeResidentProbe",
+               "storage.trial.Abort()", "if (!storage.trial.TryReleasePages())",
+               "ExFreePoolWithTag(pool, kProbeReadbackTag)",
                "ResidentProbeSelftestResult RunResidentProbeSelftest(const VmxProbeAddressSample&",
                "identity{kSelfCheckSession, address.generation, address.logical_index}",
-               "ExAllocatePool2(POOL_FLAG_NON_PAGED",
-               "PrepareResidentProbePayload(*storage, identity, trial)",
-               "PrepareVmxProbeGuestTables(storage->guest_tables)",
-               "VerifyVmxProbeGuestTranslations(space, storage->guest_tables)",
-               "VerifyResidentProbeTables(*storage, space, identity, trial, result)",
-               "trial.Abort()", "if (trial.TryReleasePages())",
-               "ExFreePoolWithTag(pool, kProbeReadbackTag)",
+               "AllocateResidentProbe()", "PrepareResidentProbe(*storage, identity, address)",
+               "FreeResidentProbe(*storage)",
                "NTSTATUS DriverEntry", "CaptureVmxProbeCapabilityObservation(kSelfCheckGeneration)",
                "RunResidentProbeSelftest(observation.address)",
                "return knhv::KnHvInitializeControlDriver"}));
@@ -219,6 +240,33 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
                "!InitializeNestedSession(*extension, session)", "ReleaseClientSession(",
                "response.status = HvStatus::NestedUnavailable", "} else {",
                "response.client_id = client_id", "response.generation = generation"}));
+    Check(state, "isolated resident preparation runs between reservation and publication",
+          ContainsInOrder(control,
+              {"bool CompleteResidentProbeRegistration", "prepare(key)",
+               "KeAcquireSpinLock(&extension.state_lock", "DecideResidentProbeCompletion(session.state",
+               "IsControlFileOpen(owner_file)", "SessionMatchesKey",
+               "session.resident_probe = staged", "KnHvClientSessionState::Published",
+               "KeReleaseSpinLock(&extension.state_lock", "release(staged)",
+               "ResidentProbeCompletion::Cancel", "ReleaseClientSession(extension, &session)"}) &&
+          ContainsInOrder(control,
+              {"NTSTATUS HandleRegisterClient", "AllocateSession(extension, owner_file)",
+               "KeReleaseSpinLock(&extension->state_lock, old_irql);\n    if (",
+               "CompleteResidentProbeRegistration(", "*output = response;"}));
+    Check(state, "file cleanup cancels an in-flight preparation without reusing its slot",
+          ContainsInOrder(control,
+              {"void ReleaseSessionsForFile", "KnHvClientSessionState::Preparing",
+               "KnHvClientSessionState::Cancelled", "ReleaseClientSession"}) &&
+          ContainsInOrder(control,
+              {"KnHvClientSession* FindSession", "KnHvClientSessionState::Published",
+               "session->owner_file == owner_file", "SessionMatchesKey"}));
+    Check(state, "only the isolated driver supplies a resident preparation and release pair",
+          ContainsInOrder(test_driver,
+              {"PrepareSessionResidentProbe", "PrepareResidentProbe", "ReleaseSessionResidentProbe",
+               "KnHvResidentProbeLifecycle", "PrepareSessionResidentProbe, ReleaseSessionResidentProbe",
+               "KnHvInitializeControlDriverWithProbe"}) &&
+          ContainsInOrder(control,
+              {"void ResetClientSession", "session->resident_probe", "resident_lifecycle.release",
+               "RtlZeroMemory(session, sizeof(*session))"}));
     Check(state, "isolated IOCTL observes operand failures inside its session lock",
           ContainsInOrder(control,
               {"const VmxInstruction instruction = input->instruction;",
@@ -1768,6 +1816,7 @@ void CheckPureModels(TestState& state) {
 }  // namespace
 
 void RunSourceContract(const fs::path& root, TestState& state) {
+    CheckResidentProbeCompletion(state);
     CheckLineLimits(root, state);
     CheckNoStaleReferenceNames(root, state);
     CheckProjectIdentity(root, state);

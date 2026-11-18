@@ -741,6 +741,7 @@ bool CheckSlotOperands(HANDLE device, knhv::u64& request_id,
 
 bool CheckReclaimedSessionSlots(const wchar_t* device_name, knhv::u64& request_id) {
     constexpr unsigned expected_slots = 4U;
+    knhv::u64 last_client = 0;
     for (unsigned round = 0; round < 2U; ++round) {
         const HANDLE device = OpenProbeDevice(device_name);
         if (device == INVALID_HANDLE_VALUE) return false;
@@ -749,14 +750,20 @@ bool CheckReclaimedSessionSlots(const wchar_t* device_name, knhv::u64& request_i
             knhv::HvRegisterClientOut response = {};
             if (!RegisterClient(device, request_id++, &response) ||
                 response.status != knhv::HvStatus::Success ||
-                response.client_id == 0 || response.generation == 0) break;
+                response.client_id <= last_client || response.generation == 0) break;
+            last_client = response.client_id;
             const knhv::HvSessionKey key{response.client_id, response.generation, 0};
             if (!CheckSlotOperands(device, request_id, key)) break;
         }
+        knhv::HvRegisterClientOut overflow = {};
+        const bool bounded = registered == expected_slots &&
+            RegisterClient(device, request_id++, &overflow) &&
+            overflow.status == knhv::HvStatus::Busy && overflow.client_id == 0 &&
+            overflow.generation == 0 && overflow.registration_ready == 0;
         // closing the file releases every session without a separate release request
         const bool closed = CloseHandle(device) != FALSE;
         if (!closed) PrintWin32Failure("CloseHandle");
-        if (!closed || registered != expected_slots) return false;
+        if (!closed || !bounded) return false;
     }
     return true;
 }

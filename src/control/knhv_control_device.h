@@ -3,17 +3,25 @@
 #include <ntddk.h>
 
 #include "knhv_control_ioctl.h"
+#include "resident_probe_session.h"
 #include "synthetic_guest_backing.h"
 
 namespace knhv {
 
 constexpr u32 kMaxClientSessions = kSyntheticGuestSlots;
 
+struct KnHvResidentProbeLifecycle {
+    void* (*prepare)(const HvSessionKey& key);
+    // release only backing unexposed to hardware and do not wait under the session lock
+    void (*release)(void* backing);
+};
+
 struct KnHvClientSession {
-    u8 active;
+    KnHvClientSessionState state;
     u8 nested_ready;
     u16 reserved;
     PFILE_OBJECT owner_file;
+    void* resident_probe;
     HvSessionStatusOut status;
     HvOwnerLeaseV2 lease;
     u8 lease_active;
@@ -38,12 +46,16 @@ struct KnHvDeviceExtension {
     HvCapabilitySnapshot capabilities;
     NestedRuntimeProfile nested_runtime;
     SyntheticGuestPages* synthetic_guest_pages;
+    KnHvResidentProbeLifecycle resident_lifecycle;
     KnHvClientSession sessions[kMaxClientSessions];
 };
 
 extern "C" NTSTATUS KnHvInitializeControlDriver(
     PDRIVER_OBJECT driver_object, PUNICODE_STRING registry_path,
     BOOLEAN nested_test_driver);
+NTSTATUS KnHvInitializeControlDriverWithProbe(
+    PDRIVER_OBJECT driver_object, PUNICODE_STRING registry_path,
+    const KnHvResidentProbeLifecycle& resident_lifecycle);
 extern "C" void KnHvUnloadControlDriver(PDRIVER_OBJECT driver_object);
 extern "C" NTSTATUS KnHvDispatchCreate(PDEVICE_OBJECT device_object,
                                         PIRP irp);
