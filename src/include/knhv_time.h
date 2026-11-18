@@ -94,6 +94,7 @@ TimeResultCode ComposeTscTransforms(const TscTransform* outer,
 TimeResultCode ObserveTimeSample(const TscTransform* transform,
                                  u64 source_tsc, u64 reference_ticks,
                                  TimeObservation* observation);
+// leave the output unchanged if the endpoint drift cannot meet the bound
 bool CalibrateTscTransform(const TscQpcSample* first,
                            const TscQpcSample* second, u64 generation,
                            u64 max_drift_ticks, TscTransform* transform);

@@ -535,6 +535,49 @@ void CheckTimeContract(TestState& state) {
               knhv::TimeResultCode::NonMonotonic);
 }
 
+void CheckCalibrationEndpointDrift(TestState& state) {
+    using knhv::TimeResultCode;
+    const knhv::TscQpcSample first = {10, 20};
+    const knhv::TscQpcSample second = {13, 22};
+    knhv::TscTransform calibrated = {};
+    knhv::TimeObservation observation = {};
+    Check(state, "zero drift selects a rate that reproduces both calibration endpoints",
+          knhv::CalibrateTscTransform(&first, &second, 3, 0, &calibrated) &&
+              knhv::ObserveTimeSample(&calibrated, second.source_tsc,
+                  second.reference_ticks, &observation) == TimeResultCode::Success &&
+              observation.drift_ticks == 0 &&
+              knhv::ObserveTimeSample(&calibrated, first.source_tsc,
+                  first.reference_ticks, &observation) == TimeResultCode::Success &&
+              observation.drift_ticks == 0);
+    Check(state, "calibration retains the lower rate at the inclusive drift limit",
+          knhv::CalibrateTscTransform(&first, &second, 3, 1, &calibrated) &&
+              knhv::ObserveTimeSample(&calibrated, second.source_tsc,
+                  second.reference_ticks, &observation) == TimeResultCode::Success &&
+              observation.drift_ticks == -1);
+
+    constexpr auto one = knhv::kTimeScaleOneQ32_32;
+    const knhv::TscQpcSample wide = {first.source_tsc + 3 * one + 1,
+                                     first.reference_ticks + 4};
+    const auto previous = calibrated;
+    Check(state, "unrepresentable endpoint tolerance preserves the previous calibration",
+          !knhv::CalibrateTscTransform(&first, &wide, 4, 0, &calibrated) &&
+              std::memcmp(&calibrated, &previous, sizeof(calibrated)) == 0);
+
+    calibrated = previous;
+    const knhv::TscQpcSample near_max = {10, ~0ULL - 4};
+    const knhv::TscQpcSample at_max = {wide.source_tsc, ~0ULL};
+    Check(state, "an overflowing upper rate cannot satisfy endpoint tolerance",
+          !knhv::CalibrateTscTransform(&near_max, &at_max, 4, 0, &calibrated) &&
+              std::memcmp(&calibrated, &previous, sizeof(calibrated)) == 0);
+    calibrated = previous;
+    const knhv::TscQpcSample too_slow = {first.source_tsc + 2 * one, 21};
+    const knhv::TscQpcSample too_fast = {11, first.reference_ticks + one};
+    Check(state, "calibration rejects rates outside the Q32.32 domain",
+          !knhv::CalibrateTscTransform(&first, &too_slow, 4, 0, &calibrated) &&
+              !knhv::CalibrateTscTransform(&first, &too_fast, 4, 0, &calibrated) &&
+              std::memcmp(&calibrated, &previous, sizeof(calibrated)) == 0);
+}
+
 void CheckTimeCompositionContract(TestState& state) {
     knhv::TscTransform outer = MakeTransform(8);
     knhv::TscTransform inner = MakeTransform(8);
@@ -634,6 +677,7 @@ void RunEptTimeModelContract(TestState& state) {
     CheckEptHookTransactionContract(state);
     CheckEptGenerationContract(state);
     CheckTimeContract(state);
+    CheckCalibrationEndpointDrift(state);
     CheckTimeCompositionContract(state);
     CheckNestedTimeStateContract(state);
 }

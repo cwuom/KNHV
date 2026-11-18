@@ -193,16 +193,31 @@ bool CalibrateTscTransform(const TscQpcSample* first,
     u64 remainder = 0;
     const u64 scale = _udiv128(high, low, source_delta, &remainder);
     if (scale == 0) return false;
-    *transform = {};
-    transform->size = sizeof(*transform);
-    transform->version = kTimeContractVersion;
-    transform->base_tsc = first->source_tsc;
-    transform->base_virtual_tsc = first->reference_ticks;
-    transform->scale_q32_32 = scale;
-    transform->generation = generation;
-    transform->last_virtual_tsc = first->reference_ticks;
-    transform->max_drift_ticks = max_drift_ticks;
-    transform->flags = kTimeFlagMonotonicClamp;
+
+    TscTransform candidate = {};
+    candidate.size = sizeof(candidate);
+    candidate.version = kTimeContractVersion;
+    candidate.base_tsc = first->source_tsc;
+    candidate.base_virtual_tsc = first->reference_ticks;
+    candidate.scale_q32_32 = scale;
+    candidate.generation = generation;
+    candidate.last_virtual_tsc = first->reference_ticks;
+    candidate.max_drift_ticks = max_drift_ticks;
+    candidate.flags = kTimeFlagMonotonicClamp;
+
+    const auto endpoint_within_limit = [&] {
+        TimeObservation observation = {};
+        return ObserveTimeSample(&candidate, second->source_tsc,
+                                 second->reference_ticks, &observation) ==
+               TimeResultCode::Success;
+    };
+    if (!endpoint_within_limit()) {
+        // the adjacent rate can fit when rounding down loses too many ticks
+        if (remainder == 0 || scale == ~0ULL) return false;
+        ++candidate.scale_q32_32;
+        if (!endpoint_within_limit()) return false;
+    }
+    *transform = candidate;
     return true;
 }
 
