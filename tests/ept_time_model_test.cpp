@@ -221,6 +221,105 @@ void CheckEptCompositionContract(TestState& state) {
                   knhv::EptCompositionStatus::Invalid));
 }
 
+void CheckEptCompositionIsolation(TestState& state) {
+    using knhv::EptAccess;
+    using knhv::EptCompositionStatus;
+    using knhv::EptLookupStatus;
+    constexpr auto rwx = knhv::kEptPermissionKnownMask;
+    const auto l1 = MakeMapping(0x0000, 0x2000, 4, 0, rwx);
+    const auto root = MakeMapping(0x2000, 0x8000, 4, 0, rwx);
+    knhv::EptCompositionQuery query = {};
+    query.size = sizeof(query);
+    query.version = knhv::kEptCompositionContractVersion;
+    query.generation = 1U;
+    query.l2_guest_physical = 0x1234;
+    query.access = static_cast<knhv::u32>(EptAccess::Write);
+    const auto is_denied = [](const knhv::EptCompositionResult& result,
+                              EptCompositionStatus status) {
+        return result.status == static_cast<knhv::u32>(status) &&
+               result.host_physical == 0 && result.permissions == 0 &&
+               knhv::IsEptCompositionResultValid(&result);
+    };
+    const auto no_query = knhv::ResolveEptComposition(&l1, 1, &root, 1, nullptr);
+    Check(state, "EPT composition refuses a null query without a generation",
+          is_denied(no_query, EptCompositionStatus::Invalid) &&
+              no_query.generation == 0);
+    const knhv::u32 invalid_permissions[] = {
+        knhv::kEptPermissionWrite,
+        knhv::kEptPermissionWrite | knhv::kEptPermissionExecute,
+    };
+    for (const auto permissions : invalid_permissions) {
+        auto invalid_l1 = l1;
+        auto invalid_root = root;
+        invalid_l1.permissions = permissions;
+        invalid_root.permissions = permissions;
+        Check(state, "EPT rejects writable mappings with no read permission",
+              !knhv::IsEptMappingValid(&invalid_l1, 48));
+        const auto single = knhv::ResolveNestedEpt(&invalid_l1, &root,
+            query.l2_guest_physical, EptAccess::Write);
+        Check(state, "single-entry EPT lookup rejects an invalid permission mask",
+              single.status == static_cast<knhv::u32>(EptLookupStatus::Invalid) &&
+                  single.host_physical == 0 && single.permissions == 0);
+        Check(state, "EPT composition refuses malformed write access at either layer",
+              is_denied(knhv::ResolveEptComposition(&invalid_l1, 1, &root, 1, &query),
+                        EptCompositionStatus::Invalid) &&
+              is_denied(knhv::ResolveEptComposition(&l1, 1, &invalid_root, 1, &query),
+                        EptCompositionStatus::Invalid));
+        auto hit = knhv::ResolveEptComposition(&l1, 1, &root, 1, &query);
+        hit.permissions = permissions;
+        Check(state, "EPT hit validation refuses writable permissions without read",
+              !knhv::IsEptCompositionResultValid(&hit));
+    }
+
+    query.access = static_cast<knhv::u32>(EptAccess::Read);
+    knhv::EptMapping outer[2] = {root, MakeMapping(0x12000, 0x9000, 1, 0, rwx)};
+    outer[1].flags |= knhv::kEptMappingFlagHostOwned;
+    Check(state, "EPT outer backing is protected through GPA aliases",
+          is_denied(knhv::ResolveEptComposition(&l1, 1, outer, 2, &query),
+                    EptCompositionStatus::HostOwned));
+    query.l2_guest_physical = 0x0FFF;
+    const auto before = knhv::ResolveEptComposition(&l1, 1, outer, 2, &query);
+    query.l2_guest_physical = 0x2000;
+    const auto after = knhv::ResolveEptComposition(&l1, 1, outer, 2, &query);
+    Check(state, "EPT alias protection is bounded to the protected backing range",
+          before.status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
+              before.host_physical == 0x8FFF &&
+              after.status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
+              after.host_physical == 0xA000);
+
+    query.l2_guest_physical = 0x1234;
+    knhv::EptMapping inner[2] = {l1, MakeMapping(0x10000, 0x3000, 1, 0, rwx)};
+    inner[1].flags |= knhv::kEptMappingFlagHostOwned;
+    Check(state, "EPT intermediate protected backing is denied through aliases",
+          is_denied(knhv::ResolveEptComposition(inner, 2, &root, 1, &query),
+                    EptCompositionStatus::HostOwned));
+    outer[1].flags &= ~knhv::kEptMappingFlagHostOwned;
+    inner[1].flags &= ~knhv::kEptMappingFlagHostOwned;
+    const auto shared = knhv::ResolveEptComposition(inner, 2, outer, 2, &query);
+    Check(state, "EPT preserves sharing when both aliases are guest-accessible",
+          shared.status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
+              shared.host_physical == 0x9234);
+
+    const auto large_l1 = MakeMapping(0, 0x200000, 1, 1, rwx);
+    knhv::EptMapping large_root[2] = {
+        MakeMapping(0x200000, 0x400000, 1, 1, rwx),
+        MakeMapping(0x800000, 0x401000, 1, 0, rwx),
+    };
+    large_root[1].flags |= knhv::kEptMappingFlagHostOwned;
+    Check(state, "EPT large-page alias cannot expose a protected subpage",
+          is_denied(knhv::ResolveEptComposition(&large_l1, 1, large_root, 2, &query),
+                    EptCompositionStatus::HostOwned));
+    query.l2_guest_physical = 0x2000;
+    const auto large_hit =
+        knhv::ResolveEptComposition(&large_l1, 1, large_root, 2, &query);
+    const auto large_flags = knhv::kEptCompositionResultL1LargePage |
+                             knhv::kEptCompositionResultRootLargePage;
+    Check(state, "EPT large-page inputs still resolve an adjacent allowed address",
+          large_hit.status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
+              large_hit.host_physical == 0x402000 &&
+              (large_hit.flags & large_flags) == large_flags);
+}
+
 void CheckEptHookContract(TestState& state) {
     knhv::EptHookLease lease = {};
     lease.size = sizeof(lease);
@@ -524,6 +623,7 @@ void RunEptTimeModelContract(TestState& state) {
     CheckEptPointerContract(state);
     CheckEptMappingContract(state);
     CheckEptCompositionContract(state);
+    CheckEptCompositionIsolation(state);
     CheckEptHookContract(state);
     CheckEptHookTransactionContract(state);
     CheckEptGenerationContract(state);

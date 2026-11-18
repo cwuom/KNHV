@@ -25,6 +25,13 @@ bool AddOverflow(u64 left, u64 right, u64* result) {
     return false;
 }
 
+bool IsEptPermissionMaskValid(u32 permissions) {
+    return permissions != 0 &&
+           (permissions & ~kEptPermissionKnownMask) == 0 &&
+           ((permissions & kEptPermissionWrite) == 0 ||
+            (permissions & kEptPermissionRead) != 0);
+}
+
 bool MappingSpan(const EptMapping* mapping, u64* page_size,
                  u64* span_bytes) {
     if (mapping == nullptr || page_size == nullptr || span_bytes == nullptr ||
@@ -106,6 +113,24 @@ const EptMapping* FindMapping(const EptMapping* mappings, u32 count,
         }
     }
     return nullptr;
+}
+
+bool IsProtectedTargetAddress(const EptMapping* mappings, u32 count,
+                              u64 target_address) {
+    for (u32 index = 0; index < count; ++index) {
+        const auto& mapping = mappings[index];
+        if ((mapping.flags & kEptMappingFlagHostOwned) == 0 ||
+            target_address < mapping.host_physical) {
+            continue;
+        }
+        u64 page_size = 0;
+        u64 span = 0;
+        if (!MappingSpan(&mapping, &page_size, &span) ||
+            target_address - mapping.host_physical < span) {
+            return true;
+        }
+    }
+    return false;
 }
 
 EptCompositionResult MakeCompositionResult(EptCompositionStatus status,
@@ -229,8 +254,7 @@ bool IsEptMappingValid(const EptMapping* mapping, u32 max_physical_bits) {
                               sizeof(EptMapping)) ||
         (mapping->flags & ~kEptMappingKnownFlagMask) != 0 ||
         (mapping->flags & kEptMappingFlagPresent) == 0 ||
-        (mapping->permissions & ~kEptPermissionKnownMask) != 0 ||
-        mapping->permissions == 0 ||
+        !IsEptPermissionMaskValid(mapping->permissions) ||
         (mapping->memory_type != kEptMemoryTypeUc &&
          mapping->memory_type != kEptMemoryTypeWb) ||
         mapping->generation == 0) {
@@ -362,7 +386,6 @@ bool IsEptCompositionResultValid(const EptCompositionResult* result) {
         result->size < sizeof(EptCompositionResult) ||
         result->size > kEptMaxStructSize ||
         result->status > static_cast<u32>(EptCompositionStatus::Ambiguous) ||
-        (result->permissions & ~kEptPermissionKnownMask) != 0 ||
         (result->flags & ~kEptCompositionResultKnownFlagMask) != 0 ||
         result->reserved[0] != 0 || result->reserved[1] != 0) {
         return false;
@@ -377,7 +400,7 @@ bool IsEptCompositionResultValid(const EptCompositionResult* result) {
         return result->permissions == 0 && result->memory_type == 0 &&
                result->host_physical == 0 && result->flags == 0;
     }
-    return result->permissions != 0 &&
+    return IsEptPermissionMaskValid(result->permissions) &&
            (result->memory_type == kEptMemoryTypeUc ||
             result->memory_type == kEptMemoryTypeWb) &&
            IsPhysicalAddress(result->host_physical,
@@ -388,15 +411,14 @@ EptCompositionResult ResolveEptComposition(
     const EptMapping* l1_mappings, u32 l1_count,
     const EptMapping* root_mappings, u32 root_count,
     const EptCompositionQuery* query) {
-    const u64 generation = query == nullptr ? 0 : query->generation;
     EptCompositionResult result =
-        MakeCompositionResult(EptCompositionStatus::Invalid, generation);
-    if (!IsEptCompositionQueryValid(query) ||
+        MakeCompositionResult(EptCompositionStatus::Invalid, 0);
+    if (query == nullptr || !IsEptCompositionQueryValid(query) ||
         !IsMappingTableShapeValid(l1_mappings, l1_count) ||
         !IsMappingTableShapeValid(root_mappings, root_count)) {
-        result.generation = 0;
         return result;
     }
+    result.generation = query->generation;
     if (HasMappingOverlap(l1_mappings, l1_count) ||
         HasMappingOverlap(root_mappings, root_count)) {
         result.status = static_cast<u32>(EptCompositionStatus::Ambiguous);
@@ -433,6 +455,10 @@ EptCompositionResult ResolveEptComposition(
         result.generation = 0;
         return result;
     }
+    if (IsProtectedTargetAddress(l1_mappings, l1_count, l1_guest_physical)) {
+        result.status = static_cast<u32>(EptCompositionStatus::HostOwned);
+        return result;
+    }
 
     const EptMapping* root_mapping =
         FindMapping(root_mappings, root_count, l1_guest_physical);
@@ -463,6 +489,10 @@ EptCompositionResult ResolveEptComposition(
         !IsPhysicalAddress(host_physical, kEptMaxPhysicalAddressBits)) {
         result.status = static_cast<u32>(EptCompositionStatus::Invalid);
         result.generation = 0;
+        return result;
+    }
+    if (IsProtectedTargetAddress(root_mappings, root_count, host_physical)) {
+        result.status = static_cast<u32>(EptCompositionStatus::HostOwned);
         return result;
     }
     result.status = static_cast<u32>(EptCompositionStatus::Hit);

@@ -257,6 +257,8 @@ EptLookupResult ResolveNestedEpt(const EptMapping* l1_mapping,
                                  u64 l2_guest_physical, EptAccess access);
 bool IsEptCompositionQueryValid(const EptCompositionQuery* query);
 bool IsEptCompositionResultValid(const EptCompositionResult* result);
+// use stable snapshots so protected target ranges apply to every supplied alias
+// large-page flags describe input mappings and confer no range-wide access
 EptCompositionResult ResolveEptComposition(
     const EptMapping* l1_mappings, u32 l1_count,
     const EptMapping* root_mappings, u32 root_count,

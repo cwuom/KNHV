@@ -134,6 +134,16 @@ void CheckVmcs02Build(TestState& state) {
                                   knhv::EptCompositionStatus::Hit) &&
               resolution.host_physical == 0x9234 &&
               resolution.generation == policy.generation);
+    knhv::EptMapping aliased_ept01[] = {
+        ept01[0], MakeMapping(0xA000, 0x9000, policy.generation)};
+    aliased_ept01[1].flags |= knhv::kEptMappingFlagHostOwned;
+    const auto protected_alias = knhv::ResolveVmcs02Ept(
+        &binding, &capabilities, ept12, 1, aliased_ept01, 2, &query);
+    Check(state, "VMCS02 EPT binding preserves ownership through backing aliases",
+          protected_alias.status == static_cast<std::uint32_t>(
+                                        knhv::EptCompositionStatus::HostOwned) &&
+              protected_alias.host_physical == 0 &&
+              protected_alias.permissions == 0);
     query.generation++;
     Check(state, "VMCS02 EPT binding rejects a stale composition query",
           knhv::ResolveVmcs02Ept(&binding, &capabilities, ept12, 1, ept01, 1,
