@@ -521,6 +521,39 @@ bool CheckGuestOperandSequence(HANDLE device, knhv::u64& request_id,
            checks.page_end_preserved;
 }
 
+bool CheckSoftwareEventLengthRejected(HANDLE device, knhv::u64& request_id,
+                                      const knhv::HvSessionKey& session,
+                                      ProbeState* state) {
+    constexpr knhv::u64 software_event = (1ULL << 31U) | (4ULL << 8U) | 0x80ULL;
+    const VmcsFieldValue fields[] = {
+        {"VMWRITE software entry event", knhv::kVmcsFieldVmentryIntrInfo,
+         software_event},
+        {"VMWRITE invalid software event length",
+         knhv::kVmcsFieldVmentryInstructionLength, 16U},
+    };
+    for (const auto& field : fields) {
+        if (!WriteVmcsField(device, &request_id, session, field, state)) return false;
+    }
+    const auto instruction = MakeInstruction(knhv::VmxOpcode::Vmlaunch);
+    knhv::NestedResult result = {};
+    if (!SendInstruction(device, request_id++, session, instruction, &result)) {
+        return false;
+    }
+    const bool rejected = result.status == knhv::HvStatus::VmfailValid &&
+                          result.action == knhv::NestedAction::ResumeL1 &&
+                          result.instruction_error == 7U;
+    Check(state, "VMLAUNCH rejects software event length 16 with error 7", rejected);
+    if (!rejected) {
+        std::printf("      status=%u action=%u error=%u\n",
+                    static_cast<unsigned>(result.status),
+                    static_cast<unsigned>(result.action), result.instruction_error);
+        return false;
+    }
+    return WriteVmcsField(device, &request_id, session,
+        {"VMWRITE clear software entry event", knhv::kVmcsFieldVmentryIntrInfo, 0},
+        state);
+}
+
 bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
                        const knhv::HvSessionKey& session, ProbeState* state,
                        bool exit_v2) {
@@ -579,6 +612,9 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
         if (!WriteVmcsField(device, request_id, session, write, state)) {
             return false;
         }
+    }
+    if (!CheckSoftwareEventLengthRejected(device, *request_id, session, state)) {
+        return false;
     }
 
     instruction = MakeInstruction(knhv::VmxOpcode::Vmlaunch);

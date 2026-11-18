@@ -263,6 +263,71 @@ void CheckUnimplementedMsrTransfer(TestState& state) {
               fixture.ReadField(knhv::kVmcsFieldInstructionError).value == 12);
 }
 
+void CheckEntryInjectionFields(TestState& state) {
+    constexpr auto valid = 1U << 31U;
+    constexpr auto deliver_error = 1U << 11U;
+    constexpr auto nested_exception = 1U << 13U;
+    constexpr auto monitor_trap = 1U << 27U;
+    constexpr auto page_fault = valid | 0x30EU;
+    constexpr auto software_interrupt = valid | 0x480U;
+    struct InjectionCase {
+        const char* name;
+        knhv::u32 info;
+        knhv::u32 error_code;
+        knhv::u32 length;
+        bool mtf_supported;
+        bool accepted;
+    };
+    const InjectionCase cases[] = {
+        {"an invalid event ignores its unused fields", 0x7FFFFFFFU, ~0U, ~0U, false, true},
+        {"external interrupts ignore unused error and length fields", valid | 0x40U,
+         ~0U, ~0U, false, true},
+        {"external interrupts cannot deliver an error code", valid | deliver_error | 0x40U,
+         0, 0, false, false},
+        {"an injected page fault requires an error code", page_fault, 0, 0, false, false},
+        {"an injected page fault carries a 16-bit error code", page_fault | deliver_error,
+         0xFFFF, 0, false, true},
+        {"an injected error code must fit in 16 bits", page_fault | deliver_error,
+         0x10000, 0, false, false},
+        {"an injected undefined instruction has no error code", valid | 0x306U | deliver_error,
+         0, 0, false, false},
+        {"the legacy profile has no nested-exception bit", page_fault | deliver_error | nested_exception,
+         0, 0, false, false},
+        {"software interrupts require a nonzero length", software_interrupt, 0, 0, false, false},
+        {"software interrupts allow a one-byte length", software_interrupt, 0, 1, false, true},
+        {"software interrupts allow a 15-byte length", software_interrupt, 0, 15, false, true},
+        {"software interrupts reject a 16-byte length", software_interrupt, 0, 16, false, false},
+        {"privileged software exceptions also require length", valid | 0x501U, 0, 0, false, false},
+        {"software exceptions allow an explicit instruction length", valid | 0x603U, 0, 1, false, true},
+        {"MTF injection requires support for the MTF control", valid | 0x700U, 0, 0, false, false},
+        {"MTF injection allows vector zero when supported", valid | 0x700U, 0, 0, true, true},
+        {"the legacy profile rejects FRED event vectors", valid | 0x701U, 0, 1, true, false},
+    };
+    for (const auto& test : cases) {
+        NestedFixture fixture;
+        if (test.mtf_supported) fixture.cpu.capabilities.primary_allowed1 |= monitor_trap;
+        const bool ready = fixture.Start() && fixture.EntryState() &&
+            fixture.WriteField(knhv::kVmcsFieldGuestRflags, 0x202).status == knhv::HvStatus::Success &&
+            fixture.WriteField(knhv::kVmcsFieldVmentryIntrInfo, test.info).status == knhv::HvStatus::Success &&
+            fixture.WriteField(knhv::kVmcsFieldVmentryExceptionErrorCode, test.error_code).status ==
+                knhv::HvStatus::Success &&
+            fixture.WriteField(knhv::kVmcsFieldVmentryInstructionLength, test.length).status ==
+                knhv::HvStatus::Success;
+        const auto result = fixture.Run(knhv::VmxOpcode::Vmlaunch);
+        const bool matched = test.accepted
+            ? result.action == knhv::NestedAction::EnterL2 && fixture.cpu.l2_running != 0
+            : result.status == knhv::HvStatus::VmfailValid && result.instruction_error == 7 &&
+                fixture.cpu.l2_running == 0 &&
+                fixture.ReadField(knhv::kVmcsFieldVmentryIntrInfo).value == test.info;
+        Check(state, test.name, ready && matched);
+        if (!test.accepted) {
+            fixture.WriteField(knhv::kVmcsFieldVmentryIntrInfo, 0);
+            Check(state, "corrected event controls permit retrying VMLAUNCH",
+                  fixture.Run(knhv::VmxOpcode::Vmlaunch).action == knhv::NestedAction::EnterL2);
+        }
+    }
+}
+
 void CheckFailedResumePreservesExitState(TestState& state) {
     NestedFixture fixture;
     const bool prepared = fixture.Start() && fixture.EntryState() &&
@@ -421,6 +486,7 @@ void RunVmxArchSemanticsContract(TestState& state) {
     CheckHighHalfFields(state);
     CheckOutsideVmxOperation(state);
     CheckUnimplementedMsrTransfer(state);
+    CheckEntryInjectionFields(state);
     CheckFailedResumePreservesExitState(state);
     CheckEptExitAddresses(state);
     CheckRejectedEptExitAddresses(state);

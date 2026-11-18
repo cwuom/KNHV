@@ -18,6 +18,9 @@ enum class EntryEventType : u64 {
     Reserved = 1,
     Nmi = 2,
     HardwareException = 3,
+    SoftwareInterrupt = 4,
+    PrivilegedSoftwareException = 5,
+    SoftwareException = 6,
     Other = 7,
 };
 
@@ -27,16 +30,47 @@ EntryEventType GetEntryEventType(u64 info) {
     return static_cast<EntryEventType>((info >> 8U) & 7U);
 }
 
+bool CheckEntryErrorCode(const NestedVcpu* vcpu, u64 info, EntryEventType type,
+                         u64 vector) {
+    // the modeled entry profile lacks unrestricted guest and IA32_VMX_BASIC[56]
+    constexpr u64 deliver_error_code = 1ULL << 11U;
+    const bool has_code = (info & deliver_error_code) != 0;
+    const bool requires_code = type == EntryEventType::HardwareException &&
+        (vector == 8U || (vector >= 10U && vector <= 14U) || vector == 17U);
+    if (has_code != requires_code) return false;
+    if (!has_code) return true;
+    u64 error_code = 0;
+    return Field(vcpu, kVmcsFieldVmentryExceptionErrorCode, &error_code) &&
+           error_code <= 0xFFFFU;
+}
+
 bool CheckEntryEventEncoding(const NestedVcpu* vcpu) {
     u64 info = 0;
     if (!Field(vcpu, kVmcsFieldVmentryIntrInfo, &info)) return false;
     if ((info & kEntryEventValid) == 0) return true;
-    constexpr u64 reserved_bits = 0x7FFFC000ULL | (1ULL << 12U);
+    // bits 12 through 30 are reserved in this profile, including nested exceptions
+    constexpr u64 reserved_bits = 0x7FFFF000ULL;
     const auto type = GetEntryEventType(info);
     const u64 vector = info & 0xFFU;
-    return (info & reserved_bits) == 0 && type != EntryEventType::Reserved &&
-           (type != EntryEventType::Nmi || vector == 2U) &&
-           (type != EntryEventType::HardwareException || vector < 32U);
+    if ((info & reserved_bits) != 0 || type == EntryEventType::Reserved ||
+        (type == EntryEventType::Nmi && vector != 2U) ||
+        (type == EntryEventType::HardwareException && vector >= 32U) ||
+        !CheckEntryErrorCode(vcpu, info, type, vector)) {
+        return false;
+    }
+    if (type == EntryEventType::Other) {
+        constexpr u32 monitor_trap = 1U << 27U;
+        return vector == 0 && (vcpu->capabilities.primary_allowed1 & monitor_trap) != 0;
+    }
+    if (type != EntryEventType::SoftwareInterrupt &&
+        type != EntryEventType::PrivilegedSoftwareException &&
+        type != EntryEventType::SoftwareException) {
+        return true;
+    }
+    // the modeled IA32_VMX_MISC profile does not allow zero-length software events
+    u64 length = 0;
+    return Field(vcpu, kVmcsFieldVmentryInstructionLength, &length) &&
+           length >= 1U && length <= 15U;
 }
 
 bool CheckControls(const NestedVcpu* vcpu) {
