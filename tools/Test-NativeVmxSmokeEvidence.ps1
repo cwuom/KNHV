@@ -449,6 +449,55 @@ function Confirm-FailedRoundIdentity([hashtable]$Logs, [hashtable]$Failure,
     return $Failure.reason
 }
 
+function Read-KdLaunchFailure([string]$Text) {
+    if ($Text -cmatch ('(?m)' + $kdPrefix + 'all-core runtime contract passed:')) { return $null }
+    $lines = $Text -split '\r?\n'
+    try { $entry = Find-KdRecord $lines 'Driver Entry.' ' contract=\S+' -AllowMissing }
+    catch { return $null }
+    if ($null -eq $entry) { return $null }
+
+    $startupFailure = $kdPrefix + $kdStartupFailure
+    $shutdown = $kdPrefix + '(?:Unloading\.\.\.|Stopped\.)(?=[ \t]|$)'
+    $stagedLaunch = $kdPrefix + 'CPU [^ \t]+ staged launch:'
+    $header = $kdPrefix + 'CPU (?<cpu>[0-9]{1,5}) staged launch:' +
+        ' status=0x(?<status>[0-9a-fA-F]{8}) state=(?<state>[0-9]{1,5})(?=[ \t]|$)'
+    $detail = '^ stage=(?<stage>[0-9]{1,5}) check=(?<check>[0-9]{1,5})' +
+        ' reject=(?<reject>[0-9]{1,5}) reject_arg0=0x(?<arg0>[0-9a-fA-F]{1,16})' +
+        ' reject_arg1=0x(?<arg1>[0-9a-fA-F]{1,16}) vmexits=(?<exits>-?[0-9]{1,10})(?=[ \t]|$)'
+    $diagnostic = $null
+    for ($i = 0; $i -lt $lines.Count; ++$i) {
+        $line = $lines[$i]
+        if ($line -cmatch $startupFailure) { return $diagnostic }
+        if ($line -cmatch $shutdown) { return $null }
+        if ($i -le $entry -or $line -cnotmatch $stagedLaunch) { continue }
+        if ($line -cnotmatch ($header + '(?<detail>.*)$')) { return $null }
+
+        $status = $Matches.status.ToUpperInvariant()
+        $state = [int]$Matches.state
+        $cpu = [int]$Matches.cpu
+        # use the launch loop's predicate because it can also log successful waits
+        if ([Convert]::ToUInt32($status, 16) -lt 0x80000000L -and $state -eq 3) { continue }
+        if ($null -ne $diagnostic -or $cpu -ge $ExpectedProcessorCount -or
+            $Matches.detail -cnotmatch $detail) { return $null }
+        $vmexits = 0
+        if (![int]::TryParse($Matches.exits, [ref]$vmexits)) { return $null }
+
+        $diagnostic = [ordered]@{
+            line = $i + 1
+            cpu = $cpu
+            status = "0x$status"
+            state = $state
+            stage = [int]$Matches.stage
+            check = [int]$Matches.check
+            reject = [int]$Matches.reject
+            reject_arg0 = '0x' + $Matches.arg0.ToUpperInvariant()
+            reject_arg1 = '0x' + $Matches.arg1.ToUpperInvariant()
+            vmexits = $vmexits
+        }
+    }
+    return $null
+}
+
 function Assert-RoundServiceStates([hashtable]$Logs) {
     $states = [ordered]@{
         start = '^(?:2[ \t]+START_PENDING|4[ \t]+RUNNING)$'
@@ -486,6 +535,10 @@ function Test-SmokeRound($Round, [string]$ImagePath, [Collections.Generic.HashSe
             if ($null -ne $ExpectedPe) {
                 try { $reason = Confirm-FailedRoundIdentity $logs $failure $ImagePath $ExpectedPe }
                 catch { throw "$($failure.reason). Candidate identity unconfirmed. $($_.Exception.Message)" }
+                if ($logs.ContainsKey('kd')) {
+                    $diagnostic = Read-KdLaunchFailure $logs.kd
+                    if ($null -ne $diagnostic) { $result.launch_failure = $diagnostic }
+                }
             }
             $result.verdict = 'fail'
             throw $reason

@@ -84,7 +84,8 @@ $lmiOutput = @(
 
 function Invoke-Case([string]$Name, [int]$Expected, [scriptblock]$Change = {},
                      [switch]$ExpectGrace, [switch]$VerifyLoadedImage,
-                     [string]$ExpectedReason, [scriptblock]$ChangeCaptureJson) {
+                     [string]$ExpectedReason, [scriptblock]$ChangeCaptureJson,
+                     [scriptblock]$CheckReport) {
     $dir = Join-Path $FixtureDirectory ([Guid]::NewGuid().ToString('N'))
     [void](New-Item -ItemType Directory -Path $dir -Force)
     $fixture = @{
@@ -160,6 +161,7 @@ function Invoke-Case([string]$Name, [int]$Expected, [scriptblock]$Change = {},
             $report.rounds[0].processors -eq $processorCount -and
             $report.rounds[1].executing_stop_grace_observed -eq [bool]$ExpectGrace
     }
+    if ($matches -and $CheckReport) { $matches = [bool](& $CheckReport $report) }
     if ($matches) {
         ++$script:pass
         Write-Host "PASS  $Name"
@@ -508,6 +510,68 @@ Invoke-Case 'a startup error after the terminal record cannot bind to the old en
         '[KNHV] Failed to start: 0xC0000001'
     ) -join $nl } })
 } -VerifyLoadedImage -ExpectedReason '*WinDbg records a driver failure*shutdown boundary*'
+
+$launchEntry = '10: kd> g [KNHV] Driver Entry. contract=KNHV-FIXTURE'
+$launchFailure = '[KNHV] Failed to start: 0xC0000001'
+$launchDetail = '[KNHV] CPU 24 staged launch: status=0xC0000001 state=5 stage=1 check=4 reject=0 reject_arg0=0x0 reject_arg1=0x0 vmexits=0'
+$noLaunchFailure = { param($report) $null -eq $report.rounds[0].PSObject.Properties['launch_failure'] }
+
+Invoke-Case 'startup diagnostics use the failing CPU and accept a clipped optional tail' 1 {
+    param($f)
+    $success = '[KNHV] CPU 23 staged launch: status=0x40000000 state=3 stage=3 check=4 reject=0 reject_arg0=0x0 reject_arg1=0x0 vmexits=5'
+    $f.rounds = @(@{ id = '01'; exit_codes = @{}; logs = @{
+        kd = @($launchEntry, $success, $launchDetail, $launchFailure) -join $nl
+    } })
+} -VerifyLoadedImage -CheckReport {
+    param($report)
+    if ($null -eq $report.rounds[0].PSObject.Properties['launch_failure']) { return $false }
+    $record = $report.rounds[0].launch_failure
+    $record.line -eq 3 -and $record.cpu -eq 24 -and $record.status -ceq '0xC0000001' -and
+        $record.state -eq 5 -and $record.stage -eq 1 -and $record.check -eq 4 -and
+        $record.reject -eq 0 -and $record.reject_arg0 -ceq '0x0' -and
+        $record.reject_arg1 -ceq '0x0' -and $record.vmexits -eq 0
+}
+Invoke-Case 'a successful wait with a non-launched state retains full-width rejection arguments' 1 {
+    param($f)
+    $detail = '[KNHV] CPU 24 staged launch: status=0x00000000 state=5 stage=1 check=5 reject=13 reject_arg0=0xffffffffffffffff reject_arg1=0x440 vmexits=0 raw_reason=0x0'
+    $f.rounds = @(@{ id = '01'; exit_codes = @{}; logs = @{
+        kd = @($launchEntry, $detail, $launchFailure) -join $nl
+    } })
+} -VerifyLoadedImage -CheckReport {
+    param($report)
+    if ($null -eq $report.rounds[0].PSObject.Properties['launch_failure']) { return $false }
+    $record = $report.rounds[0].launch_failure
+    $record.status -ceq '0x00000000' -and $record.state -eq 5 -and $record.check -eq 5 -and
+        $record.reject -eq 13 -and $record.reject_arg0 -ceq '0xFFFFFFFFFFFFFFFF' -and
+        $record.reject_arg1 -ceq '0x440'
+}
+Invoke-Case 'multiple failing CPU records preserve the failure verdict without a diagnostic' 1 {
+    param($f)
+    $f.rounds = @(@{ id = '01'; exit_codes = @{}; logs = @{
+        kd = @($launchEntry, $launchDetail, $launchDetail.Replace('CPU 24', 'CPU 25'),
+            $launchFailure) -join $nl
+    } })
+} -VerifyLoadedImage -CheckReport $noLaunchFailure
+Invoke-Case 'a failing CPU record needs all the stable fields' 1 {
+    param($f)
+    $f.rounds = @(@{ id = '01'; exit_codes = @{}; logs = @{
+        kd = @($launchEntry, $launchDetail.Replace(' vmexits=0', ''), $launchFailure) -join $nl
+    } })
+} -VerifyLoadedImage -CheckReport $noLaunchFailure
+Invoke-Case 'CPU details outside the failed startup window are ignored' 1 {
+    param($f)
+    $f.rounds = @(@{ id = '01'; exit_codes = @{}; logs = @{
+        kd = @($launchDetail, $launchEntry, $launchFailure, $launchDetail) -join $nl
+    } })
+} -VerifyLoadedImage -CheckReport $noLaunchFailure
+Invoke-Case 'an independently reported SCM failure cannot attach tampered CPU details' 1 {
+    param($f)
+    $f.rounds = @(@{ id = '01'; exit_codes = @{ start = 5 }; logs = @{
+        start = '[SC] StartService FAILED 5:'
+        kd = @($launchEntry, $launchDetail, $launchFailure) -join $nl
+    } })
+    $f.tamper = 'windbg-01.txt'
+} -VerifyLoadedImage -ExpectedReason '*start command failed*' -CheckReport $noLaunchFailure
 
 Invoke-Case 'conflicting driver identities cannot be overwritten in the capture' 2 -ChangeCaptureJson {
     param($json)

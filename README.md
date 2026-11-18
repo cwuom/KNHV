@@ -417,6 +417,12 @@ COFF 时间戳和 PE 校验和。严格模式也用同轮加载记录确认启�
 SYS 的 SHA-256 来自归档文件，驻留证据覆盖上述头字段。
 [WinDbg 内核输出示例](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/ndis-extensions--ndiskd-dll-)
 
+严格模式的失败轮次可能包含 `rounds[].launch_failure`。该字段来自哈希已核对的
+KD 日志，要求唯一的 `Driver Entry.` 与明确的启动失败记录之间存在一条完整的失败
+CPU 记录。`line` 从原日志第 1 行起计数，`status`、`reject_arg0` 和 `reject_arg1`
+保留为十六进制字符串。`reject=0` 表示驱动当时未记录具体拒绝原因。记录缺失、截断
+或不唯一时，报告省略此字段并保留原有失败结论。
+
 ### 📊 Nested performance comparisons from target data
 
 `Compare-NestedPerformance.ps1` evaluates N1 against the applicable B0 and B1
