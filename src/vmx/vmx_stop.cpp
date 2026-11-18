@@ -305,11 +305,6 @@ bool IsTargetWorkTerminal(LONG state) {
            state == TargetWorkCancelled;
 }
 
-bool IsVcpuStopTerminal(long state) {
-    return state == VcpuStopped || state == VcpuFailed ||
-           state == VcpuUninitialized;
-}
-
 VOID TargetCpuWorker(PVOID Context) {
     auto* work = static_cast<TargetCpuWork*>(Context);
     if (!work) {
@@ -437,9 +432,7 @@ VOID TargetCpuWorker(PVOID Context) {
             }
         } else if (operation == TargetOperationStop) {
             StopHvCallback(static_cast<ULONG_PTR>(work->Generation));
-            const long stoppedState = InterlockedCompareExchange(
-                &g_VcpuData[work->ProcessorIndex].State, 0, 0);
-            result = IsVcpuStopTerminal(stoppedState)
+            result = IsNativeProcessorReleased(g_VcpuData[work->ProcessorIndex])
                          ? STATUS_SUCCESS
                          : STATUS_UNSUCCESSFUL;
         }
@@ -799,13 +792,13 @@ NTSTATUS StopTargetProcessorWithRetries(u32 processorIndex,
 
     LARGE_INTEGER retryDelay{};
     retryDelay.QuadPart = kStopRetryDelay100ns;
+    auto* vcpu = &g_VcpuData[processorIndex];
 
     for (u32 attempt = 1; attempt <= kStopRetryLimit; ++attempt) {
-        const long state = InterlockedCompareExchange(
-            &g_VcpuData[processorIndex].State, 0, 0);
-        if (IsVcpuStopTerminal(state)) {
+        if (IsNativeProcessorReleased(*vcpu)) {
             return STATUS_SUCCESS;
         }
+        const long state = InterlockedCompareExchange(&vcpu->State, 0, 0);
         if (state != VcpuLaunched && state != VcpuVmxOn) {
             return STATUS_INVALID_DEVICE_STATE;
         }
@@ -822,7 +815,6 @@ NTSTATUS StopTargetProcessorWithRetries(u32 processorIndex,
             return status;
         }
 
-        VcpuContext* vcpu = &g_VcpuData[processorIndex];
         const long retryState =
             InterlockedCompareExchange(&vcpu->State, 0, 0);
         const long retryStage =

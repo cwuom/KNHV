@@ -614,18 +614,33 @@ void CheckTeardownContract(const fs::path& root, TestState& state) {
               "kTargetCancelGrace100ns", "&grace", "LaunchDpcTimeoutDisposition::Completed",
               "DrainTargetLaunchDpc(*work)", "return STATUS_IO_TIMEOUT;",
               "*unresolved = true;"}));
-    Check(state, "resource reclamation requires native stop completion proof",
+    Check(state, "normal worker completion and retry require native release evidence",
+          ContainsInOrder(stop, {"operation == TargetOperationStop",
+              "StopHvCallback(", "result = IsNativeProcessorReleased(g_VcpuData[work->ProcessorIndex])",
+              "TargetWorkSucceeded"}) &&
+          ContainsInOrder(stop, {"NTSTATUS StopTargetProcessorWithRetries",
+              "IsNativeProcessorReleased(*vcpu)", "return STATUS_SUCCESS;", "QueueTargetOperation"}) &&
+          !Contains(stop, "IsVcpuStopTerminal("));
+    Check(state, "final native coordinator is selected after draining work and confirming release",
+          ContainsInOrder(lifecycle, {"const long reservedState",
+              "if (!unresolved && !stopFailed && !HasUnresolvedTargetWork()",
+              "i != reservedProcessor", "IsNativeProcessorReleased(g_VcpuData[i])",
+              "BindCoordinatorToProcessor(nativeProcessor", "StopTargetProcessorWithRetries(reservedProcessor"}));
+    Check(state, "resource reclamation requires native release evidence for every CPU",
           ContainsInOrder(lifecycle, {"bool HasUnresolvedVcpu()",
-              "state == VcpuStopped", "!IsNativeProcessorStopConfirmed(vcpu)",
+              "!IsNativeProcessorReleased(g_VcpuData[i])",
               "return true;", "void StopHypervisorInternal",
-              "HasUnresolvedVcpu()", "MmFreeContiguousMemory"}));
+              "HasUnresolvedVcpu()", "HasUnresolvedTargetWork()", "MmFreeContiguousMemory"}));
     Check(state, "unresolved work enters quarantine",
           ContainsInOrder(lifecycle, {"HasUnresolvedTargetWork()",
                                        "PinImageForParkedCpu()",
                                        "kHvLifecycleQuarantined"}));
-    Check(state, "resource reclamation follows VMCS ownership checks",
-          Contains(lifecycle, "HasUnclearedVmcs()") &&
-              ContainsInOrder(lifecycle, {"HasUnclearedVmcs()", "MmFreeContiguousMemory"}));
+    Check(state, "native release preserves rollback routes and checks VMCS ownership",
+          ContainsInOrder(teardown, {"bool IsNativeProcessorReleased",
+              "state == VcpuStopped", "return IsNativeProcessorStopConfirmed(vcpu)",
+              "state == VcpuUninitialized && stage == LaunchStageNone", "state == VcpuFailed",
+              "stage == LaunchStageEntry", "stage == LaunchStageVmxOn", "stage == LaunchStageAbort",
+              "IsNativeLaunchReleaseConfirmed", "TeardownRequest", "VmcsCurrentStateNone"}));
     Check(state, "native teardown validates the descriptor contract",
           Contains(teardown, "UpdateNativeTeardownContract") &&
               Contains(teardown, "IsNativeTeardownSegmentValid"));

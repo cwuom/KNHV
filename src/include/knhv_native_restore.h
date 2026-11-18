@@ -40,6 +40,18 @@ constexpr bool IsNativeStopCompletionConfirmed(const NativeStopCompletion& compl
            completion.Quiesced && completion.RequestConsumed && completion.VmcsCleared;
 }
 
+struct NativeLaunchRelease {
+    bool NeverStarted;
+    bool FailedInReleaseStage;
+    bool RequestConsumed;
+    bool VmcsCleared;
+};
+
+constexpr bool IsNativeLaunchReleaseConfirmed(const NativeLaunchRelease& release) {
+    return release.NeverStarted != release.FailedInReleaseStage &&
+           release.RequestConsumed && release.VmcsCleared;
+}
+
 enum class LaunchDpcTimeoutDisposition { Cancelled, Completed, Unresolved };
 
 template <typename CancelQueued, typename WaitForCompletion>

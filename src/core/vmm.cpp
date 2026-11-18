@@ -958,57 +958,10 @@ bool HasParkedVcpu() {
     return false;
 }
 
-bool HasLiveVcpu() {
-    if (!g_VcpuData) return false;
-    for (u32 i = 0; i < g_ProcessorCount; ++i) {
-        const long state =
-            InterlockedCompareExchange(&g_VcpuData[i].State, 0, 0);
-        if (state == VcpuLaunched || state == VcpuVmxOn ||
-            state == VcpuStarting || state == VcpuTearingDown ||
-            state == VcpuParked) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// A failed launch can still leave VMX active when control returned through an
-// exception or an unexpected assembly path. Treat every non-terminal state as
-// live so teardown never frees a VMCS or host stack that hardware may use.
 bool HasUnresolvedVcpu() {
     if (!g_VcpuData) return false;
     for (u32 i = 0; i < g_ProcessorCount; ++i) {
-        auto& vcpu = g_VcpuData[i];
-        const long state =
-            InterlockedCompareExchange(&vcpu.State, 0, 0);
-        if (state == VcpuStopped) {
-            if (!IsNativeProcessorStopConfirmed(vcpu)) return true;
-            continue;
-        }
-        const long stage =
-            InterlockedCompareExchange(&vcpu.LaunchStage, 0, 0);
-        if (state == VcpuFailed && stage >= LaunchStageReady &&
-            stage < LaunchStageAbort) {
-            // A failed marker before AbortHvLaunch can still be reached while
-            // the processor remains in VMX non-root operation.
-            return true;
-        }
-        if (state != VcpuFailed && state != VcpuUninitialized) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// never reclaim a VMCS while its owner still reports hardware ownership or a
-// failed clear. A terminal lifecycle value alone is not sufficient evidence
-// that VMX root has released the current VMCS
-bool HasUnclearedVmcs() {
-    if (!g_VcpuData) return false;
-    for (u32 i = 0; i < g_ProcessorCount; ++i) {
-        const long vmcsState = InterlockedCompareExchange(
-            &g_VcpuData[i].VmcsCurrent, 0, 0);
-        if (vmcsState != VmcsCurrentStateNone) return true;
+        if (!IsNativeProcessorReleased(g_VcpuData[i])) return true;
     }
     return false;
 }
@@ -1094,14 +1047,12 @@ void StopHypervisorInternal(bool startRollback) {
 
     const long reservedState = InterlockedCompareExchange(
         &g_VcpuData[reservedProcessor].State, 0, 0);
-    if (!unresolved && !stopFailed &&
+    if (!unresolved && !stopFailed && !HasUnresolvedTargetWork() &&
         (reservedState == VcpuLaunched || reservedState == VcpuVmxOn)) {
         u32 nativeProcessor = MAXULONG;
         for (u32 i = 0; i < g_ProcessorCount; ++i) {
-            const long candidateState =
-                InterlockedCompareExchange(&g_VcpuData[i].State, 0, 0);
             if (i != reservedProcessor &&
-                IsVcpuStopTerminal(candidateState)) {
+                IsNativeProcessorReleased(g_VcpuData[i])) {
                 nativeProcessor = i;
                 break;
             }
@@ -1124,8 +1075,7 @@ void StopHypervisorInternal(bool startRollback) {
         KeRevertToUserGroupAffinityThread(&coordinatorAffinity);
     }
 
-    if (unresolved || stopFailed || HasParkedVcpu() || HasLiveVcpu() ||
-        HasUnresolvedVcpu() || HasUnclearedVmcs() ||
+    if (unresolved || stopFailed || HasUnresolvedVcpu() ||
         HasUnresolvedTargetWork()) {
         PinImageForParkedCpu();
         InterlockedExchange(&g_HvLifecycle, kHvLifecycleQuarantined);

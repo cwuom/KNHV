@@ -356,6 +356,22 @@ bool IsNativeProcessorStopConfirmed(VcpuContext& vcpu) {
     });
 }
 
+bool IsNativeProcessorReleased(VcpuContext& vcpu) {
+    const long state = InterlockedCompareExchange(&vcpu.State, 0, 0);
+    if (state == VcpuStopped) return IsNativeProcessorStopConfirmed(vcpu);
+
+    const long stage = InterlockedCompareExchange(&vcpu.LaunchStage, 0, 0);
+    const bool neverStarted = state == VcpuUninitialized && stage == LaunchStageNone;
+    // these launch paths publish Failed after the local cleanup has returned
+    const bool failedInReleaseStage = state == VcpuFailed &&
+        (stage == LaunchStageEntry || stage == LaunchStageVmxOn || stage == LaunchStageAbort);
+    return knhv::IsNativeLaunchReleaseConfirmed({
+        neverStarted, failedInReleaseStage,
+        InterlockedCompareExchange(&vcpu.TeardownRequest, 0, 0) == 0,
+        InterlockedCompareExchange(&vcpu.VmcsCurrent, 0, 0) == VmcsCurrentStateNone,
+    });
+}
+
 // Called from VMX-root fatal paths immediately before VMXOFF.  A parked CPU
 // still executes the HLT loop in this image and may be interrupted by an IPI,
 // so it cannot be reclaimed like a failed VMLAUNCH.

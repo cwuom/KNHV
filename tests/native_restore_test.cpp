@@ -27,6 +27,22 @@ void CheckNativeStopCompletion(TestState& state) {
     }
 }
 
+void CheckNativeLaunchRelease(TestState& state) {
+    using knhv::IsNativeLaunchReleaseConfirmed;
+    Check(state, "a never-started CPU with no VMX ownership is available",
+          IsNativeLaunchReleaseConfirmed({true, false, true, true}));
+    Check(state, "a completed launch rollback with no VMX ownership is available",
+          IsNativeLaunchReleaseConfirmed({false, true, true, true}));
+    Check(state, "an unproven launch state cannot be a native coordinator",
+          !IsNativeLaunchReleaseConfirmed({false, false, true, true}));
+    Check(state, "conflicting launch release states are rejected",
+          !IsNativeLaunchReleaseConfirmed({true, true, true, true}));
+    Check(state, "launch rollback with an active teardown request remains unresolved",
+          !IsNativeLaunchReleaseConfirmed({false, true, false, true}));
+    Check(state, "launch rollback with an uncleared VMCS remains unresolved",
+          !IsNativeLaunchReleaseConfirmed({false, true, true, false}));
+}
+
 void CheckLaunchDpcTimeout(TestState& state) {
     using knhv::LaunchDpcTimeoutDisposition;
     int rechecks = 0;
@@ -52,6 +68,7 @@ void CheckLaunchDpcTimeout(TestState& state) {
 
 void RunNativeRestoreContract(TestState& state) {
     CheckNativeStopCompletion(state);
+    CheckNativeLaunchRelease(state);
     CheckLaunchDpcTimeout(state);
     constexpr std::uint64_t data = 0x00CFF3000000FFFFULL;
     const knhv::NativeDataSegmentCache baseline{0x2B, 0, 0xFFFFFFFF, 0xC0F3};
