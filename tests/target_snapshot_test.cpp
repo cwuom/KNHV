@@ -439,6 +439,62 @@ void CheckCrossMatrixCoverage(TestState& state) {
                knhv::kTargetEvidenceFlagCapabilityComplete) == 0U);
 }
 
+void CheckNativeFirmwareCapability(TestState& state) {
+    const std::array<knhv::CpuMatrixSample, 2> cpu_samples = {
+        MakeCpuSample(0U), MakeCpuSample(1U)};
+    using Status = knhv::TargetEvidenceSnapshotStatus;
+    constexpr knhv::u64 restricted_controls[] = {
+        0U, knhv::kVmxFeatureControlLock, knhv::kVmxFeatureControlVmxonOutsideSmx,
+    };
+
+    for (const auto control : restricted_controls) {
+        std::array<knhv::VmxCapabilitySample, 2> vmx_samples = {
+            MakeVmxSample(0U, 19U), MakeVmxSample(1U, 19U)};
+        for (auto& sample : vmx_samples) sample.feature_control = control;
+        auto snapshot = MakeNativeCapability(cpu_samples, vmx_samples);
+        Check(state, "native capability requires locked VMX outside SMX",
+              knhv::ValidateTargetEvidenceSnapshot(
+                  &snapshot, cpu_samples.data(), 2U, vmx_samples.data(), 2U) ==
+                  Status::CoverageIncomplete);
+
+        snapshot.verdict = static_cast<std::uint32_t>(knhv::TargetEvidenceVerdict::Blocked);
+        knhv::TargetEvidenceSnapshotResult result{};
+        Check(state, "blocked firmware evidence remains readable without CapabilityComplete",
+              knhv::BuildTargetEvidenceManifestFromSnapshot(
+                  &snapshot, cpu_samples.data(), 2U, vmx_samples.data(), 2U, &result) &&
+                  result.status == static_cast<std::uint32_t>(Status::Success) &&
+                  (result.manifest.flags & knhv::kTargetEvidenceFlagCapabilityComplete) == 0U);
+    }
+}
+
+void CheckNativeCapabilityVendor(TestState& state) {
+    std::array<knhv::CpuMatrixSample, 2> cpu_samples = {
+        MakeCpuSample(0U), MakeCpuSample(1U)};
+    const std::array<knhv::VmxCapabilitySample, 2> vmx_samples = {
+        MakeVmxSample(0U, 19U), MakeVmxSample(1U, 19U)};
+    for (auto& sample : cpu_samples) {
+        sample.vendor_ebx = 0x68747541U;
+        sample.vendor_ecx = 0x444D4163U;
+        sample.vendor_edx = 0x69746E65U;
+    }
+    using Status = knhv::TargetEvidenceSnapshotStatus;
+    auto snapshot = MakeNativeCapability(cpu_samples, vmx_samples);
+    Check(state, "native Intel capability requires a GenuineIntel processor matrix",
+          knhv::ValidateTargetEvidenceSnapshot(
+              &snapshot, cpu_samples.data(), 2U, vmx_samples.data(), 2U) ==
+              Status::CoverageIncomplete);
+
+    snapshot.profile = static_cast<std::uint32_t>(knhv::TargetEvidenceProfile::WhpManaged);
+    snapshot.flags &= ~knhv::kTargetEvidenceSnapshotFlagVmxMatrix;
+    snapshot.vmx_matrix = {};
+    knhv::TargetEvidenceSnapshotResult result{};
+    Check(state, "WHP capability can use a non-Intel CPU matrix without Intel VMX evidence",
+          knhv::BuildTargetEvidenceManifestFromSnapshot(
+              &snapshot, cpu_samples.data(), 2U, nullptr, 0U, &result) &&
+              result.status == static_cast<std::uint32_t>(Status::Success) &&
+              (result.manifest.flags & knhv::kTargetEvidenceFlagCapabilityComplete) != 0U);
+}
+
 void CheckReleaseAndOwnerPath(TestState& state) {
     const std::array<knhv::CpuMatrixSample, 2> cpu_samples = {
         MakeCpuSample(0U), MakeCpuSample(1U)};
@@ -697,6 +753,8 @@ void RunTargetEvidenceSnapshotContract(TestState& state) {
     CheckSyntheticPath(state);
     CheckMatrixPath(state);
     CheckCrossMatrixCoverage(state);
+    CheckNativeFirmwareCapability(state);
+    CheckNativeCapabilityVendor(state);
     CheckReleaseAndOwnerPath(state);
     CheckOwnerEvidenceAgreement(state);
     CheckNativeOwnerAgainstCpuSamples(state);

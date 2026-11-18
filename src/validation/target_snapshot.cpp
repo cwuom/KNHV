@@ -158,12 +158,20 @@ bool IsCapabilityComplete(const TargetEvidenceSnapshot& snapshot,
     }
     const auto profile = static_cast<TargetEvidenceProfile>(snapshot.profile);
     if (profile != TargetEvidenceProfile::NativeIntelL0) return true;
-    return HasFlag(snapshot, kTargetEvidenceSnapshotFlagVmxMatrix) &&
-           IsCompleteVmxMatrix(snapshot.vmx_matrix) &&
-           (snapshot.cpu_matrix.flags & kCpuMatrixSummaryAllVmx) != 0U &&
-           snapshot.cpu_matrix.sample_count == snapshot.vmx_matrix.sample_count &&
+    const auto& cpu = snapshot.cpu_matrix;
+    // the native profile uses the GenuineIntel CPUID leaf zero vendor words
+    constexpr u32 kIntelVendorEbx = 0x756E6547U;
+    constexpr u32 kIntelVendorEcx = 0x6C65746EU;
+    constexpr u32 kIntelVendorEdx = 0x49656E69U;
+    return cpu.vendor_ebx == kIntelVendorEbx && cpu.vendor_ecx == kIntelVendorEcx &&
+           cpu.vendor_edx == kIntelVendorEdx &&
+           (cpu.flags & kCpuMatrixSummaryAllVmx) != 0U &&
+           HasFlag(snapshot, kTargetEvidenceSnapshotFlagVmxMatrix) &&
+           IsVmxCapabilityMatrixUniform(&snapshot.vmx_matrix,
+                                        kVmxFeatureVmx | kVmxFeatureControlReady, 0U) &&
+           cpu.sample_count == snapshot.vmx_matrix.sample_count &&
            HaveMatchingProcessorSamples(cpu_samples, vmx_samples,
-                                        snapshot.cpu_matrix.sample_count);
+                                        cpu.sample_count);
 }
 
 u32 BuildManifestFlags(const TargetEvidenceSnapshot& snapshot,

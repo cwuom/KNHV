@@ -646,10 +646,12 @@ The target snapshot adapter is the boundary before the writer. It accepts a
 versioned snapshot plus raw per-processor CPU and VMX samples, recomputes both
 matrices and the owner decision from raw evidence, and checks the evidence
 generation before forwarding a candidate to the writer. Complete native Intel
-capabilities require CPUID VMX support, complete logical indices in the range
-`[0, processor_count)`, and matching processor groups and group-local numbers
-across both matrices. The adapter runs on the host. Privileged collection and
-hardware execution run on the target.
+capabilities require the `GenuineIntel` vendor, CPUID VMX support and
+`IA32_FEATURE_CONTROL` locked with VMX enabled outside SMX on every processor.
+They also require complete logical indices in the range `[0, processor_count)`
+and matching processor groups and group-local numbers across both matrices.
+Blocked snapshots can retain firmware evidence for diagnosis. The adapter
+runs on the host. Privileged collection and hardware execution run on the target.
 
 A native owner claim requires agreement with the attached CPU evidence. A
 hypervisor presence bit in a collected processor sample or a positive matrix
