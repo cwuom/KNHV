@@ -551,8 +551,8 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             // instead of probing an optional PT MSR during bugcheck handling.
             vcpu->LastPtCtl = localPtControl;
         }
+        InterlockedExchange(&vcpu->LaunchCheckStage, LaunchCheckXsaveLayout);
         if (g_XsavesEnabled) {
-            InterlockedExchange(&vcpu->LaunchCheckStage, LaunchCheckXsaveLayout);
             u64 localEnumeratedXss = 0;
             u32 localXsaveStateSize = 0;
             const bool localXsaveLayoutValid =
@@ -578,7 +578,9 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
                 InterlockedExchange(&vcpu->State, VcpuFailed);
                 return 0;
             }
-        } else if (localXsaveAreaSize != g_XsaveStateSize) {
+        } else if (RecordLaunchRejection(
+                       vcpu, knhv::CheckLaunchXsaveSize(localXsaveAreaSize,
+                                                       g_XsaveStateSize))) {
             InterlockedExchange(&vcpu->State, VcpuFailed);
             return 0;
         }

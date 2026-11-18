@@ -99,6 +99,14 @@ void CheckLaunchXssDiagnostics(TestState& state) {
               knhv::CheckLaunchXss(true, saved, saved, saved).Reason == LaunchRejectNone);
 }
 
+void CheckPlainXsaveDiagnostics(TestState& state) {
+    CheckPublishedRejection(state, "XSAVE rejection records observed and expected sizes",
+                             knhv::CheckLaunchXsaveSize(976, 1024),
+                             13, 976, 1024);
+    Check(state, "the XSAVE size check accepts matching sizes",
+          knhv::CheckLaunchXsaveSize(976, 976).Reason == LaunchRejectNone);
+}
+
 void CheckPublication(TestState& state) {
     DiagnosticRecord record;
     record.LaunchRejectReason = 2;
@@ -121,10 +129,18 @@ void CheckPublication(TestState& state) {
 
 }  // namespace
 
-void RunLaunchRejectionContract(TestState& state) {
+void RunLaunchRejectionContract(const fs::path& root, TestState& state) {
+    const auto launch = ReadText(root / "src/vmx/vmx_launch.cpp", state);
+    Check(state, "both XSAVE layouts enter their own diagnostic stage",
+          Contains(launch,
+              "InterlockedExchange(&vcpu->LaunchCheckStage, LaunchCheckXsaveLayout);\n"
+              "        if (g_XsavesEnabled) {") &&
+          ContainsInOrder(launch, {"CheckLaunchXsaveSize(localXsaveAreaSize,",
+              "VcpuFailed", "return 0;", "LaunchCheckVmxProfile"}));
     CheckWaitpkgDiagnostics(state);
     CheckUserCetDiagnostics(state);
     CheckPl3AndFredDiagnostics(state);
+    CheckPlainXsaveDiagnostics(state);
     CheckLaunchXssDiagnostics(state);
     CheckPublication(state);
 }

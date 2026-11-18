@@ -52,7 +52,7 @@ void RunSyntheticGuestBackingContract(TestState& state);
 void RunVmxArchSemanticsContract(TestState& state);
 void RunNativeSelectorSnapshotContract(TestState& state);
 void RunNativeRestoreContract(TestState& state);
-void RunLaunchRejectionContract(TestState& state);
+void RunLaunchRejectionContract(const fs::path& root, TestState& state);
 void RunProviderV2Contract(TestState& state);
 void RunOwnerObservationModelContract(TestState& state);
 void RunTargetEvidenceModelContract(TestState& state);

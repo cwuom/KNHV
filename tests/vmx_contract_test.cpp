@@ -48,7 +48,7 @@ int wmain(int argc, wchar_t** argv) {
     RunVmxArchSemanticsContract(state);
     RunNativeSelectorSnapshotContract(state);
     RunNativeRestoreContract(state);
-    RunLaunchRejectionContract(state);
+    RunLaunchRejectionContract(options.root, state);
     RunNestedExecutionContract(state);
     RunSyntheticReflectionContract(state);
     RunNestedExitPacketContract(state);

@@ -16,6 +16,7 @@ enum LaunchRejectReason : long {
     LaunchRejectXssMsrRead = 10,
     LaunchRejectXssChanged = 11,
     LaunchRejectXssSnapshotMismatch = 12,
+    LaunchRejectXsaveSizeMismatch = 13,
 };
 
 namespace knhv {
@@ -68,6 +69,14 @@ inline LaunchRejection CheckLaunchPl3Ssp(bool read, uint64_t value) {
 inline LaunchRejection CheckLaunchFred(uint64_t cr4) {
     if ((cr4 & kLaunchFredEnableMask) != 0) {
         return {LaunchRejectFredActive, cr4, kLaunchFredEnableMask};
+    }
+    return {};
+}
+
+inline LaunchRejection CheckLaunchXsaveSize(uint32_t observed,
+                                           uint32_t expected) {
+    if (observed != expected) {
+        return {LaunchRejectXsaveSizeMismatch, observed, expected};
     }
     return {};
 }
