@@ -213,6 +213,51 @@ Invoke-Case 'a module path must follow a loaded-module query in the same run' 2 
     param($f)
     $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace('10: kd> lmof m KNHV', '10: kd> lm m other')
 }
+Invoke-Case 'an unloaded module row cannot attest the candidate image' 2 {
+    param($f)
+    $row = 'fffff80010000000 fffff80010030000   KNHV   \??\' + $path
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        $row, @('Unloaded modules:', $row) -join $nl)
+}
+Invoke-Case 'an old unloaded mapping leaves a valid loaded row intact' 0 {
+    param($f)
+    $row = 'fffff80010000000 fffff80010030000   KNHV   \??\' + $path
+    $old = 'fffff80020000000 fffff80020030000   KNHV   C:\Older\KNHV.sys'
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        $row, @($row, 'Unloaded modules:', $old) -join $nl)
+}
+Invoke-Case 'a query cannot contain two loaded rows for the candidate' 2 {
+    param($f)
+    $row = 'fffff80010000000 fffff80010030000   KNHV   \??\' + $path
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        $row, @($row, $row) -join $nl)
+}
+Invoke-Case 'multiple queries can confirm the same loaded mapping' 0 {
+    param($f)
+    $row = 'fffff80010000000 fffff80010030000   KNHV   \??\' + $path
+    $same = $row.Replace('fffff80010000000', 'fffff800`10000000').
+        Replace('fffff80010030000', 'fffff800`10030000')
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        $row, @($row, '10: kd> lmof m KNHV', $same) -join $nl)
+}
+Invoke-Case 'matching paths do not establish identity across conflicting mappings' 2 {
+    param($f)
+    $row = 'fffff80010000000 fffff80010030000   KNHV   \??\' + $path
+    $other = 'fffff80020000000 fffff80020030000   KNHV   \??\' + $path
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        $row, @($row, '10: kd> lmof m KNHV', $other) -join $nl)
+}
+Invoke-Case 'a reversed module address range cannot identify a loaded image' 2 {
+    param($f)
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        'fffff80010000000 fffff80010030000', 'fffff80010030000 fffff80010000000')
+}
+Invoke-Case 'SCM and WinDbg cannot establish an image path with relative segments' 2 {
+    param($f)
+    $relative = 'C:\VHD Tests\candidate\..\KNHV.sys'
+    $f.config = $f.config.Replace($path, $relative)
+    foreach ($round in $f.rounds) { $round.logs.kd = $round.logs.kd.Replace($path, $relative) }
+}
 Invoke-Case 'a different start service cannot attest a successful round' 2 {
     param($f)
     $f.rounds[1].logs.start = $f.rounds[1].logs.start.Replace($service, 'OtherService')

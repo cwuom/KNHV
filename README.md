@@ -336,8 +336,9 @@ R3 探针。脚本在判定探针结果前核对服务名、驱动类型、配�
 在目标机按原生测试包步骤完成两轮启动、全核探针和停止。保留
 `service-config.txt`、两份独立的 WinDbg 日志及各轮原始命令输出。
 每轮全核启动成功后，在发起停止前把 `lmof m KNHV` 的输出写进该轮 KD。
-校验器将完整驱动路径与 SCM 的 `BINARY_PATH_NAME` 对照。命令退出码
-取自各命令结束后的 `$LASTEXITCODE`。输出采用 UTF-8 或 UTF-16LE。
+每次查询须有一条已加载的 KNHV 记录，校验器将其完整路径与 SCM 的
+`BINARY_PATH_NAME` 对照。多次查询须显示同一有效地址区间。
+命令退出码取自各命令结束后的 `$LASTEXITCODE`。输出采用 UTF-8 或 UTF-16LE。
 
 启动和停止步骤使用现有原生包。首次开始前将 `$rounds` 初始化为 `@()`。
 每轮用 `'01'` 或 `'02'` 作为 `$round`，并将 `$startExit`、`$probeExit`、

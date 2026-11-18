@@ -79,7 +79,9 @@ function ConvertTo-ImagePath([string]$Text) {
     $path = $Text.Trim()
     if ($path -cmatch '^"([^"]+)"$') { $path = $Matches[1] }
     if ($path.StartsWith('\??\') -or $path.StartsWith('\\?\')) { $path = $path.Substring(4) }
-    if ($path -inotmatch '^[A-Z]:\\[^\r\n"]+\.sys$') {
+    $part = '[^<>:"/\\|?*\x00-\x1f]+'
+    if ($path -inotmatch ('\A[A-Z]:\\(?:' + $part + '\\)*' + $part + '\.sys\z') -or
+        $path -cmatch '[ .]\\') {
         throw 'an absolute driver image path is required'
     }
     return $path
@@ -132,22 +134,43 @@ function Find-KdRecord([string[]]$Lines, [string]$Marker, [string]$Suffix) {
 }
 
 function Assert-KdModule([string[]]$Lines, [int]$Start, [int]$End, [string]$ImagePath) {
-    $address = '[0-9a-f]{8,16}(?:\x60[0-9a-f]{8})?'
-    $pattern = "^[ \t]*$address[ \t]+$address[ \t]+KNHV[ \t]+(.+)$"
+    $address = '(?:[0-9a-f]{8,16}|[0-9a-f]{8}\x60[0-9a-f]{8})'
+    $pattern = "^[ \t]*($address)[ \t]+($address)[ \t]+KNHV[ \t]+(.+)$"
     $prompt = '^[ \t]*(?:[0-9]+:[ \t]*)?kd>[ \t]*'
-    $queried = $false
-    $paths = @(for ($i = $Start; $i -lt $End; ++$i) {
+    $queries = [Collections.Generic.List[object]]::new()
+    $loadedRows = $null
+    for ($i = $Start; $i -lt $End; ++$i) {
         if ($Lines[$i] -imatch $prompt) {
-            $queried = $Lines[$i] -imatch ($prompt + 'lmof[ \t]+m[ \t]+KNHV[ \t]*$')
-            continue
+            $loadedRows = $null
+            if ($Lines[$i] -imatch ($prompt + 'lmof[ \t]+m[ \t]+KNHV[ \t]*$')) {
+                $loadedRows = [Collections.Generic.List[object]]::new()
+                $queries.Add($loadedRows)
+            }
+        } elseif ($Lines[$i] -imatch '^[ \t]*Unloaded modules[ \t]*:') {
+            $loadedRows = $null
+        } elseif ($null -ne $loadedRows -and $Lines[$i] -imatch $pattern) {
+            $loadedRows.Add(@{
+                start = [Convert]::ToUInt64($Matches[1].Replace([string][char]0x60, ''), 16)
+                end = [Convert]::ToUInt64($Matches[2].Replace([string][char]0x60, ''), 16)
+                path = ConvertTo-ImagePath $Matches[3]
+            })
         }
-        if ($queried -and $Lines[$i] -imatch $pattern) { $Matches[1] }
-    })
-    if ($paths.Count -eq 0) { throw 'missing WinDbg loaded-module query output' }
-    foreach ($path in $paths) {
-        if ((ConvertTo-ImagePath $path) -ine $ImagePath) {
+    }
+    if ($queries.Count -eq 0) { throw 'missing WinDbg loaded-module query output' }
+    $mapping = $null
+    foreach ($rows in $queries) {
+        if ($rows.Count -ne 1) { throw 'expected one loaded KNHV row in each WinDbg query' }
+        $row = $rows[0]
+        if ($row.start -eq 0 -or $row.end -le $row.start) {
+            throw 'invalid WinDbg loaded module address range'
+        }
+        if (![string]::Equals($row.path, $ImagePath, [StringComparison]::OrdinalIgnoreCase)) {
             throw 'WinDbg loaded module path does not match the SCM configuration'
         }
+        if ($null -ne $mapping -and ($row.start -ne $mapping.start -or $row.end -ne $mapping.end)) {
+            throw 'WinDbg queries disagree on the loaded module address range'
+        }
+        $mapping = $row
     }
 }
 
