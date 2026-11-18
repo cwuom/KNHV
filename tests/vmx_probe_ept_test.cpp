@@ -268,11 +268,13 @@ void CheckTableReadback(TestState& state) {
         inventory, kIdentity, MakeEptp(), kPhysicalBits, kTableFrames, *image);
     auto resident = std::make_unique<knhv::VmxProbeEptImage>(*image);
     const knhv::Ept12Memory readback{resident.get(), ReadImageEntry};
+    knhv::VmxProbeVerifiedEpt verified;
     const auto verify = [&] {
-        return knhv::VerifyVmxProbeEptTableCopy(*image, kTableFrames, kPhysicalBits, readback);
+        return knhv::VerifyVmxProbeEptTableCopy(inventory, *image, kTableFrames,
+                                               kPhysicalBits, readback, &verified);
     };
     Check(state, "probe EPT readback compares the independently copied table pages",
-          prepared && verify());
+          prepared && verify() && verified.Matches(kIdentity, image->ept_pointer));
     resident->entries[3][1] ^= knhv::kEptPermissionWrite;
     Check(state, "probe EPT readback detects a changed leaf permission", !verify());
     resident->entries[3][1] = image->entries[3][1];
@@ -283,11 +285,19 @@ void CheckTableReadback(TestState& state) {
     resident->entries[3][last] = 1U;
     Check(state, "probe EPT readback checks the last entry of the last control page", !verify());
     resident->entries[3][last] = 0;
+    image->entries[3][last] = resident->entries[3][last] = resident->entries[3][3];
+    Check(state, "matching table copies cannot add a leaf beyond the registered inventory",
+          !verify() && !verified.Matches(kIdentity, image->ept_pointer));
+    image->entries[3][last] = resident->entries[3][last] = 0;
+    Check(state, "restoring the registered table entries allows a fresh verification",
+          verify() && verified.EptPointer() != 0);
     resident->frames.physical[3] = 0;
-    Check(state, "probe EPT readback rejects an unavailable control frame", !verify());
+    Check(state, "an unavailable control frame clears the preceding verification result",
+          !verify() && verified.EptPointer() == 0);
     const knhv::Ept12Memory missing{nullptr, nullptr};
     Check(state, "probe EPT readback requires a bounded reader",
-          !knhv::VerifyVmxProbeEptTableCopy(*image, kTableFrames, kPhysicalBits, missing));
+          !knhv::VerifyVmxProbeEptTableCopy(inventory, *image, kTableFrames,
+                                            kPhysicalBits, missing));
 }
 
 void CheckTableReadbackFrames(TestState& state) {
@@ -314,12 +324,16 @@ void CheckTableReadbackFrames(TestState& state) {
         }};
     const auto rejects_without_reads = [&](u32 physical_bits) {
         fixture.reads = 0;
-        return !VerifyVmxProbeEptTableCopy(*image, frames, physical_bits, readback) &&
+        return !VerifyVmxProbeEptTableCopy(inventory, *image, frames, physical_bits, readback) &&
                fixture.reads == 0;
     };
     Check(state, "EPT readback covers the full last page within the observed width",
-          prepared && VerifyVmxProbeEptTableCopy(*image, frames, width, readback) &&
+          prepared && VerifyVmxProbeEptTableCopy(inventory, *image, frames, width, readback) &&
               fixture.reads == kVmxProbeEptTableCount * kVmxProbeEptEntriesPerTable);
+    ++image->identity.logical_index;
+    Check(state, "readback rejects scratch image identity from another CPU before any read",
+          rejects_without_reads(width));
+    image->identity = kIdentity;
     const u64 original_eptp = image->ept_pointer;
     auto other_root = MakeEptp();
     other_root.root_physical = frames.physical[2];
@@ -518,6 +532,27 @@ void CheckObservedAddressWidth(TestState& state) {
 }
 
 }  // namespace
+
+knhv::VmxProbeVerifiedEpt MakeVerifiedProbeEptFixture(const knhv::VmxProbeEptIdentity& identity,
+                                                     knhv::VmxProbeEptImage& resident) {
+    auto inventory = MakeImageInventory();
+    inventory.identity = identity;
+    for (knhv::u32 index = 0; index < knhv::kVmxProbeGuestPageCount; ++index) {
+        inventory.pages[index].guest_physical -= kImageWindow;
+    }
+    auto eptp = MakeEptp();
+    eptp.generation = identity.generation;
+    auto image = std::make_unique<knhv::VmxProbeEptImage>();
+    knhv::VmxProbeVerifiedEpt verified;
+    if (knhv::BuildVmxProbeEptImage(inventory, identity, eptp, kPhysicalBits,
+                                   kTableFrames, *image)) {
+        resident = *image;
+        const knhv::Ept12Memory readback{&resident, ReadImageEntry};
+        (void)knhv::VerifyVmxProbeEptTableCopy(inventory, *image, kTableFrames,
+                                            kPhysicalBits, readback, &verified);
+    }
+    return verified;
+}
 
 void RunVmxProbeEptContract(TestState& state) {
     CheckPermissions(state);

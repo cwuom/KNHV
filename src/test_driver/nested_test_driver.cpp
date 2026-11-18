@@ -14,8 +14,8 @@ using namespace knhv;
 
 constexpr ULONG kProbeReadbackTag = 0x5250454BU;
 constexpr u32 kResidentPageCount = kVmxProbeGuestPageCount + kVmxProbeEptTableCount;
-constexpr VmxProbeEptIdentity kSelfCheckIdentity{{1, 1, 0}, 1, 0};
-constexpr VmxProbeRoundRequest kSelfCheckPayloadRequest{kSelfCheckIdentity, 1, 1, 0, 1, 1};
+constexpr HvSessionKey kSelfCheckSession{1, 1, 0};
+constexpr u64 kSelfCheckGeneration = 1;
 constexpr auto kCodePageIndex = kVmxProbeCodeGpa / kEptPageSize - 1U;
 constexpr auto kResultPageIndex = kVmxProbeResultGpa / kEptPageSize - 1U;
 
@@ -70,14 +70,13 @@ bool ReadResidentProbeEntry(void* context, u64 physical, void* destination, u32 
 
 NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
                                   const GuestAddressSpace& space,
-                                  const VmxProbeAddressSample& address, NTSTATUS& combined) {
+                                  const VmxProbeAddressSample& address,
+                                  const VmxProbeEptIdentity& identity, NTSTATUS& combined) {
     if (!IsVmxProbePhysicalWidthValid(address.physical_bits)) {
         combined = STATUS_NOT_SUPPORTED;
         return STATUS_NOT_SUPPORTED;
     }
     VmxProbePageInventory inventory = {};
-    const VmxProbeEptIdentity identity{
-        kSelfCheckIdentity.session, address.generation, address.logical_index};
     inventory.identity = identity;
     inventory.count = kResidentPageCount;
     VmxProbeEptTableFrames frames = {};
@@ -104,7 +103,8 @@ NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
     }
     ResidentEptReadback view{storage, frames};
     const Ept12Memory readback{&view, ReadResidentProbeEntry};
-    if (!VerifyVmxProbeEptTableCopy(storage.image, frames, address.physical_bits, readback)) {
+    if (!VerifyVmxProbeEptTableCopy(inventory, storage.image, frames,
+                                   address.physical_bits, readback)) {
         return STATUS_DATA_ERROR;
     }
     if (address.nx != VmxProbeNxState::Supported) {
@@ -119,16 +119,20 @@ NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
     return STATUS_SUCCESS;
 }
 
-NTSTATUS PrepareResidentProbePayload(ProbeSelftestStorage& storage, VmxProbeRoundTrip& trial) {
+NTSTATUS PrepareResidentProbePayload(ProbeSelftestStorage& storage,
+                                     const VmxProbeEptIdentity& identity, VmxProbeRoundTrip& trial) {
     auto& code = storage.payload[kCodePageIndex];
     auto& result = storage.payload[kResultPageIndex];
-    return PrepareVmxProbePayload(kSelfCheckPayloadRequest.ticket, code, result) &&
-           trial.Begin(kSelfCheckPayloadRequest, code, result)
+    // the software self-test only checks payload preparation and never requests an entry permit
+    const VmxProbeRoundRequest request{identity, 1, 1, 0, 1, 1};
+    return PrepareVmxProbePayload(request.ticket, code, result) &&
+           trial.Begin(request, code, result)
                ? STATUS_SUCCESS : STATUS_DATA_ERROR;
 }
 
 ResidentProbeSelftestResult RunResidentProbeSelftest() {
-    const auto address = CaptureVmxProbeAddressSample(kSelfCheckIdentity.generation);
+    const auto address = CaptureVmxProbeAddressSample(kSelfCheckGeneration);
+    const VmxProbeEptIdentity identity{kSelfCheckSession, address.generation, address.logical_index};
     void* pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ProbeSelftestStorage),
                                  kProbeReadbackTag);
     if (pool == nullptr) {
@@ -137,12 +141,12 @@ ResidentProbeSelftestResult RunResidentProbeSelftest() {
     }
     auto* storage = new (pool) ProbeSelftestStorage;
     VmxProbeRoundTrip trial;
-    NTSTATUS payload = PrepareResidentProbePayload(*storage, trial);
+    NTSTATUS payload = PrepareResidentProbePayload(*storage, identity, trial);
     const auto space = PrepareVmxProbeGuestTables(storage->guest_tables);
     const NTSTATUS guest = VerifyVmxProbeGuestTranslations(space, storage->guest_tables)
                                ? STATUS_SUCCESS : STATUS_DATA_ERROR;
     NTSTATUS combined = STATUS_INVALID_DEVICE_STATE;
-    const NTSTATUS ept = VerifyResidentProbeTables(*storage, space, address, combined);
+    const NTSTATUS ept = VerifyResidentProbeTables(*storage, space, address, identity, combined);
     trial.Abort();
     if (trial.TryReleasePages()) {
         ExFreePoolWithTag(pool, kProbeReadbackTag);

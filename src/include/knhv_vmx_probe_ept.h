@@ -51,6 +51,24 @@ struct VmxProbeEptImage {
     u64 entries[kVmxProbeEptTableCount][kVmxProbeEptEntriesPerTable];
 };
 
+// valid only while the owner keeps the verified tables unchanged and resident
+class VmxProbeVerifiedEpt {
+public:
+    VmxProbeVerifiedEpt() = default;
+    u64 EptPointer() const { return ept_pointer_; }
+    bool Matches(const VmxProbeEptIdentity& identity, u64 ept_pointer) const;
+
+private:
+    friend bool VerifyVmxProbeEptTableCopy(const VmxProbePageInventory& inventory,
+                                          const VmxProbeEptImage& image,
+                                          const VmxProbeEptTableFrames& registered_frames,
+                                          u32 physical_bits, const Ept12Memory& readback,
+                                          VmxProbeVerifiedEpt* verified);
+
+    VmxProbeEptIdentity identity_ = {};
+    u64 ept_pointer_ = 0;
+};
+
 // keep the private resident inventory stable until this preparation completes
 // the hardware caller must retain those page references through exit and invalidation
 bool BuildVmxProbeEptPlan(const VmxProbePageInventory& inventory,
@@ -66,10 +84,11 @@ bool BuildVmxProbeEptImage(const VmxProbePageInventory& inventory,
                            const VmxProbeEptTableFrames& frames,
                            VmxProbeEptImage& image);
 
-// registered frames are independent of the image and remain owned throughout readback
-bool VerifyVmxProbeEptTableCopy(const VmxProbeEptImage& image,
+// the inventory and frame registration are independent of the scratch image
+bool VerifyVmxProbeEptTableCopy(const VmxProbePageInventory& inventory,
+                                const VmxProbeEptImage& image,
                                 const VmxProbeEptTableFrames& registered_frames,
-                                u32 physical_bits,
-                                const Ept12Memory& readback);
+                                u32 physical_bits, const Ept12Memory& readback,
+                                VmxProbeVerifiedEpt* verified = nullptr);
 
 }  // namespace knhv

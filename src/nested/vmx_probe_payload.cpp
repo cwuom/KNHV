@@ -110,14 +110,12 @@ bool VmxProbeRoundTrip::Begin(const VmxProbeRoundRequest& request,
     return true;
 }
 
-bool VmxProbeRoundTrip::RetainForHardware(const VmxProbeHardwareBinding& binding) {
-    EptpConfig eptp{};
+bool VmxProbeRoundTrip::RetainForHardware(const VmxProbeHardwareBinding& binding,
+                                          const VmxProbeVerifiedEpt& paging) {
     if (phase_ != Phase::LaunchReady || hardware_.vmcs_id != 0 || binding.vmcs_id == 0 ||
         !MatchesProbeIdentity(binding.identity, request_.identity) ||
         binding.launch_sequence != request_.launch_sequence ||
-        !DecodeEptPointer(binding.ept_pointer, &eptp) || eptp.root_physical == 0 ||
-        eptp.walk_length != kVmxProbeEptTableCount ||
-        eptp.memory_type != kEptMemoryTypeWb || eptp.flags != 0) {
+        !paging.Matches(binding.identity, binding.ept_pointer)) {
         return false;
     }
     hardware_ = binding;

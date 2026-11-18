@@ -79,7 +79,8 @@ public:
     bool Begin(const VmxProbeRoundRequest& request, const VmxProbePayloadPage& code,
                const VmxProbePayloadPage& result);
     // retain the private pages before any operation could expose them to hardware
-    bool RetainForHardware(const VmxProbeHardwareBinding& binding);
+    bool RetainForHardware(const VmxProbeHardwareBinding& binding,
+                           const VmxProbeVerifiedEpt& paging);
     VmxProbeRoundDecision Observe(const VmxProbeRoundExit& observation);
 
     // sample time on the owner CPU and use the permit immediately in the same trial

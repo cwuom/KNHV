@@ -12,6 +12,17 @@ constexpr u32 kFourLevelGuestAddressBits = 48U;
 constexpr u32 kTableIndexBits = 9U;
 constexpr u32 kTableWindowShift = kEptPageShift + kTableIndexBits;
 constexpr u32 kLeafMemoryTypeShift = 3U;
+constexpr u32 kLeafTable = kVmxProbeEptTableCount - 1U;
+
+struct ProbeTableEntry {
+    u32 index;
+    u64 value;
+};
+
+struct ProbeTableLayout {
+    ProbeTableEntry links[kLeafTable];
+    ProbeTableEntry leaves[kVmxProbeGuestPageCount];
+};
 
 bool MatchesIdentity(const VmxProbeEptIdentity& actual,
                      const VmxProbeEptIdentity& expected) {
@@ -80,6 +91,38 @@ u32 TableIndex(u64 gpa, u32 shift) {
     return static_cast<u32>((gpa >> shift) & (kVmxProbeEptEntriesPerTable - 1U));
 }
 
+bool BuildProbeTableLayout(const VmxProbeEptPlan& plan, const VmxProbeEptTableFrames& frames,
+                           ProbeTableLayout& layout) {
+    const u64 first_gpa = plan.mappings[0].guest_physical;
+    const u64 window = first_gpa >> kTableWindowShift;
+    for (u32 index = 0; index < plan.count; ++index) {
+        if ((plan.mappings[index].guest_physical >> kTableWindowShift) != window) return false;
+    }
+    for (u32 level = 0; level < kLeafTable; ++level) {
+        const u32 shift = kEptPageShift + kTableIndexBits * (kLeafTable - level);
+        layout.links[level] = {TableIndex(first_gpa, shift),
+                               frames.physical[level + 1U] | kEptPermissionKnownMask};
+    }
+    for (u32 index = 0; index < plan.count; ++index) {
+        const auto& mapping = plan.mappings[index];
+        layout.leaves[index] = {TableIndex(mapping.guest_physical, kEptPageShift),
+                                mapping.host_physical | mapping.permissions |
+                                    (static_cast<u64>(mapping.memory_type) << kLeafMemoryTypeShift)};
+    }
+    return true;
+}
+
+u64 ExpectedTableEntry(const ProbeTableLayout& layout, u32 level, u32 index) {
+    if (level < kLeafTable) {
+        const auto& link = layout.links[level];
+        return link.index == index ? link.value : 0;
+    }
+    for (const auto& leaf : layout.leaves) {
+        if (leaf.index == index) return leaf.value;
+    }
+    return 0;
+}
+
 }  // namespace
 
 bool BuildVmxProbeEptPlan(const VmxProbePageInventory& inventory,
@@ -141,28 +184,18 @@ bool BuildVmxProbeEptImage(const VmxProbePageInventory& inventory,
 
     VmxProbeEptPlan plan = {};
     u64 encoded_eptp = 0;
+    ProbeTableLayout layout{};
     if (!BuildVmxProbeEptPlan(inventory, requested, eptp, physical_bits, plan) ||
         !HasOwnedTableFrames(inventory, destinations, plan.eptp.root_physical) ||
-        !BuildEptPointer(&plan.eptp, &encoded_eptp)) return false;
+        !BuildEptPointer(&plan.eptp, &encoded_eptp) ||
+        !BuildProbeTableLayout(plan, destinations, layout)) return false;
 
-    // one leaf table covers only one aligned window of 4 KiB mappings
-    const u64 first_gpa = plan.mappings[0].guest_physical;
-    const u64 window = first_gpa >> kTableWindowShift;
-    for (u32 index = 0; index < plan.count; ++index) {
-        if ((plan.mappings[index].guest_physical >> kTableWindowShift) != window) return false;
+    for (u32 level = 0; level < kLeafTable; ++level) {
+        const auto& link = layout.links[level];
+        image.entries[level][link.index] = link.value;
     }
-
-    constexpr u32 leaf_table = kVmxProbeEptTableCount - 1U;
-    for (u32 level = 0; level < leaf_table; ++level) {
-        const u32 shift = kEptPageShift + kTableIndexBits * (leaf_table - level);
-        image.entries[level][TableIndex(first_gpa, shift)] =
-            destinations.physical[level + 1U] | kEptPermissionKnownMask;
-    }
-    for (u32 index = 0; index < plan.count; ++index) {
-        const auto& mapping = plan.mappings[index];
-        image.entries[leaf_table][TableIndex(mapping.guest_physical, kEptPageShift)] =
-            mapping.host_physical | mapping.permissions |
-            (static_cast<u64>(mapping.memory_type) << kLeafMemoryTypeShift);
+    for (const auto& leaf : layout.leaves) {
+        image.entries[kLeafTable][leaf.index] = leaf.value;
     }
     image.identity = plan.identity;
     image.frames = destinations;
@@ -170,36 +203,48 @@ bool BuildVmxProbeEptImage(const VmxProbePageInventory& inventory,
     return true;
 }
 
-bool VerifyVmxProbeEptTableCopy(const VmxProbeEptImage& image,
+bool VmxProbeVerifiedEpt::Matches(const VmxProbeEptIdentity& identity, u64 ept_pointer) const {
+    return ept_pointer_ != 0 && ept_pointer_ == ept_pointer &&
+           MatchesIdentity(identity, identity_);
+}
+
+bool VerifyVmxProbeEptTableCopy(const VmxProbePageInventory& inventory,
+                                const VmxProbeEptImage& image,
                                 const VmxProbeEptTableFrames& registered_frames,
-                                u32 physical_bits,
-                                const Ept12Memory& readback) {
+                                u32 physical_bits, const Ept12Memory& readback,
+                                VmxProbeVerifiedEpt* verified) {
+    if (verified != nullptr) *verified = {};
     const auto frames = registered_frames;
+    const auto ept_pointer = image.ept_pointer;
     EptpConfig eptp = {};
     if (readback.read == nullptr || physical_bits < 32U ||
         physical_bits > kEptMaxPhysicalAddressBits ||
-        !DecodeEptPointer(image.ept_pointer, &eptp) || eptp.root_physical != frames.physical[0] ||
-        eptp.walk_length != kVmxProbeEptTableCount ||
-        eptp.memory_type != kEptMemoryTypeWb || eptp.flags != 0) {
+        !DecodeEptPointer(ept_pointer, &eptp)) {
         return false;
     }
+    eptp.generation = inventory.identity.generation;
+    VmxProbeEptPlan plan{};
+    ProbeTableLayout layout{};
+    if (!BuildVmxProbeEptPlan(inventory, image.identity, eptp, physical_bits, plan) ||
+        !HasOwnedTableFrames(inventory, frames, eptp.root_physical) ||
+        !BuildProbeTableLayout(plan, frames, layout)) return false;
 
-    const u64 last_frame = (1ULL << physical_bits) - kEptPageSize;
     // a failed registration must leave the readback untouched
     for (u32 level = 0; level < kVmxProbeEptTableCount; ++level) {
-        const auto frame = frames.physical[level];
-        if (frame != image.frames.physical[level] || frame == 0 || frame > last_frame ||
-            (frame & (kEptPageSize - 1U)) != 0 || ReusesTableFrame(frames, level)) {
-            return false;
-        }
+        if (frames.physical[level] != image.frames.physical[level]) return false;
     }
     for (u32 level = 0; level < kVmxProbeEptTableCount; ++level) {
         for (u32 index = 0; index < kVmxProbeEptEntriesPerTable; ++index) {
             u64 entry = 0;
             const u64 physical = frames.physical[level] + index * sizeof(entry);
             if (!readback.read(readback.context, physical, &entry, sizeof(entry)) ||
-                entry != image.entries[level][index]) return false;
+                entry != image.entries[level][index] ||
+                entry != ExpectedTableEntry(layout, level, index)) return false;
         }
+    }
+    if (verified != nullptr) {
+        verified->identity_ = plan.identity;
+        verified->ept_pointer_ = ept_pointer;
     }
     return true;
 }
