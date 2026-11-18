@@ -629,8 +629,8 @@ NTSTATUS HandleNestedInstruction(KnHvDeviceExtension* extension,
         KeReleaseSpinLock(&extension->state_lock, old_irql);
         return SetIrpResult(irp, STATUS_INVALID_HANDLE, 0);
     }
-    response.result = DispatchNestedInstruction(&session->nested_vcpu,
-                                                &instruction);
+    response.result = DispatchSyntheticInstruction(session->guest_memory,
+        session->nested_vcpu, instruction, request_id);
     KeReleaseSpinLock(&extension->state_lock, old_irql);
     *output = response;
     return SetIrpResult(irp, STATUS_SUCCESS, sizeof(*output));

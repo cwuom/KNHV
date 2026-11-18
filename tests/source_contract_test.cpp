@@ -156,6 +156,12 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
     Check(state, "isolated nested session binds its own paging backing",
           Contains(control, "BindSyntheticGuestBacking(") &&
               !Contains(control, "*guest_physical = linear;"));
+    Check(state, "isolated IOCTL observes operand failures inside its session lock",
+          ContainsInOrder(control,
+              {"const VmxInstruction instruction = input->instruction;",
+               "KeAcquireSpinLock(&extension->state_lock",
+               "DispatchSyntheticInstruction(session->guest_memory",
+               "KeReleaseSpinLock(&extension->state_lock"}));
     Check(state, "nested ABI is versioned and size checked",
           Contains(abi, "kAbiVersion") &&
               Contains(abi, "IsVersionedBufferValid") &&

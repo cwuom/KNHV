@@ -14,6 +14,7 @@ constexpr u64 kCr4Pae = 1ULL << 5;
 constexpr u64 kEferLongModeNx = (1ULL << 8) | (1ULL << 10) | (1ULL << 11);
 constexpr u64 kVmxonRegion = kNestedPageSize;
 constexpr u64 kVmcsRegion = 2ULL * kNestedPageSize;
+constexpr GuestMemoryResult kBackingFailure{GuestMemoryOutcome::L0Failure, 0, {}};
 static_assert(kDataPages <= kSyntheticEntriesPerTable);
 
 bool IsDataRange(u64 physical, u32 length) {
@@ -23,7 +24,21 @@ bool IsDataRange(u64 physical, u32 length) {
 
 GuestMemoryResult BackingFailure(GuestLinearTranslation* translation) {
     if (translation != nullptr) *translation = {};
-    return {GuestMemoryOutcome::L0Failure, 0, {}};
+    return kBackingFailure;
+}
+
+void RecordOperandFailure(SyntheticGuestBacking& backing,
+                          SyntheticFailureStage stage,
+                          NestedMemoryAccess access, u64 address,
+                          const GuestMemoryResult& result) {
+    auto& failure = backing.last_instruction_failure;
+    if (!backing.observing_instruction || failure.stage != SyntheticFailureStage::None) {
+        return;
+    }
+    failure.address = address;
+    failure.memory = result;
+    failure.stage = stage;
+    failure.access = access;
 }
 
 bool ReadTableEntry(void* context, u64 physical, void* destination, u32 length) {
@@ -41,9 +56,12 @@ bool ReadTableEntry(void* context, u64 physical, void* destination, u32 length) 
 }
 
 bool ReadData(void* context, u64 physical, void* destination, u32 length) {
-    const auto* backing = static_cast<SyntheticGuestBacking*>(context);
-    if (backing == nullptr || !backing->initialized || destination == nullptr ||
+    auto* backing = static_cast<SyntheticGuestBacking*>(context);
+    if (backing == nullptr) return false;
+    if (!backing->initialized || destination == nullptr ||
         !IsDataRange(physical, length)) {
+        RecordOperandFailure(*backing, SyntheticFailureStage::PhysicalAccess,
+                             NestedMemoryAccess::Read, physical, kBackingFailure);
         return false;
     }
     memcpy(destination, backing->data + physical, length);
@@ -52,8 +70,11 @@ bool ReadData(void* context, u64 physical, void* destination, u32 length) {
 
 bool WriteData(void* context, u64 physical, const void* source, u32 length) {
     auto* backing = static_cast<SyntheticGuestBacking*>(context);
-    if (backing == nullptr || !backing->initialized || source == nullptr ||
+    if (backing == nullptr) return false;
+    if (!backing->initialized || source == nullptr ||
         !IsDataRange(physical, length)) {
+        RecordOperandFailure(*backing, SyntheticFailureStage::PhysicalAccess,
+                             NestedMemoryAccess::Write, physical, kBackingFailure);
         return false;
     }
     memcpy(backing->data + physical, source, length);
@@ -63,7 +84,8 @@ bool WriteData(void* context, u64 physical, const void* source, u32 length) {
 bool TranslateOperand(void* context, u64 linear, u64* physical, u32 access) {
     if (context == nullptr || physical == nullptr) return false;
     GuestAccess guest_access = GuestAccess::Read;
-    switch (static_cast<NestedMemoryAccess>(access)) {
+    const auto memory_access = static_cast<NestedMemoryAccess>(access);
+    switch (memory_access) {
         case NestedMemoryAccess::Read:
             break;
         case NestedMemoryAccess::Write:
@@ -74,8 +96,11 @@ bool TranslateOperand(void* context, u64 linear, u64* physical, u32 access) {
     }
     GuestLinearTranslation translation = {};
     auto& backing = *static_cast<SyntheticGuestBacking*>(context);
-    if (WalkSyntheticGuestOperand(backing, linear, guest_access, &translation)
-            .outcome != GuestMemoryOutcome::Success) {
+    const auto result = WalkSyntheticGuestOperand(backing, linear, guest_access,
+                                                  &translation);
+    if (result.outcome != GuestMemoryOutcome::Success) {
+        RecordOperandFailure(backing, SyntheticFailureStage::Translation,
+                             memory_access, linear, result);
         return false;
     }
     *physical = translation.guest_physical;
@@ -87,6 +112,8 @@ bool TranslateOperand(void* context, u64 linear, u64* physical, u32 access) {
 void InitializeSyntheticGuestBacking(SyntheticGuestBacking& backing,
                                      u32 revision) {
     backing.initialized = false;
+    backing.observing_instruction = false;
+    backing.last_instruction_failure = {};
     memset(backing.data, 0, sizeof(backing.data));
     memset(backing.tables, 0, sizeof(backing.tables));
     for (u32 level = 1; level < kSyntheticPagingLevels; ++level) {
@@ -110,6 +137,19 @@ void InitializeSyntheticGuestBacking(SyntheticGuestBacking& backing,
 NestedMemory BindSyntheticGuestBacking(SyntheticGuestBacking& backing) {
     if (!backing.initialized) return {};
     return {&backing, TranslateOperand, ReadData, WriteData};
+}
+
+NestedResult DispatchSyntheticInstruction(SyntheticGuestBacking& backing,
+                                          NestedVcpu& vcpu,
+                                          const VmxInstruction& instruction,
+                                          u64 request_id) {
+    backing.last_instruction_failure = {};
+    backing.last_instruction_failure.request_id = request_id;
+    // keep the snapshot for KD without changing the legacy IOCTL result
+    backing.observing_instruction = true;
+    const auto result = DispatchNestedInstruction(&vcpu, &instruction);
+    backing.observing_instruction = false;
+    return result;
 }
 
 GuestMemoryResult WalkSyntheticGuestOperand(

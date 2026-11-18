@@ -174,6 +174,74 @@ void CheckSplitWrites(TestState& state, knhv::SyntheticGuestBacking& backing,
                          static_cast<knhv::u32>(guest_rip >> 32U)));
 }
 
+void CheckFailureObservation(TestState& state, knhv::SyntheticGuestBacking& backing,
+                             knhv::NestedVcpu& vcpu) {
+    using knhv::GuestMemoryOutcome;
+    using knhv::SyntheticFailureStage;
+    const auto& failure = backing.last_instruction_failure;
+    const auto& memory = vcpu.memory;
+    const auto current_vmcs = vcpu.current_vmcs_gpa;
+    knhv::VmxInstruction instruction = {};
+    instruction.version = knhv::kNestedModelVersion;
+    instruction.size = sizeof(instruction);
+    instruction.instruction_length = 3U;
+    instruction.opcode = knhv::VmxOpcode::Vmptrst;
+    instruction.destination = knhv::kNestedPageSize - sizeof(knhv::u32);
+
+    auto& leaf = backing.tables[knhv::kSyntheticPagingLevels - 1U][1];
+    const auto saved_leaf = leaf;
+    leaf = 0;
+    auto result = knhv::DispatchSyntheticInstruction(backing, vcpu, instruction, 41U);
+    Check(state, "synthetic dispatch preserves the second-page write fault",
+          result.status == knhv::HvStatus::VmfailInvalid &&
+              failure.request_id == 41U && failure.address == knhv::kNestedPageSize &&
+              failure.stage == SyntheticFailureStage::Translation &&
+              failure.access == knhv::NestedMemoryAccess::Write &&
+              failure.memory.outcome == GuestMemoryOutcome::ArchitecturalFault &&
+              failure.memory.fault.linear == failure.address &&
+              failure.memory.fault.vector == 14U &&
+              failure.memory.fault.error_code == 2U &&
+              failure.memory.fault.has_error_code &&
+              failure.memory.fault.updates_cr2);
+
+    leaf = knhv::kSyntheticGuestDataBytes | 3U;
+    result = knhv::DispatchSyntheticInstruction(backing, vcpu, instruction, 42U);
+    Check(state, "synthetic dispatch distinguishes a private translation target",
+          result.status == knhv::HvStatus::VmfailInvalid &&
+              failure.request_id == 42U && failure.address == knhv::kNestedPageSize &&
+              failure.stage == SyntheticFailureStage::Translation &&
+              failure.memory.outcome == GuestMemoryOutcome::L0Failure &&
+              !failure.memory.fault.updates_cr2 && !failure.memory.fault.has_error_code);
+    leaf = saved_leaf;
+
+    constexpr knhv::u64 unavailable_region = knhv::kSyntheticGuestDataBytes;
+    constexpr knhv::u64 operand_address = 16U;
+    const bool seeded = memory.write(memory.context, operand_address,
+                                     &unavailable_region, sizeof(unavailable_region));
+    instruction.opcode = knhv::VmxOpcode::Vmptrld;
+    instruction.linear_operand = operand_address;
+    instruction.destination = 0;
+    result = knhv::DispatchSyntheticInstruction(backing, vcpu, instruction, 43U);
+    Check(state, "synthetic dispatch distinguishes unavailable physical region",
+          seeded && result.status == knhv::HvStatus::VmfailValid &&
+              vcpu.current_vmcs_gpa == current_vmcs &&
+              failure.request_id == 43U && failure.address == unavailable_region &&
+              failure.stage == SyntheticFailureStage::PhysicalAccess &&
+              failure.access == knhv::NestedMemoryAccess::Read &&
+              failure.memory.outcome == GuestMemoryOutcome::L0Failure &&
+              !failure.memory.fault.updates_cr2 && !failure.memory.fault.has_error_code);
+
+    instruction.opcode = knhv::VmxOpcode::Vmread;
+    instruction.flags = knhv::kInstructionOperandIsRegister;
+    instruction.linear_operand = 0;
+    instruction.encoding = knhv::kVmcsFieldGuestRip;
+    result = knhv::DispatchSyntheticInstruction(backing, vcpu, instruction, 44U);
+    Check(state, "synthetic dispatch clears a previous observation on the next request",
+          result.status == knhv::HvStatus::Success &&
+              failure.request_id == 44U && failure.stage == SyntheticFailureStage::None &&
+              failure.memory.outcome == GuestMemoryOutcome::Success);
+}
+
 void CheckLegacyDispatch(TestState& state) {
     auto backing = std::make_unique<knhv::SyntheticGuestBacking>();
     auto vcpu = std::make_unique<knhv::NestedVcpu>();
@@ -227,6 +295,7 @@ void CheckLegacyDispatch(TestState& state) {
                   knhv::HvStatus::Success &&
               vcpu->current_vmcs_gpa == region_low);
     CheckSplitWrites(state, *backing, *vcpu);
+    CheckFailureObservation(state, *backing, *vcpu);
     Check(state, "synthetic VMXOFF still completes after an operand failure",
           invoke(knhv::VmxOpcode::Vmxoff).status == knhv::HvStatus::Success &&
               vcpu->vmxon_active == 0);
