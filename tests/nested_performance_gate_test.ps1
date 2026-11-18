@@ -171,10 +171,10 @@ function Write-ClockEvidence($Rows, [scriptblock]$Change, [switch]$PerRun,
 
 function Invoke-ClockCase([scriptblock]$ChangeClock = {}, [scriptblock]$ChangeRun = {},
                           [switch]$Unstructured, [switch]$ClockPerRun,
-                          [scriptblock]$ChangeClockJson) {
-    $clockPlan = New-Plan
+                          [scriptblock]$ChangeClockJson, [int]$Pairs = 1) {
+    $clockPlan = New-Plan $Pairs
     $clockPlan.clock_policy = @{ reference_id = 'control-clock'; maximum_error_ppm = 1000 }
-    $clockRows = @(New-Observations 30 100 105 109)
+    $clockRows = @(New-Observations $Pairs 100 105 109)
     Write-RunEvidence $clockRows $clockPlan {
         param($run)
         $run.qpc_frequency_hz = 10000000
@@ -456,7 +456,7 @@ $report = Invoke-Case $plan $records -RequireRunEvidence
 Check 'a failed raw record with unverified clock identity cannot attest a candidate failure' (
     $report.code -eq 2 -and $report.report.functional_failures.Count -eq 0)
 
-$report = Invoke-ClockCase
+$report = Invoke-ClockCase -Pairs 30
 Check 'clock-backed comparisons accept a calibrated interval on the frozen error limit' (
     $report.code -eq 0 -and $report.report.verdict -eq 'pass' -and
     $report.report.scope -eq 'statistical-analysis-with-run-and-clock-records' -and
@@ -505,7 +505,8 @@ $report = Invoke-Case (New-Plan) @(New-Observations 30 100 105 109) -RequireCloc
 Check 'clock verification requires a frozen clock policy' (
     $report.code -eq 2 -and $report.report.reason -like '*frozen clock policy*')
 
-$report = Invoke-ClockCase -ClockPerRun -ChangeClock {
+# the fourth pair shares a boot with the first pair
+$report = Invoke-ClockCase -Pairs 4 -ClockPerRun -ChangeClock {
     param($clock, $row)
     if ($row.run_id -eq 'run-N1-1') {
         $clock.qpc_frequency_hz = 20000000
