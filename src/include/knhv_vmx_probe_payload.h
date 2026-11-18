@@ -111,7 +111,9 @@ public:
     // verify and retain the private pages before any operation could expose them to hardware
     bool RetainForHardware(const VmxProbeHardwareBinding& binding,
                            const VmxProbeResidentBacking& backing);
-    VmxProbeRoundDecision Observe(const VmxProbeRoundExit& observation);
+    // after the final exit the owner keeps the retained pages stable until verification returns
+    VmxProbeRoundDecision Observe(const VmxProbeRoundExit& observation,
+                                   const VmxProbeResidentBacking& backing);
 
     // keep the registered views and pages stable from verification through entry
     VmxProbeBackingStatus VerifyEntryBacking(const VmxProbeHardwareBinding& binding,
@@ -132,6 +134,8 @@ public:
 
 private:
     bool IsWithinTimeWindow(u64 now_tsc) const noexcept;
+    VmxProbeBackingStatus CheckRetainedBacking(const VmxProbeResidentBacking& backing,
+                                                u32 first_marker, u32 second_marker) const;
 
     enum class Phase : u32 {
         Empty, LaunchReady, LaunchAuthorized, ResumeReady, ResumeAuthorized, Terminal, Released

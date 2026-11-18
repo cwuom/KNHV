@@ -123,6 +123,7 @@ struct ProbePayloadReadback {
     const VmxProbePayloadPage* result;
     u32 ticket;
     u32 first_marker;
+    u32 second_marker;
 };
 
 VmxProbeBackingStatus CheckProbeBackingContents(
@@ -149,7 +150,7 @@ VmxProbeBackingStatus CheckProbeBackingContents(
     if (backing.lookup_payload == nullptr || payload.code == nullptr || payload.result == nullptr ||
         !HasValidPayloadArguments(payload.ticket, *payload.code, *payload.result) ||
         !MatchesProbeCodePage(payload.ticket, *payload.code) ||
-        !MatchesResultPage(*payload.result, payload.first_marker, 0) ||
+        !MatchesResultPage(*payload.result, payload.first_marker, payload.second_marker) ||
         ResolveResidentPayload(backing, kVmxProbeCodeGpa, VmxProbePageRole::Code) != payload.code ||
         ResolveResidentPayload(backing, kVmxProbeResultGpa, VmxProbePageRole::Result) != payload.result) {
         return VmxProbeBackingStatus::PayloadRejected;
@@ -179,7 +180,7 @@ bool VerifyVmxProbePreparedPayload(u32 ticket, const VmxProbePayloadPage& code,
 VmxProbeBackingStatus VerifyVmxProbePreparedBacking(
     const VmxProbeResidentBacking& backing, const VmxProbeEptIdentity& identity,
     u64 ept_pointer, u32 ticket, const VmxProbePayloadPage& code, const VmxProbePayloadPage& result) {
-    return CheckProbeBackingContents(backing, identity, ept_pointer, {&code, &result, ticket, 0});
+    return CheckProbeBackingContents(backing, identity, ept_pointer, {&code, &result, ticket, 0, 0});
 }
 
 bool VmxProbeRoundTrip::Begin(const VmxProbeRoundRequest& request,
@@ -207,7 +208,7 @@ VmxProbeBackingStatus VmxProbeRoundTrip::CheckResidentBacking(
         return VmxProbeBackingStatus::InvalidTrial;
     }
     return CheckProbeBackingContents(backing, request_.identity, ept_pointer,
-                                     {launch_code_, result_, request_.ticket, 0});
+                                     {launch_code_, result_, request_.ticket, 0, 0});
 }
 
 bool VmxProbeRoundTrip::RetainForHardware(const VmxProbeHardwareBinding& binding,
@@ -236,28 +237,34 @@ VmxProbeBackingStatus VmxProbeRoundTrip::VerifyEntryBacking(
     if (hardware_.vmcs_frame == 0 || (phase_ != Phase::LaunchReady && phase_ != Phase::ResumeReady)) {
         return VmxProbeBackingStatus::InvalidTrial;
     }
-    if (!MatchesHardwareBinding(binding, hardware_) ||
-        !MatchesPageInventory(backing.inventory, retained_inventory_) ||
-        memcmp(backing.frames.physical, retained_frames_.physical,
-               sizeof(retained_frames_.physical)) != 0 ||
-        backing.readback.context != retained_readback_.context ||
-        backing.readback.read != retained_readback_.read || backing.lookup_payload != retained_lookup_) {
+    if (!MatchesHardwareBinding(binding, hardware_)) {
         Abort();
         return VmxProbeBackingStatus::EptRejected;
     }
-    if (!MatchesProbeAddressSpace(backing.space, retained_space_)) {
-        Abort();
-        return VmxProbeBackingStatus::GuestRejected;
-    }
     const bool resuming = phase_ == Phase::ResumeReady;
-    const auto status = CheckProbeBackingContents(backing, request_.identity, binding.ept_pointer,
-        {launch_code_, result_, request_.ticket, resuming ? request_.ticket : 0U});
+    const auto status = CheckRetainedBacking(backing, resuming ? request_.ticket : 0U, 0);
     if (status != VmxProbeBackingStatus::Ready) {
         Abort();
         return status;
     }
     verified_entry_sequence_ = request_.launch_sequence + (resuming ? 1U : 0U);
     return status;
+}
+
+VmxProbeBackingStatus VmxProbeRoundTrip::CheckRetainedBacking(
+    const VmxProbeResidentBacking& backing, u32 first_marker, u32 second_marker) const {
+    if (!MatchesPageInventory(backing.inventory, retained_inventory_) ||
+        memcmp(backing.frames.physical, retained_frames_.physical,
+               sizeof(retained_frames_.physical)) != 0 ||
+        backing.readback.context != retained_readback_.context ||
+        backing.readback.read != retained_readback_.read || backing.lookup_payload != retained_lookup_) {
+        return VmxProbeBackingStatus::EptRejected;
+    }
+    if (!MatchesProbeAddressSpace(backing.space, retained_space_)) {
+        return VmxProbeBackingStatus::GuestRejected;
+    }
+    return CheckProbeBackingContents(backing, request_.identity, hardware_.ept_pointer,
+        {launch_code_, result_, request_.ticket, first_marker, second_marker});
 }
 
 void VmxProbeRoundTrip::Abort() noexcept {
@@ -327,7 +334,8 @@ VmxProbeRoundDecision VmxProbeRoundTrip::AuthorizeEntry(
     return {action, kVmxProbeCodeGpa + (resuming ? kRoundBytes : 0U), timer};
 }
 
-VmxProbeRoundDecision VmxProbeRoundTrip::Observe(const VmxProbeRoundExit& observation) {
+VmxProbeRoundDecision VmxProbeRoundTrip::Observe(const VmxProbeRoundExit& observation,
+                                                 const VmxProbeResidentBacking& backing) {
     if (phase_ == Phase::LaunchReady || phase_ == Phase::ResumeReady) {
         Abort();
         return {};
@@ -345,15 +353,20 @@ VmxProbeRoundDecision VmxProbeRoundTrip::Observe(const VmxProbeRoundExit& observ
         observation.entry != entry || observation.entry_sequence != entry_sequence ||
         observation.entry_rip != entry_rip || observation.guest_rip != entry_rip + kStoreBytes ||
         observation.raw_reason != static_cast<u32>(ExitReason::Cpuid) ||
-        observation.instruction_bytes != kCpuidBytes ||
-        !MatchesResultPage(*result_, request_.ticket, resuming ? ~request_.ticket : 0U)) {
+        observation.instruction_bytes != kCpuidBytes) {
         Abort();
         return {};
     }
 
     if (resuming) {
+        const auto status = CheckRetainedBacking(backing, request_.ticket, ~request_.ticket);
         Abort();
+        if (status != VmxProbeBackingStatus::Ready) return {};
         return {VmxProbeRoundAction::Complete, 0, {}};
+    }
+    if (!MatchesResultPage(*result_, request_.ticket, 0)) {
+        Abort();
+        return {};
     }
     last_tsc_ = observation.observed_tsc;
     phase_ = Phase::ResumeReady;
