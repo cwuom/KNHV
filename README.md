@@ -177,6 +177,10 @@ stale generations, and unknown flags are rejected.
 For a registered synthetic session, a revoked admission is reported as
 `HvStatus::Quarantined` by the session query. A client can release any lease it
 already holds, then release the session or close its handle.
+Synthetic clients can set `kAcquireFlagUniqueSyntheticLease` in
+`HvAcquireLeaseV2In.request.flags` to get an opaque `owner_id` for each issuance. The capability
+generation still describes the provider. The client checks that the issued ID
+differs from its session ID and passes the returned lease back when releasing it.
 
 The CMake Tools integration exports `compile_commands.json` with the project
 headers and WDK `km` include directory. After changing the WDK or toolchain,
@@ -363,10 +367,11 @@ R3 探针。脚本在判定探针结果前核对服务名、驱动类型、配�
 
 验收隔离状态和句柄回收时，用 `KNHV_NestedProbe.exe --exit-v2 --verify-quarantine`
 生成 `nested-v2.txt`，并为离线校验加上 `-RequireSyntheticQuarantine`。
-探针在第一轮四槽中验证隔离状态、归还已有租约和拒绝新租约，再关闭句柄并完成
-下一轮四槽注册。校验器按会话键核对 WinDbg 中的关闭回收记录，并在
-`synthetic_quarantine_session` 中报告通过的键。使用支持 `Quarantined` 状态的
-隔离驱动运行该检查。 [Windows 句柄清理](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/irp-mj-cleanup)
+探针在第一轮四槽中验证逐次租约标识、隔离状态、归还已有租约和拒绝新租约。
+随后关闭句柄并完成下一轮四槽注册。校验器按会话键核对 WinDbg 中的关闭回收记录，
+并在 `synthetic_quarantine_session` 中报告通过的键。逐次租约需使用支持
+`kAcquireFlagUniqueSyntheticLease` 的配套隔离驱动和新版探针摘要。
+[Windows 句柄清理](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/irp-mj-cleanup)
 
 ### 🧪 原生 VHD 两轮启停证据
 

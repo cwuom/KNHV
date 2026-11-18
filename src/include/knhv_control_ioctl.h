@@ -45,6 +45,10 @@
 
 namespace knhv {
 
+// this acquire flag applies only to the synthetic control device
+constexpr u32 kAcquireFlagUniqueSyntheticLease = 1U << 2;
+static_assert((kAcquireFlagUniqueSyntheticLease & kKnownV2RequestFlagMask) == 0);
+
 #pragma pack(push, 8)
 
 struct HvQueryNestedRuntimeIn {

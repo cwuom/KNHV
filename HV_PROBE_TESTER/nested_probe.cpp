@@ -211,7 +211,8 @@ bool ReleaseSession(HANDLE device, knhv::u64 request_id,
 
 bool AcquireSyntheticLease(HANDLE device, knhv::u64 request_id,
                            const knhv::HvSessionKey& session,
-                           knhv::HvAcquireLeaseV2Out* response) {
+                           knhv::HvAcquireLeaseV2Out* response,
+                           bool unique_identity = false) {
     if (response == nullptr) return false;
     knhv::HvAcquireLeaseV2In request = {};
     request.size = static_cast<knhv::u32>(sizeof(request));
@@ -224,6 +225,7 @@ bool AcquireSyntheticLease(HANDLE device, knhv::u64 request_id,
     request.request.mode = static_cast<knhv::u32>(
         knhv::HvLeaseModeV2::SyntheticLab);
     request.request.flags = knhv::kRequestFlagReadOnly;
+    if (unique_identity) request.request.flags |= knhv::kAcquireFlagUniqueSyntheticLease;
     DWORD returned = 0;
     if (DeviceIoControl(device, IOCTL_KNHV_ACQUIRE_LEASE_V2, &request,
                         static_cast<DWORD>(sizeof(request)), response,
@@ -242,7 +244,8 @@ bool AcquireSyntheticLease(HANDLE device, knhv::u64 request_id,
 
 bool ReleaseLeaseV2(HANDLE device, knhv::u64 request_id,
                     const knhv::HvSessionKey& session,
-                    const knhv::HvOwnerLeaseV2& lease) {
+                    const knhv::HvOwnerLeaseV2& lease,
+                    DWORD expected_error = ERROR_SUCCESS) {
     knhv::HvReleaseLeaseV2In request = {};
     request.size = static_cast<knhv::u32>(sizeof(request));
     request.version = knhv::kAbiV2Version;
@@ -255,10 +258,13 @@ bool ReleaseLeaseV2(HANDLE device, knhv::u64 request_id,
                         static_cast<DWORD>(sizeof(request)), &response,
                         static_cast<DWORD>(sizeof(response)), &returned,
                         nullptr) == FALSE) {
+        if (expected_error != ERROR_SUCCESS && GetLastError() == expected_error && returned == 0) {
+            return true;
+        }
         PrintWin32Failure("IOCTL_KNHV_RELEASE_LEASE_V2");
         return false;
     }
-    return returned == sizeof(response) &&
+    return expected_error == ERROR_SUCCESS && returned == sizeof(response) &&
            response.version == knhv::kAbiV2Version &&
            response.size == sizeof(response) &&
            response.request_id == request_id &&
@@ -783,15 +789,38 @@ void PrintSessionForEvidence(const knhv::HvSessionKey& session, unsigned phase) 
                 static_cast<unsigned long long>(session.client_id), session.generation, phase);
 }
 
+bool AcquireUniqueSyntheticLease(HANDLE device, knhv::u64& request_id,
+                                 const knhv::HvSessionKey& session, knhv::HvOwnerLeaseV2& lease) {
+    knhv::HvAcquireLeaseV2Out lease_response{};
+    if (!AcquireSyntheticLease(device, request_id++, session, &lease_response, true) ||
+        lease_response.response.status != knhv::HvStatus::Success ||
+        lease_response.response.provider != knhv::HvProviderKind::CooperativeL1) return false;
+    lease = lease_response.response.lease;
+    return lease.size == sizeof(lease) && lease.version == knhv::kAbiV2Version &&
+           lease.mode == static_cast<knhv::u32>(knhv::HvLeaseModeV2::SyntheticLab) &&
+           lease.owner_id != 0 && lease.owner_id != session.client_id && lease.generation != 0 &&
+           lease.generation == lease_response.response.capabilities.generation &&
+           (lease.flags & knhv::kLeaseFlagSynthetic) != 0;
+}
+
+bool CheckLeaseRenewal(HANDLE device, knhv::u64& request_id, const knhv::HvSessionKey& session,
+                       knhv::HvOwnerLeaseV2& current, ProbeState* state) {
+    knhv::HvOwnerLeaseV2 previous{};
+    const bool renewed = AcquireUniqueSyntheticLease(device, request_id, session, previous) &&
+        ReleaseLeaseV2(device, request_id++, session, previous) &&
+        AcquireUniqueSyntheticLease(device, request_id, session, current) &&
+        previous.owner_id != current.owner_id && previous.generation == current.generation;
+    Check(state, "synthetic lease renewal preserves capability generation and changes identity", renewed);
+    if (!renewed) return false;
+    const bool refused = ReleaseLeaseV2(device, request_id++, session, previous, ERROR_INVALID_HANDLE);
+    Check(state, "previous synthetic lease cannot release the current issuance", refused);
+    return refused;
+}
+
 bool CheckQuarantinedSlot(HANDLE device, knhv::u64& request_id,
                           const knhv::HvSessionKey& session, ProbeState* state) {
-    knhv::HvAcquireLeaseV2Out lease_response{};
-    const bool acquired = AcquireSyntheticLease(device, request_id++, session, &lease_response) &&
-        lease_response.response.status == knhv::HvStatus::Success &&
-        (lease_response.response.lease.flags & knhv::kLeaseFlagSynthetic) != 0;
-    Check(state, "acquire lease for the quarantine check", acquired);
-    if (!acquired) return false;
-    const auto lease = lease_response.response.lease;
+    knhv::HvOwnerLeaseV2 lease{};
+    if (!CheckLeaseRenewal(device, request_id, session, lease, state)) return false;
 
     const bool quarantined = RunNestedSequence(device, &request_id, session, state, true, true);
     knhv::HvSessionStatusOut status{};
@@ -804,7 +833,8 @@ bool CheckQuarantinedSlot(HANDLE device, knhv::u64& request_id,
     if (!queried || !released) return false;
 
     const knhv::HvOwnerLeaseV2 empty{};
-    const bool denied = AcquireSyntheticLease(device, request_id++, session, &lease_response) &&
+    knhv::HvAcquireLeaseV2Out lease_response{};
+    const bool denied = AcquireSyntheticLease(device, request_id++, session, &lease_response, true) &&
         lease_response.response.status == knhv::HvStatus::Quarantined &&
         lease_response.response.provider == knhv::HvProviderKind::None &&
         std::memcmp(&lease_response.response.lease, &empty, sizeof(empty)) == 0;
@@ -991,6 +1021,7 @@ int wmain(int argc, wchar_t** argv) {
               lease_response.response.status == knhv::HvStatus::Success &&
                   lease_response.response.provider ==
                       knhv::HvProviderKind::CooperativeL1 &&
+                  lease_response.response.lease.owner_id == session.client_id &&
                   (lease_response.response.lease.flags &
                    knhv::kLeaseFlagSynthetic) != 0);
         if (lease_response.response.status != knhv::HvStatus::Success) break;

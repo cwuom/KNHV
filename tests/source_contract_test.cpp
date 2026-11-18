@@ -1550,17 +1550,18 @@ void CheckAbiV2Contract(const fs::path& root, TestState& state) {
     Check(state, "control validates V2 leases and reports current synthetic admission",
           Contains(cmake, "src/provider/provider_v2.cpp") &&
               ContainsInOrder(control, {"HandleAcquireLeaseV2", "VersionedV2InputFits",
+                  "if (use_unique_lease) request.flags &= ~kAcquireFlagUniqueSyntheticLease;",
                   "FindSession(extension, request.session,", "SelectProviderV2(",
-                  "SyntheticSessionAdmissionStatus(", "session->lease = output->response.lease;",
-                  "HandleReleaseLeaseV2", "HandleQuerySession", "SyntheticSessionAdmissionStatus(",
-                  "IOCTL_KNHV_QUERY_CAPS_V2"}));
+                  "SyntheticSessionAdmissionStatus(", "IssueSyntheticLeaseIdentity(",
+                  "session->lease = output->response.lease;", "HandleReleaseLeaseV2", "MatchesIssuedLease(",
+                  "HandleQuerySession", "SyntheticSessionAdmissionStatus(", "IOCTL_KNHV_QUERY_CAPS_V2"}));
     Check(state, "release v2 snapshots the buffered input before clearing output",
           Contains(control, "const HvReleaseLeaseV2In request = *input;") &&
               Contains(control, "output->request_id = request.request_id;") &&
               !Contains(control, "output->request_id = input->request_id;"));
     Check(state, "nested probe exercises the v2 lease lifecycle",
           Contains(probe, "QueryCapsV2") && Contains(probe, "QueryNestedRuntime") &&
-              ContainsInOrder(probe, {"bool CheckQuarantinedSlot", "AcquireSyntheticLease(",
+              ContainsInOrder(probe, {"bool CheckQuarantinedSlot", "CheckLeaseRenewal(",
                   "QuerySession(", "ReleaseLeaseV2(", "AcquireSyntheticLease(",
                   "knhv::HvStatus::Quarantined", "probe quarantine:"}) &&
               Contains(probe, "IOCTL_KNHV_ACQUIRE_LEASE_V2"));

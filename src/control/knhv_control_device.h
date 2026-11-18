@@ -42,7 +42,7 @@ struct KnHvDeviceExtension {
     u8 nested_test_driver;
     u8 initialized;
     u16 reserved;
-    u64 next_client;
+    u64 last_device_identity;
     u32 active_sessions;
     u32 reserved2;
     HvCapabilitySnapshot capabilities;

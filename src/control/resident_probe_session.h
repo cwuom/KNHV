@@ -15,6 +15,20 @@ constexpr ResidentProbeCompletion DecideResidentProbeCompletion(
         ? ResidentProbeCompletion::Publish : ResidentProbeCompletion::Discard;
 }
 
+// share the device identity sequence so new lease IDs cannot alias existing session IDs
+constexpr bool IssueSyntheticLeaseIdentity(u64& last_identity, HvOwnerLeaseV2& lease) {
+    if (last_identity == ~0ULL || lease.mode != static_cast<u32>(HvLeaseModeV2::SyntheticLab)) {
+        return false;
+    }
+    lease.owner_id = ++last_identity;
+    return true;
+}
+
+constexpr bool MatchesIssuedLease(const HvOwnerLeaseV2& active, const HvOwnerLeaseV2& supplied) {
+    return active.owner_id == supplied.owner_id && active.generation == supplied.generation &&
+           active.mode == supplied.mode && active.flags == supplied.flags;
+}
+
 enum class ResidentProbeReleasePath : u32 { Explicit = 1, Cleanup, Unload, Discarded };
 constexpr u32 kResidentProbeReleaseCapacity = 32;
 

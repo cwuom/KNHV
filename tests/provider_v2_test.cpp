@@ -1,6 +1,7 @@
 #include "test_support.h"
 
 #include "knhv_provider.h"
+#include "resident_probe_session.h"
 
 namespace knhv_tests {
 namespace {
@@ -27,6 +28,36 @@ knhv::HvCapabilitySnapshot BootCapabilities() {
     capabilities.owner_generation = 7U;
     capabilities.boot_generation = 6U;
     return capabilities;
+}
+
+void CheckSyntheticLeaseIdentities(TestState& state, const knhv::HvOwnerLeaseV2& legacy) {
+    auto first = legacy;
+    auto current = legacy;
+    auto last_identity = legacy.owner_id;
+    const bool issued = knhv::IssueSyntheticLeaseIdentity(last_identity, first) &&
+                        knhv::IssueSyntheticLeaseIdentity(last_identity, current);
+    Check(state, "synthetic lease identities change at each successful issuance",
+          issued && first.owner_id > legacy.owner_id && current.owner_id > first.owner_id &&
+              first.generation == legacy.generation && current.generation == legacy.generation &&
+              current.flags == legacy.flags && knhv::IsOwnerLeaseV2Valid(&current));
+    Check(state, "legacy and previous lease identities cannot release the current lease",
+          !knhv::MatchesIssuedLease(current, legacy) &&
+              !knhv::MatchesIssuedLease(current, first) && knhv::MatchesIssuedLease(current, current));
+
+    auto hardware = legacy;
+    hardware.mode = static_cast<knhv::u32>(knhv::HvLeaseModeV2::HardwareL0);
+    const auto before = last_identity;
+    Check(state, "unique synthetic lease issuance cannot alter another provider mode",
+          !knhv::IssueSyntheticLeaseIdentity(last_identity, hardware) &&
+              hardware.owner_id == legacy.owner_id && last_identity == before);
+
+    auto last = legacy;
+    auto next = legacy;
+    last_identity = ~knhv::u64{0} - 1U;
+    Check(state, "synthetic lease identity exhaustion cannot wrap or alter the old lease",
+          knhv::IssueSyntheticLeaseIdentity(last_identity, last) && last.owner_id == ~knhv::u64{0} &&
+              !knhv::IssueSyntheticLeaseIdentity(last_identity, next) &&
+              last_identity == last.owner_id && knhv::MatchesIssuedLease(next, legacy));
 }
 
 void CheckV2Shape(TestState& state) {
@@ -105,8 +136,10 @@ void CheckProviderModes(TestState& state) {
     Check(state, "v2 marks the software lease as synthetic",
           knhv::SelectProviderV2(&lab, &synthetic_v2, &response) ==
               knhv::HvStatus::Success &&
+              response.lease.owner_id == lab.session.client_id &&
               (response.lease.flags & knhv::kLeaseFlagSynthetic) != 0 &&
               !knhv::LeaseMatchesCapabilityV2(&response.lease, &boot_v2));
+    CheckSyntheticLeaseIdentities(state, response.lease);
 }
 
 void CheckProviderFuzzEdges(TestState& state) {

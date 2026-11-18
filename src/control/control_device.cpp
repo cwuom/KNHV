@@ -464,7 +464,10 @@ NTSTATUS HandleAcquireLeaseV2(KnHvDeviceExtension* extension,
                                   FIELD_OFFSET(HvAcquireLeaseV2In, request))) {
         return SetIrpResult(irp, STATUS_INVALID_PARAMETER, 0);
     }
-    const HvProviderRequestV2 request = input->request;
+    HvProviderRequestV2 request = input->request;
+    const bool use_unique_lease = request.mode == static_cast<u32>(HvLeaseModeV2::SyntheticLab) &&
+        (request.flags & kAcquireFlagUniqueSyntheticLease) != 0;
+    if (use_unique_lease) request.flags &= ~kAcquireFlagUniqueSyntheticLease;
     KIRQL old_irql = PASSIVE_LEVEL;
     KeAcquireSpinLock(&extension->state_lock, &old_irql);
     *output = {};
@@ -492,6 +495,10 @@ NTSTATUS HandleAcquireLeaseV2(KnHvDeviceExtension* extension,
         request.mode == static_cast<u32>(HvLeaseModeV2::SyntheticLab)) {
         const auto* vcpu = session->nested_ready != 0 ? &session->nested_vcpu : nullptr;
         output->response.status = SyntheticSessionAdmissionStatus(vcpu);
+        if (output->response.status == HvStatus::Success && use_unique_lease &&
+            !IssueSyntheticLeaseIdentity(extension->last_device_identity, output->response.lease)) {
+            output->response.status = HvStatus::Busy;
+        }
         if (output->response.status != HvStatus::Success) {
             output->response.provider = HvProviderKind::None;
         }
@@ -534,10 +541,7 @@ NTSTATUS HandleReleaseLeaseV2(KnHvDeviceExtension* extension,
     KnHvClientSession* session =
         FindSession(extension, request.session, owner_file);
     if (session == nullptr || session->lease_active == 0 ||
-        session->lease.owner_id != request.lease.owner_id ||
-        session->lease.generation != request.lease.generation ||
-        session->lease.mode != request.lease.mode ||
-        session->lease.flags != request.lease.flags) {
+        !MatchesIssuedLease(session->lease, request.lease)) {
         KeReleaseSpinLock(&extension->state_lock, old_irql);
         return SetIrpResult(irp, STATUS_INVALID_HANDLE, 0);
     }
@@ -594,13 +598,13 @@ NTSTATUS HandleRegisterClient(KnHvDeviceExtension* extension,
     response.status = status;
     response.provider = selected;
     if (status == HvStatus::Success || status == HvStatus::LoadOnly) {
-        KnHvClientSession* session = extension->next_client == ~0ULL
+        KnHvClientSession* session = extension->last_device_identity == ~0ULL
             ? nullptr : AllocateSession(extension, owner_file);
         if (session == nullptr) {
             response.status = HvStatus::Busy;
             response.provider = HvProviderKind::None;
         } else {
-            const u64 client_id = ++extension->next_client;
+            const u64 client_id = ++extension->last_device_identity;
             u32 generation = extension->capabilities.owner_generation ^
                              static_cast<u32>(client_id);
             if (generation == 0) generation = 1U;
