@@ -273,11 +273,19 @@ independent clock record beside the samples file and refer to them by
 filename. Use `pass` with a positive numeric measurement or `fail` for a
 functional failure. Record measurements in the planned unit.
 
+A raw-result content digest and its `run_id` must have a one-to-one
+association. Multiple metrics from the same run may share that raw result.
+A clock-record content digest belongs to exactly one `boot_id`. Runs within
+that boot may share a clock record or use separate clock records. These
+associations follow content hashes across filenames. Keep raw-result and
+clock-record content digests distinct. Archive the tool-generated records
+unchanged, including their run or boot identifiers.
+
 The statistical report includes per-comparison one-sided 95% bounds from 10,000
 boot-block bootstrap resamples. Exit codes `0`, `1`, `2`, and `3` indicate
-`pass`, `fail`, `blocked`, and `inconclusive`. The analyst verifies the
-experiment provenance and clock-record contents separately before treating
-the numeric report as release evidence.
+`pass`, `fail`, `blocked`, and `inconclusive`. To establish release evidence,
+the analyst verifies the target origin, clock-record contents, and normalized
+values against the archived records.
 
 `KNHV_Preflight.exe` is the read-only gate for a future Native L0 target. It
 reports CPUID, topology, firmware-table, Secure Boot, DeviceGuard, WHP, service,

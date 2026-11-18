@@ -8,12 +8,7 @@ $tool = Join-Path $repoRoot 'tools/Compare-NestedPerformance.ps1'
 [void](New-Item -ItemType Directory -Path $FixtureDirectory -Force)
 $planPath = Join-Path $FixtureDirectory 'plan.json'
 $samplesPath = Join-Path $FixtureDirectory 'samples.json'
-$rawPath = Join-Path $FixtureDirectory 'raw.txt'
-$clockPath = Join-Path $FixtureDirectory 'clock.txt'
-Set-Content -LiteralPath $rawPath -Encoding ASCII -Value 'test result fixture'
-Set-Content -LiteralPath $clockPath -Encoding ASCII -Value 'test clock fixture'
-$rawHash = (Get-FileHash -LiteralPath $rawPath -Algorithm SHA256).Hash
-$clockHash = (Get-FileHash -LiteralPath $clockPath -Algorithm SHA256).Hash
+$artifactHashes = @{}
 $candidate = 'A' * 64
 $l1 = 'B' * 64
 $platform = 'C' * 64
@@ -52,26 +47,39 @@ function New-Plan([int]$Pairs = 30) {
     }
 }
 
+function Get-FixtureHash([string]$Name) {
+    if (!$artifactHashes.ContainsKey($Name)) {
+        $path = Join-Path $FixtureDirectory $Name
+        Set-Content -LiteralPath $path -Encoding ASCII -Value "fixture $Name"
+        $artifactHashes[$Name] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+    }
+    return $artifactHashes[$Name]
+}
+
 function New-Observations([int]$Pairs, [double]$B0, [double]$B1, [double]$N1) {
     $values = @{ B0 = $B0; B1 = $B1; N1 = $N1 }
     foreach ($pair in 1..$Pairs) {
         $block = ($pair - 1) % 3
         foreach ($group in @('B0', 'B1', 'N1')) {
+            $bootId = "boot-$group-$block"
+            $runId = "run-$group-$pair"
+            $rawFile = "raw-$runId.txt"
+            $clockFile = "clock-$bootId.txt"
             @{
                 metric = 'P01.duration'
                 group = $group
                 pair_id = "pair-$pair"
                 block_id = "block-$block"
-                boot_id = "boot-$group-$block"
-                run_id = "run-$group-$pair"
+                boot_id = $bootId
+                run_id = $runId
                 environment_sha256 = $platform
                 workload_sha256 = $workload
                 candidate_sha256 = if ($group -eq 'N1') { $candidate } else { '' }
                 l1_sha256 = if ($group -eq 'B0') { '' } else { $l1 }
-                raw_file = 'raw.txt'
-                raw_sha256 = $rawHash
-                clock_file = 'clock.txt'
-                clock_sha256 = $clockHash
+                raw_file = $rawFile
+                raw_sha256 = Get-FixtureHash $rawFile
+                clock_file = $clockFile
+                clock_sha256 = Get-FixtureHash $clockFile
                 status = 'pass'
                 value = $values[$group]
             }
@@ -129,6 +137,47 @@ $records = @(New-Observations 30 100 105 109)
 $records[0].raw_sha256 = 'D' * 64
 $report = Invoke-Case (New-Plan) $records
 Check 'a raw artifact with a wrong digest blocks evidence' ($report.code -eq 2 -and $report.report.verdict -eq 'blocked')
+
+$records = @(New-Observations 30 100 105 109)
+$rawAlias = 'raw-copy.txt'
+Copy-Item -LiteralPath (Join-Path $FixtureDirectory $records[0].raw_file) `
+    -Destination (Join-Path $FixtureDirectory $rawAlias)
+$records[2].raw_file = $rawAlias
+$records[2].raw_sha256 = $records[0].raw_sha256
+$report = Invoke-Case (New-Plan) $records
+Check 'a byte-identical raw copy cannot prove a different run' (
+    $report.code -eq 2 -and $report.report.reason -like '*raw result*run*')
+
+$records = @(New-Observations 30 100 105 109)
+$records[3].clock_file = $records[0].clock_file
+$records[3].clock_sha256 = $records[0].clock_sha256
+$report = Invoke-Case (New-Plan) $records
+Check 'a clock record cannot prove two different boots' (
+    $report.code -eq 2 -and $report.report.reason -like '*clock record*boot*')
+
+$records = @(New-Observations 30 100 105 109)
+$records[0].clock_file = $records[0].raw_file
+$records[0].clock_sha256 = $records[0].raw_sha256
+$report = Invoke-Case (New-Plan) $records
+Check 'raw results and independent clock records have distinct content' (
+    $report.code -eq 2 -and $report.report.reason -like '*raw result*clock record*')
+
+$plan = New-Plan
+$secondMetric = $plan.metrics[0].Clone()
+$secondMetric.id = 'P01.p95'
+$secondMetric.references = @('B1')
+$plan.metrics += $secondMetric
+$records = @(New-Observations 30 100 105 109)
+$records += @(foreach ($record in $records) {
+    if ($record.group -ne 'B0') {
+        $otherMetric = $record.Clone()
+        $otherMetric.metric = $secondMetric.id
+        $otherMetric
+    }
+})
+$report = Invoke-Case $plan $records
+Check 'metrics from the same runs can share raw results and boot clock records' (
+    $report.code -eq 0 -and $report.report.comparisons.Count -eq 4)
 
 $report = Invoke-Case (New-Plan 29) @(New-Observations 29 100 105 109)
 Check 'insufficient independent evidence is inconclusive' (

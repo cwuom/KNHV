@@ -88,6 +88,23 @@ function Confirm-Artifact([string]$Directory, $Name, $Hash, [hashtable]$Cache) {
     if ($Cache[$Name] -ne $Hash) { throw "artifact digest mismatch: $Name" }
 }
 
+function Confirm-ArtifactOwnership($Row, [hashtable]$RawRuns, [hashtable]$ClockBoots) {
+    $rawHash = $Row.raw_sha256
+    $clockHash = $Row.clock_sha256
+    if ($rawHash -eq $clockHash -or $ClockBoots.ContainsKey($rawHash) -or
+        $RawRuns.ContainsKey($clockHash)) {
+        throw "raw result and clock record share a digest: $($Row.run_id)"
+    }
+    if ($RawRuns.ContainsKey($rawHash) -and $RawRuns[$rawHash] -ne $Row.run_id) {
+        throw "raw result digest reused across runs: $($RawRuns[$rawHash]), $($Row.run_id)"
+    }
+    if ($ClockBoots.ContainsKey($clockHash) -and $ClockBoots[$clockHash] -ne $Row.boot_id) {
+        throw "clock record digest reused across boots: $($ClockBoots[$clockHash]), $($Row.boot_id)"
+    }
+    $RawRuns[$rawHash] = $Row.run_id
+    $ClockBoots[$clockHash] = $Row.boot_id
+}
+
 function Confirm-RowIdentity($Row, $FrozenPlan, [hashtable]$Metrics) {
     foreach ($key in @('metric', 'pair_id', 'block_id', 'run_id', 'boot_id')) {
         if (!(Test-Id $Row.$key)) { throw "invalid observation field: $key" }
@@ -135,10 +152,13 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
     $pairBlocks = @{}
     $runLocations = @{}
     $artifactHashes = @{}
+    $rawRuns = @{}
+    $clockBoots = @{}
     foreach ($row in $Observations) {
         Confirm-RowIdentity $row $FrozenPlan $Metrics
         Confirm-Artifact $Directory $row.raw_file $row.raw_sha256 $artifactHashes
         Confirm-Artifact $Directory $row.clock_file $row.clock_sha256 $artifactHashes
+        Confirm-ArtifactOwnership $row $rawRuns $clockBoots
         if (($bootBlocks.ContainsKey($row.boot_id) -and $bootBlocks[$row.boot_id] -ne $row.block_id) -or
             ($pairBlocks.ContainsKey($row.pair_id) -and $pairBlocks[$row.pair_id] -ne $row.block_id)) {
             throw "boot or pair spans independent blocks: $($row.run_id)"
