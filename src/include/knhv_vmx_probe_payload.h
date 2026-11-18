@@ -80,6 +80,7 @@ struct VmxProbeResidentBacking {
     const Ept12Memory& readback;
     VmxProbeLookupPayloadFn lookup_payload;
     bool nx_supported;
+    // a retained trial keeps this page and frame registered through all entry and exit checks
     const VmxProbeVmcsBacking* vmcs = nullptr;
 };
 
@@ -151,6 +152,7 @@ private:
     const VmxProbePayloadPage* launch_code_ = nullptr;
     const VmxProbePayloadPage* result_ = nullptr;
     VmxProbeHardwareBinding hardware_ = {};
+    const VmxProbeVmcsPage* retained_vmcs_page_ = nullptr;
     VmxProbePageInventory retained_inventory_ = {};
     VmxProbeEptTableFrames retained_frames_ = {};
     GuestAddressSpace retained_space_ = {};

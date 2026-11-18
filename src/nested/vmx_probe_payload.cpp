@@ -224,6 +224,7 @@ bool VmxProbeRoundTrip::RetainForHardware(const VmxProbeHardwareBinding& binding
         return false;
     }
     hardware_ = binding;
+    retained_vmcs_page_ = &vmcs->page;
     retained_inventory_ = backing.inventory;
     retained_frames_ = backing.frames;
     retained_space_ = backing.space;
@@ -253,7 +254,11 @@ VmxProbeBackingStatus VmxProbeRoundTrip::VerifyEntryBacking(
 
 bool VmxProbeRoundTrip::MatchesRetainedBackingRegistration(
     const VmxProbeResidentBacking& backing) const {
-    return MatchesPageInventory(backing.inventory, retained_inventory_) &&
+    const auto* vmcs = backing.vmcs;
+    // compare only the registration because the processor may own the page contents
+    return vmcs != nullptr && vmcs->frame == hardware_.vmcs_frame &&
+           &vmcs->page == retained_vmcs_page_ &&
+           MatchesPageInventory(backing.inventory, retained_inventory_) &&
            memcmp(backing.frames.physical, retained_frames_.physical,
                   sizeof(retained_frames_.physical)) == 0 &&
            backing.readback.context == retained_readback_.context &&
@@ -278,6 +283,7 @@ void VmxProbeRoundTrip::Abort() noexcept {
     verified_entry_sequence_ = 0;
     launch_code_ = nullptr;
     result_ = nullptr;
+    retained_vmcs_page_ = nullptr;
 }
 
 bool VmxProbeRoundTrip::AcknowledgeRecovery(const VmxProbeHardwareBinding& binding,

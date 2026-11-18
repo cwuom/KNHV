@@ -596,11 +596,16 @@ void CheckPrivateVmcsBinding(TestState& state) {
 
     // after retention the opaque bytes may be maintained by the processor
     page.data[0] = 1;
-    const auto launched = run.Authorize(kLaunchRequest, kTimer);
+    const VmxProbeVmcsBacking same_page{kProbeVmcsFrame, observation, page};
+    auto fresh_view = backing;
+    fresh_view.vmcs = &same_page;
+    const auto verified = run.trip.VerifyEntryBacking(kHardware, fresh_view);
+    const auto launched = run.trip.AuthorizeEntry(kLaunchRequest, kTimer);
     run.WriteSlots(kRun.ticket, 0);
-    const auto first = run.Observe(kLaunchExit);
-    Check(state, "entry and resume recheck mappings without inspecting the retained VMCS bytes",
-          launched.action == VmxProbeRoundAction::Launch &&
+    const auto first = run.trip.Observe(kLaunchExit, fresh_view);
+    Check(state, "equivalent VMCS descriptors do not require reading opaque VMCS bytes",
+          verified == VmxProbeBackingStatus::Ready &&
+              launched.action == VmxProbeRoundAction::Launch &&
               first.action == VmxProbeRoundAction::AwaitResume &&
               run.Authorize(kResumeRequest, kTimer).action == VmxProbeRoundAction::Resume);
 }
@@ -659,6 +664,57 @@ bool ConfirmRecoveryForEntry(ProbeRun& run, u64 current_entry, u64 stale_entry) 
         }
     }
     return run.trip.TryReleasePages() && !run.trip.TryReleasePages();
+}
+
+void CheckRetainedVmcsEntries(TestState& state) {
+    for (const bool resuming : {false, true}) {
+        auto run = std::make_unique<ProbeRun>();
+        const bool prepared = resuming ? run->Start()
+            : run->Prepare() && run->trip.Begin(kRun, run->code, run->result) && run->Retain();
+        if (resuming) run->WriteSlots(kRun.ticket, 0);
+        const bool ready = prepared && (!resuming ||
+            run->Observe(kLaunchExit).action == VmxProbeRoundAction::AwaitResume);
+        auto& fixture = run->Backing();
+        auto view = fixture.View();
+        const auto other_page = std::make_unique<VmxProbeVmcsPage>(fixture.vmcs_page);
+        const VmxProbeVmcsBacking substituted{
+            resuming ? kProbeVmcsFrame + kEptPageSize : kProbeVmcsFrame,
+            fixture.vmcs_observation, resuming ? fixture.vmcs_page : *other_page};
+        view.vmcs = &substituted;
+        const auto reads = fixture.read_calls;
+        const auto lookups = fixture.lookup_calls;
+        const auto& entry = resuming ? kResumeRequest : kLaunchRequest;
+        Check(state, resuming ? "resume entry rejects a different frame for the same VMCS object"
+                               : "first entry rejects a different VMCS object at the same frame",
+              ready && run->trip.VerifyEntryBacking(kHardware, view) != VmxProbeBackingStatus::Ready &&
+                  fixture.read_calls == reads && fixture.lookup_calls == lookups &&
+                  Rejected(run->trip.AuthorizeEntry(entry, kTimer)) &&
+                  ConfirmRecoveryForEntry(*run, resuming ? kLaunchRequest.entry_sequence : 0,
+                                          entry.entry_sequence));
+    }
+}
+
+void CheckRetainedVmcsExits(TestState& state) {
+    for (const bool resuming : {false, true}) {
+        auto run = std::make_unique<ProbeRun>();
+        const bool entered = resuming ? run->StartResume() : run->Start();
+        run->WriteSlots(kRun.ticket, resuming ? ~kRun.ticket : 0);
+        auto& fixture = run->Backing();
+        auto view = fixture.View();
+        const auto other_page = std::make_unique<VmxProbeVmcsPage>(fixture.vmcs_page);
+        const VmxProbeVmcsBacking substituted{kProbeVmcsFrame, fixture.vmcs_observation, *other_page};
+        view.vmcs = resuming ? &substituted : nullptr;
+        const auto reads = fixture.read_calls;
+        const auto lookups = fixture.lookup_calls;
+        const auto& exit = resuming ? kResumeExit : kLaunchExit;
+        Check(state, resuming ? "final exit rejects a replacement VMCS object before readback"
+                               : "first exit rejects an omitted VMCS descriptor before lookup",
+              entered && Rejected(run->trip.Observe(exit, view)) &&
+                  fixture.read_calls == reads && fixture.lookup_calls == lookups &&
+                  Rejected(run->Observe(exit)) &&
+                  ConfirmRecoveryForEntry(*run, exit.entry_sequence,
+                                          resuming ? kLaunchRequest.entry_sequence : 0));
+    }
 }
 
 bool RejectsForeignExit(const VmxProbeRoundExit& foreign) {
@@ -757,7 +813,7 @@ void CheckChangedEntryRegistration(TestState& state) {
         view.space.max_physical_address_bits, view.frames, *alternate_image);
     run.Backing().ept_copy = *alternate_image;
     const VmxProbeResidentBacking replacement{alternate, *alternate_image, view.frames,
-        view.space, view.guest_tables, view.readback, view.lookup_payload, view.nx_supported};
+        view.space, view.guest_tables, view.readback, view.lookup_payload, view.nx_supported, view.vmcs};
     VmxProbeRoundTrip fresh;
     Check(state, "the same EPTP cannot replace the retained registration with a consistent alternate",
           retained && rebuilt && fresh.Begin(kRun, run.code, run.result) &&
@@ -824,8 +880,10 @@ void CheckFirstExitReadback(TestState& state) {
         const bool launched = run.Start();
         run.WriteSlots(kRun.ticket, 0);
         auto other = std::make_unique<ProbeBackingFixture>(kRun.identity, run.code, run.result);
+        auto other_view = other->View();
+        other_view.vmcs = run.Backing().View().vmcs;
         const auto lookups_before = run.Backing().lookup_calls;
-        const auto rejected = run.trip.Observe(kLaunchExit, other->View());
+        const auto rejected = run.trip.Observe(kLaunchExit, other_view);
         Check(state, "the first exit rejects a substitute owner without looking up any payload",
               launched && Rejected(rejected) && other->read_calls == 0 && other->lookup_calls == 0 &&
                   run.Backing().lookup_calls == lookups_before && Rejected(run.Observe(kLaunchExit)) &&
@@ -870,8 +928,10 @@ void CheckFinalExitReadback(TestState& state) {
         const bool resumed = run->StartResume();
         run->WriteSlots(kRun.ticket, ~kRun.ticket);
         auto other = std::make_unique<ProbeBackingFixture>(kRun.identity, run->code, run->result);
+        auto other_view = other->View();
+        other_view.vmcs = run->Backing().View().vmcs;
         const auto before = run->Backing().read_calls;
-        const auto rejected = run->trip.Observe(kResumeExit, other->View());
+        const auto rejected = run->trip.Observe(kResumeExit, other_view);
         Check(state, "final verification rejects a substitute readback owner before reading any page",
               resumed && Rejected(rejected) && other->read_calls == 0 &&
                   run->Backing().read_calls == before && Rejected(run->Observe(kResumeExit)) &&
@@ -966,6 +1026,8 @@ void RunVmxProbeRoundTripContract(TestState& state) {
     CheckHardwareBinding(state);
     CheckPrivateVmcsBinding(state);
     CheckHardwareRecovery(state);
+    CheckRetainedVmcsEntries(state);
+    CheckRetainedVmcsExits(state);
     CheckExitHardwareBinding(state);
     CheckChangedEntryMappings(state);
     CheckChangedEntryRegistration(state);
