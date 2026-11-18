@@ -17,7 +17,7 @@ bool VerifyVmxProbePreparedPayload(u32 ticket, const VmxProbePayloadPage& code,
                                   const VmxProbePayloadPage& result);
 
 enum class VmxProbeRoundEntry : u32 { Launch, Resume };
-enum class VmxProbeRoundAction : u32 { Reject, Resume, Complete };
+enum class VmxProbeRoundAction : u32 { Reject, Resume, Complete, AwaitResume };
 
 struct VmxProbeRoundRequest {
     VmxProbeEptIdentity identity;
@@ -40,13 +40,19 @@ struct VmxProbeRoundExit {
     u64 observed_tsc;
 };
 
+struct VmxProbeResumeRequest {
+    VmxProbeEptIdentity identity;
+    u64 entry_sequence;
+    u64 now_tsc;
+};
+
 struct VmxProbeRoundDecision {
     VmxProbeRoundAction action;
     u64 next_rip;
 };
 
-// one owner serializes Begin, Observe and Abort and keeps the pages through
-// hardware exit and recovery. The caller supplies trusted observations
+// one owner serializes the trial and keeps the pages through hardware exit
+// and recovery. The caller supplies trusted observations and physical TSC
 class VmxProbeRoundTrip {
 public:
     VmxProbeRoundTrip() = default;
@@ -57,15 +63,20 @@ public:
                const VmxProbePayloadPage& result);
     VmxProbeRoundDecision Observe(const VmxProbeRoundExit& observation);
 
+    // sample time immediately before committing the matching resume
+    VmxProbeRoundDecision AuthorizeResume(const VmxProbeResumeRequest& request);
+
     // retire this instance even without an exit observation
     // the owner still retains the pages until hardware recovery completes
     void Abort() noexcept;
 
 private:
-    enum class Phase : u32 { Empty, Launch, Resume, Terminal };
+    bool IsWithinTimeWindow(u64 now_tsc) const noexcept;
+
+    enum class Phase : u32 { Empty, Launch, ResumeReady, ResumeAuthorized, Terminal };
     Phase phase_ = Phase::Empty;
     VmxProbeRoundRequest request_ = {};
-    u64 last_observed_tsc_ = 0;
+    u64 last_tsc_ = 0;
     const VmxProbePayloadPage* result_ = nullptr;
 };
 

@@ -101,7 +101,7 @@ bool VmxProbeRoundTrip::Begin(const VmxProbeRoundRequest& request,
         !VerifyVmxProbePreparedPayload(request.ticket, code, result)) return false;
 
     request_ = request;
-    last_observed_tsc_ = request.start_tsc;
+    last_tsc_ = request.start_tsc;
     result_ = &result;
     phase_ = Phase::Launch;
     return true;
@@ -112,9 +112,31 @@ void VmxProbeRoundTrip::Abort() noexcept {
     result_ = nullptr;
 }
 
+bool VmxProbeRoundTrip::IsWithinTimeWindow(u64 now_tsc) const noexcept {
+    return now_tsc >= last_tsc_ && now_tsc < request_.deadline_tsc;
+}
+
+VmxProbeRoundDecision VmxProbeRoundTrip::AuthorizeResume(const VmxProbeResumeRequest& request) {
+    if (phase_ != Phase::ResumeReady) return {};
+    if (result_ == nullptr || !MatchesProbeIdentity(request.identity, request_.identity) ||
+        request.entry_sequence != request_.launch_sequence + 1U ||
+        !IsWithinTimeWindow(request.now_tsc) || !MatchesResultPage(*result_, request_.ticket, 0)) {
+        Abort();
+        return {};
+    }
+
+    phase_ = Phase::ResumeAuthorized;
+    last_tsc_ = request.now_tsc;
+    return {VmxProbeRoundAction::Resume, kVmxProbeCodeGpa + kRoundBytes};
+}
+
 VmxProbeRoundDecision VmxProbeRoundTrip::Observe(const VmxProbeRoundExit& observation) {
-    if (phase_ != Phase::Launch && phase_ != Phase::Resume) return {};
-    const bool resuming = phase_ == Phase::Resume;
+    if (phase_ == Phase::ResumeReady) {
+        Abort();
+        return {};
+    }
+    if (phase_ != Phase::Launch && phase_ != Phase::ResumeAuthorized) return {};
+    const bool resuming = phase_ == Phase::ResumeAuthorized;
     const auto* result = result_;
     // any unexpected observation consumes the active trial and leaves no continuation
     Abort();
@@ -123,8 +145,7 @@ VmxProbeRoundDecision VmxProbeRoundTrip::Observe(const VmxProbeRoundExit& observ
     const u64 entry_rip = kVmxProbeCodeGpa + (resuming ? kRoundBytes : 0U);
     const auto entry = resuming ? VmxProbeRoundEntry::Resume : VmxProbeRoundEntry::Launch;
     if (result == nullptr || !MatchesProbeIdentity(observation.identity, request_.identity) ||
-        observation.observed_tsc < last_observed_tsc_ ||
-        observation.observed_tsc >= request_.deadline_tsc ||
+        !IsWithinTimeWindow(observation.observed_tsc) ||
         observation.entry != entry || observation.entry_sequence != entry_sequence ||
         observation.entry_rip != entry_rip || observation.guest_rip != entry_rip + kStoreBytes ||
         observation.raw_reason != static_cast<u32>(ExitReason::Cpuid) ||
@@ -132,10 +153,10 @@ VmxProbeRoundDecision VmxProbeRoundTrip::Observe(const VmxProbeRoundExit& observ
         !MatchesResultPage(*result, request_.ticket, resuming ? ~request_.ticket : 0U)) return {};
 
     if (resuming) return {VmxProbeRoundAction::Complete, 0};
-    last_observed_tsc_ = observation.observed_tsc;
+    last_tsc_ = observation.observed_tsc;
     result_ = result;
-    phase_ = Phase::Resume;
-    return {VmxProbeRoundAction::Resume, entry_rip + kRoundBytes};
+    phase_ = Phase::ResumeReady;
+    return {VmxProbeRoundAction::AwaitResume, 0};
 }
 
 }  // namespace knhv

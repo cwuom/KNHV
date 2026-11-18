@@ -13,6 +13,7 @@ using namespace knhv;
 constexpr VmxProbeRoundRequest kRun{{{123, 5, 0}, 91, 2}, 17, 0xA123B456U, 100, 200};
 constexpr VmxProbeRoundExit kLaunchExit{
     kRun.identity, 17, 0x1000, 0x100A, VmxProbeRoundEntry::Launch, 10, 2, 130};
+constexpr VmxProbeResumeRequest kResumeRequest{kRun.identity, 18, 140};
 constexpr VmxProbeRoundExit kResumeExit{
     kRun.identity, 18, 0x100C, 0x1016, VmxProbeRoundEntry::Resume, 10, 2, 160};
 
@@ -42,10 +43,16 @@ void CheckRoundTrip(TestState& state) {
     Check(state, "the round trip binds the prepared result page once",
           run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
               !run.trip.Begin(kRun, run.code, run.result));
+    Check(state, "resume cannot be authorized before the first exit is observed",
+          Rejected(run.trip.AuthorizeResume(kResumeRequest)));
     run.WriteSlots(kRun.ticket, 0);
     const auto first = run.trip.Observe(kLaunchExit);
-    Check(state, "the exact first CPUID result authorizes one resume at its next RIP",
-          first.action == VmxProbeRoundAction::Resume && first.next_rip == 0x100C);
+    Check(state, "the exact first exit awaits authorization without disclosing a continuation",
+          first.action == VmxProbeRoundAction::AwaitResume && first.next_rip == 0);
+    const auto permit = run.trip.AuthorizeResume(kResumeRequest);
+    Check(state, "authorization returns the exact continuation once",
+          permit.action == VmxProbeRoundAction::Resume && permit.next_rip == 0x100C &&
+              Rejected(run.trip.AuthorizeResume(kResumeRequest)));
     run.WriteSlots(kRun.ticket, ~kRun.ticket);
     const auto second = run.trip.Observe(kResumeExit);
     Check(state, "the matching resumed CPUID exits without authorizing another resume",
@@ -53,6 +60,18 @@ void CheckRoundTrip(TestState& state) {
     Check(state, "completion consumes the run and rejects replay or rearming",
           Rejected(run.trip.Observe(kResumeExit)) && run.Prepare() &&
               !run.trip.Begin(kRun, run.code, run.result));
+}
+
+void CheckUnauthorizedResumeExit(TestState& state) {
+    ProbeRun run;
+    const bool armed = run.Prepare() && run.trip.Begin(kRun, run.code, run.result);
+    run.WriteSlots(kRun.ticket, 0);
+    const auto first = run.trip.Observe(kLaunchExit);
+    run.WriteSlots(kRun.ticket, ~kRun.ticket);
+    Check(state, "a matching second exit without resume authorization is rejected",
+          armed && first.action == VmxProbeRoundAction::AwaitResume &&
+              Rejected(run.trip.Observe(kResumeExit)) &&
+              Rejected(run.trip.AuthorizeResume(kResumeRequest)));
 }
 
 void CheckBeginRejections(TestState& state) {
@@ -123,7 +142,10 @@ void CheckResumeRejections(TestState& state) {
         ProbeRun run;
         if (!run.Prepare() || !run.trip.Begin(kRun, run.code, run.result)) return false;
         run.WriteSlots(kRun.ticket, 0);
-        if (run.trip.Observe(kLaunchExit).action != VmxProbeRoundAction::Resume) return false;
+        if (run.trip.Observe(kLaunchExit).action != VmxProbeRoundAction::AwaitResume ||
+            run.trip.AuthorizeResume(kResumeRequest).action != VmxProbeRoundAction::Resume) {
+            return false;
+        }
         run.WriteSlots(first, second);
         return Rejected(run.trip.Observe(observation)) && Rejected(run.trip.Observe(kResumeExit));
     };
@@ -147,9 +169,43 @@ void CheckResumeRejections(TestState& state) {
     bad.observed_tsc = kRun.deadline_tsc + 1U;
     Check(state, "a late resumed exit cannot complete within a new time window",
           rejects(bad, kRun.ticket, ~kRun.ticket));
-    bad.observed_tsc = kLaunchExit.observed_tsc - 1U;
-    Check(state, "a resumed exit timestamp must not precede the first exit observation",
+    bad.observed_tsc = kResumeRequest.now_tsc - 1U;
+    Check(state, "a resumed exit timestamp must not precede authorization",
           rejects(bad, kRun.ticket, ~kRun.ticket));
+}
+
+void CheckResumeAuthorizationRejections(TestState& state) {
+    const auto rejects = [](const VmxProbeResumeRequest& request, u32 first_marker,
+                            u32 second_marker = 0) {
+        ProbeRun run;
+        if (!run.Prepare() || !run.trip.Begin(kRun, run.code, run.result)) return false;
+        run.WriteSlots(kRun.ticket, 0);
+        if (run.trip.Observe(kLaunchExit).action != VmxProbeRoundAction::AwaitResume) return false;
+        run.WriteSlots(first_marker, second_marker);
+        if (!Rejected(run.trip.AuthorizeResume(request))) return false;
+        run.WriteSlots(kRun.ticket, 0);
+        return Rejected(run.trip.AuthorizeResume(kResumeRequest));
+    };
+    auto bad = kResumeRequest;
+    bad.now_tsc = kRun.deadline_tsc;
+    Check(state, "authorization at the trial deadline leaves no continuation",
+          rejects(bad, kRun.ticket));
+    bad.now_tsc = kLaunchExit.observed_tsc - 1U;
+    Check(state, "a clock regression between observation and authorization aborts the trial",
+          rejects(bad, kRun.ticket));
+    bad = kResumeRequest;
+    ++bad.identity.logical_index;
+    Check(state, "a different CPU cannot authorize resume", rejects(bad, kRun.ticket));
+    bad = kResumeRequest;
+    ++bad.identity.generation;
+    Check(state, "a different mapping generation cannot authorize resume", rejects(bad, kRun.ticket));
+    bad = kResumeRequest;
+    bad.entry_sequence = kRun.launch_sequence;
+    Check(state, "the launch ordinal cannot authorize resume", rejects(bad, kRun.ticket));
+    Check(state, "authorization requires the first result marker to remain intact",
+          rejects(kResumeRequest, 0));
+    Check(state, "an early second marker prevents resume authorization",
+          rejects(kResumeRequest, kRun.ticket, ~kRun.ticket));
 }
 
 void CheckRoundTripAbort(TestState& state) {
@@ -172,20 +228,33 @@ void CheckRoundTripAbort(TestState& state) {
     const bool resume_armed = run->Prepare() && run->trip.Begin(kRun, run->code, run->result);
     run->WriteSlots(kRun.ticket, 0);
     const auto launch_exit = run->trip.Observe(kLaunchExit);
+    const auto authorization = run->trip.AuthorizeResume(kResumeRequest);
     run->trip.Abort();
     run->WriteSlots(kRun.ticket, ~kRun.ticket);
     Check(state, "aborting between entries rejects a matching delayed resume observation",
-          resume_armed && launch_exit.action == VmxProbeRoundAction::Resume &&
+          resume_armed && launch_exit.action == VmxProbeRoundAction::AwaitResume &&
+              authorization.action == VmxProbeRoundAction::Resume &&
               Rejected(run->trip.Observe(kResumeExit)));
+
+    run = std::make_unique<ProbeRun>();
+    const bool ready_armed = run->Prepare() && run->trip.Begin(kRun, run->code, run->result);
+    run->WriteSlots(kRun.ticket, 0);
+    const auto ready = run->trip.Observe(kLaunchExit);
+    run->trip.Abort();
+    Check(state, "cancelling a ready trial suppresses resume authorization",
+          ready_armed && ready.action == VmxProbeRoundAction::AwaitResume &&
+              Rejected(run->trip.AuthorizeResume(kResumeRequest)));
 }
 
 }  // namespace
 
 void RunVmxProbeRoundTripContract(TestState& state) {
     CheckRoundTrip(state);
+    CheckUnauthorizedResumeExit(state);
     CheckBeginRejections(state);
     CheckLaunchRejections(state);
     CheckResumeRejections(state);
+    CheckResumeAuthorizationRejections(state);
     CheckRoundTripAbort(state);
 }
 
