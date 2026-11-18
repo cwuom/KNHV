@@ -7,6 +7,7 @@
 namespace knhv {
 
 constexpr u32 kSyntheticGuestDataBytes = 64U * 1024U;
+constexpr u32 kSyntheticGuestSlots = 4U;
 constexpr u32 kSyntheticPagingLevels = 4U;
 constexpr u32 kSyntheticEntriesPerTable = kNestedPageSize / sizeof(u64);
 
@@ -32,17 +33,22 @@ static_assert(sizeof(SyntheticGuestPages) ==
 // the session lock serializes every use and revocation of this binding
 struct SyntheticGuestBacking {
     SyntheticGuestPages* pages;
+    HvSessionKey owner;
+    GuestAddressSpace operand_space;
     SyntheticOperandFailure last_instruction_failure;
+    u32 slot;
     bool observing_instruction;
 };
 
 bool InitializeSyntheticGuestBacking(SyntheticGuestBacking& backing,
-                                     SyntheticGuestPages& pages, u32 revision);
+                                     SyntheticGuestPages& pages,
+                                     const HvSessionKey& owner, u32 slot, u32 revision);
 void ResetSyntheticGuestBacking(SyntheticGuestBacking& backing);
 NestedMemory BindSyntheticGuestBacking(SyntheticGuestBacking& backing);
 // the caller must serialize dispatch with all uses of the session backing
 NestedResult DispatchSyntheticInstruction(SyntheticGuestBacking& backing,
                                           NestedVcpu& vcpu,
+                                          const HvSessionKey& owner,
                                           const VmxInstruction& instruction,
                                           u64 request_id);
 GuestMemoryResult WalkSyntheticGuestOperand(

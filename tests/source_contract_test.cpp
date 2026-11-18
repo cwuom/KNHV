@@ -187,6 +187,7 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               {"const VmxInstruction instruction = input->instruction;",
                "KeAcquireSpinLock(&extension->state_lock",
                "DispatchSyntheticInstruction(session->guest_memory",
+               "session->nested_vcpu, session_key, instruction, request_id",
                "KeReleaseSpinLock(&extension->state_lock"}));
     Check(state, "nested ABI is versioned and size checked",
           Contains(abi, "kAbiVersion") &&

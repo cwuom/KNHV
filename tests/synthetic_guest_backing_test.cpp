@@ -12,6 +12,8 @@ namespace {
 
 constexpr auto kRead = static_cast<knhv::u32>(knhv::NestedMemoryAccess::Read);
 constexpr auto kWrite = static_cast<knhv::u32>(knhv::NestedMemoryAccess::Write);
+constexpr knhv::HvSessionKey kSession{1, 7, 0};
+constexpr knhv::HvSessionKey kOtherSession{2, 9, 0};
 
 void CheckOwnedStorage(TestState& state) {
     auto first = std::make_unique<knhv::SyntheticGuestBacking>();
@@ -20,9 +22,17 @@ void CheckOwnedStorage(TestState& state) {
     auto second_pages = std::make_unique<knhv::SyntheticGuestPages>();
     Check(state, "uninitialized synthetic backing cannot expose callbacks",
           knhv::BindSyntheticGuestBacking(*first).read == nullptr);
+    Check(state, "guest backing rejects an incomplete session identity",
+          !knhv::InitializeSyntheticGuestBacking(*first, *first_pages, {1, 0, 0}, 0, 7U) &&
+              !knhv::InitializeSyntheticGuestBacking(*first, *first_pages, {0, 7, 0}, 0, 7U) &&
+              !knhv::InitializeSyntheticGuestBacking(*first, *first_pages, {1, 7, 1}, 0, 7U) &&
+              first->pages == nullptr);
+    Check(state, "guest backing rejects an unallocated slot index",
+          !knhv::InitializeSyntheticGuestBacking(*first, *first_pages, kSession,
+                                                 knhv::kSyntheticGuestSlots, 7U));
     const bool initialized =
-        knhv::InitializeSyntheticGuestBacking(*first, *first_pages, 7U) &&
-        knhv::InitializeSyntheticGuestBacking(*second, *second_pages, 9U);
+        knhv::InitializeSyntheticGuestBacking(*first, *first_pages, kSession, 0, 7U) &&
+        knhv::InitializeSyntheticGuestBacking(*second, *second_pages, kOtherSession, 1, 9U);
     const auto memory = knhv::BindSyntheticGuestBacking(*first);
     const auto other = knhv::BindSyntheticGuestBacking(*second);
     const bool bound = initialized && memory.translate && memory.read && memory.write &&
@@ -30,7 +40,7 @@ void CheckOwnedStorage(TestState& state) {
     Check(state, "initialized synthetic sessions each bind owned storage", bound);
     if (!bound) return;
     Check(state, "a live guest backing binding cannot be replaced",
-          !knhv::InitializeSyntheticGuestBacking(*first, *second_pages, 15U) &&
+          !knhv::InitializeSyntheticGuestBacking(*first, *second_pages, kOtherSession, 1, 15U) &&
               first->pages == first_pages.get() && second->pages == second_pages.get());
 
     knhv::u64 gpa = ~0ULL;
@@ -41,11 +51,23 @@ void CheckOwnedStorage(TestState& state) {
               memory.read(memory.context, gpa, &region, sizeof(region)) &&
               region == 2ULL * knhv::kNestedPageSize);
     knhv::u32 revision = 0;
-    Check(state, "synthetic VMX regions remain directly readable as data",
-          memory.read(memory.context, knhv::kNestedPageSize, &revision,
+    Check(state, "distinct operand CR3 roots resolve the same linear address within each slot",
+          first->operand_space.cr3 != second->operand_space.cr3 &&
+              memory.translate(memory.context, knhv::kNestedPageSize, &gpa, kRead) &&
+              memory.read(memory.context, gpa, &revision,
                       sizeof(revision)) && revision == 7U &&
-              other.read(other.context, knhv::kNestedPageSize, &revision,
+              other.translate(other.context, knhv::kNestedPageSize, &gpa, kRead) &&
+              other.read(other.context, gpa, &revision,
                          sizeof(revision)) && revision == 9U);
+    const auto saved_link = first_pages->tables[0][0];
+    first_pages->tables[0][0] = second->operand_space.cr3 | 3U;
+    knhv::GuestLinearTranslation invalid{};
+    Check(state, "a paging link into another slot fails without crossing its backing",
+          knhv::WalkSyntheticGuestOperand(*first, 0, knhv::GuestAccess::Read,
+                                           &invalid).outcome ==
+                  knhv::GuestMemoryOutcome::L0Failure && invalid.page_size == 0 &&
+              other.translate(other.context, 0, &gpa, kRead) && gpa == 0);
+    first_pages->tables[0][0] = saved_link;
 
     const knhv::u64 last = knhv::kSyntheticGuestDataBytes - 1ULL;
     const std::array<knhv::u8, 2> source{{0xC5U, 0x32U}};
@@ -78,7 +100,8 @@ void CheckOwnedStorage(TestState& state) {
               other.read(other.context, knhv::kNestedPageSize, &revision,
                          sizeof(revision)) && revision == 9U);
     knhv::ResetSyntheticGuestBacking(*first);
-    const bool rebound = knhv::InitializeSyntheticGuestBacking(*first, *first_pages, 11U);
+    const bool rebound =
+        knhv::InitializeSyntheticGuestBacking(*first, *first_pages, kOtherSession, 0, 11U);
     const auto recycled = knhv::BindSyntheticGuestBacking(*first);
     Check(state, "recycled synthetic storage starts with fresh data",
           rebound && recycled.read && recycled.read(recycled.context, last, &value, 1) &&
@@ -91,9 +114,20 @@ void CheckOperandFault(TestState& state) {
     auto backing = std::make_unique<knhv::SyntheticGuestBacking>();
     auto pages = std::make_unique<knhv::SyntheticGuestPages>();
     knhv::GuestLinearTranslation translation{};
-    const bool initialized = knhv::InitializeSyntheticGuestBacking(*backing, *pages, 1U);
+    const bool initialized =
+        knhv::InitializeSyntheticGuestBacking(*backing, *pages, kSession, 0, 1U);
     Check(state, "the operand checks bind a complete guest page slot", initialized);
     if (!initialized) return;
+    const auto bound_root = backing->operand_space.cr3;
+    backing->operand_space.cr3 = bound_root + knhv::kNestedPageSize;
+    translation = {1, knhv::kNestedPageSize};
+    const auto wrong_root = knhv::WalkSyntheticGuestOperand(
+        *backing, 0, knhv::GuestAccess::Read, &translation);
+    Check(state, "a different private root cannot replace the bound operand CR3",
+          wrong_root.outcome == knhv::GuestMemoryOutcome::L0Failure &&
+              translation.page_size == 0 && translation.guest_physical == 0 &&
+              knhv::BindSyntheticGuestBacking(*backing).context == nullptr);
+    backing->operand_space.cr3 = bound_root;
     auto result = knhv::WalkSyntheticGuestOperand(
         *backing, knhv::kSyntheticGuestDataBytes, knhv::GuestAccess::Read,
         &translation);
@@ -207,7 +241,7 @@ void CheckFailureObservation(TestState& state, knhv::SyntheticGuestBacking& back
     auto& leaf = backing.pages->tables[knhv::kSyntheticPagingLevels - 1U][1];
     const auto saved_leaf = leaf;
     leaf = 0;
-    auto result = knhv::DispatchSyntheticInstruction(backing, vcpu, instruction, 41U);
+    auto result = knhv::DispatchSyntheticInstruction(backing, vcpu, kSession, instruction, 41U);
     Check(state, "synthetic dispatch preserves the second-page write fault",
           result.status == knhv::HvStatus::VmfailInvalid &&
               failure.request_id == 41U && failure.address == knhv::kNestedPageSize &&
@@ -221,7 +255,7 @@ void CheckFailureObservation(TestState& state, knhv::SyntheticGuestBacking& back
               failure.memory.fault.updates_cr2);
 
     leaf = knhv::kSyntheticGuestDataBytes | 3U;
-    result = knhv::DispatchSyntheticInstruction(backing, vcpu, instruction, 42U);
+    result = knhv::DispatchSyntheticInstruction(backing, vcpu, kSession, instruction, 42U);
     Check(state, "synthetic dispatch distinguishes a private translation target",
           result.status == knhv::HvStatus::VmfailInvalid &&
               failure.request_id == 42U && failure.address == knhv::kNestedPageSize &&
@@ -237,7 +271,7 @@ void CheckFailureObservation(TestState& state, knhv::SyntheticGuestBacking& back
     instruction.opcode = knhv::VmxOpcode::Vmptrld;
     instruction.linear_operand = operand_address;
     instruction.destination = 0;
-    result = knhv::DispatchSyntheticInstruction(backing, vcpu, instruction, 43U);
+    result = knhv::DispatchSyntheticInstruction(backing, vcpu, kSession, instruction, 43U);
     Check(state, "synthetic dispatch distinguishes unavailable physical region",
           seeded && result.status == knhv::HvStatus::VmfailValid &&
               vcpu.current_vmcs_gpa == current_vmcs &&
@@ -251,11 +285,85 @@ void CheckFailureObservation(TestState& state, knhv::SyntheticGuestBacking& back
     instruction.flags = knhv::kInstructionOperandIsRegister;
     instruction.linear_operand = 0;
     instruction.encoding = knhv::kVmcsFieldGuestRip;
-    result = knhv::DispatchSyntheticInstruction(backing, vcpu, instruction, 44U);
+    result = knhv::DispatchSyntheticInstruction(backing, vcpu, kSession, instruction, 44U);
     Check(state, "synthetic dispatch clears a previous observation on the next request",
           result.status == knhv::HvStatus::Success &&
               failure.request_id == 44U && failure.stage == SyntheticFailureStage::None &&
               failure.memory.outcome == GuestMemoryOutcome::Success);
+
+    const auto binding = vcpu.memory;
+    vcpu.memory.context = nullptr;
+    result = knhv::DispatchSyntheticInstruction(backing, vcpu, kSession, instruction, 45U);
+    Check(state, "synthetic dispatch requires the vCPU to use the session backing",
+          result.status == knhv::HvStatus::NestedUnavailable &&
+              result.action == knhv::NestedAction::VirtualUnsupported &&
+              failure.request_id == 44U && vcpu.current_vmcs_gpa == current_vmcs);
+    vcpu.memory = binding;
+}
+
+void CheckDispatchIdentity(TestState& state, knhv::SyntheticGuestBacking& backing,
+                           knhv::NestedVcpu& vcpu) {
+    knhv::VmxInstruction instruction = {};
+    instruction.version = knhv::kNestedModelVersion;
+    instruction.size = sizeof(instruction);
+    instruction.instruction_length = 3;
+    instruction.opcode = knhv::VmxOpcode::Vmxoff;
+    const auto previous_request = backing.last_instruction_failure.request_id;
+    const auto generation = vcpu.generation;
+    const auto rejects_without_mutation = [&](const knhv::HvSessionKey& key) {
+        const auto result = knhv::DispatchSyntheticInstruction(
+            backing, vcpu, key, instruction, 46U);
+        return result.status == knhv::HvStatus::NestedUnavailable &&
+               result.action == knhv::NestedAction::VirtualUnsupported &&
+               vcpu.vmxon_active != 0 && vcpu.generation == generation &&
+               backing.last_instruction_failure.request_id == previous_request;
+    };
+    Check(state, "a different session cannot dispatch against the owned backing",
+          rejects_without_mutation(kOtherSession));
+    Check(state, "a stale session generation cannot dispatch against the current binding",
+          rejects_without_mutation({kSession.client_id, kSession.generation - 1U, 0}));
+    const auto bound_root = backing.operand_space.cr3;
+    backing.operand_space.cr3 += knhv::kNestedPageSize;
+    Check(state, "an operand-free instruction still requires the frozen operand CR3",
+          rejects_without_mutation(kSession));
+    backing.operand_space.cr3 = bound_root;
+    const auto saved_write = vcpu.memory.write;
+    vcpu.memory.write = nullptr;
+    Check(state, "dispatch requires all callbacks from the validated binding",
+          rejects_without_mutation(kSession));
+    vcpu.memory.write = saved_write;
+    const auto admission = vcpu.admission;
+    knhv::NestedAdmissionDecision foreign = {};
+    const bool switched =
+        knhv::BuildSyntheticNestedAdmission(kOtherSession.client_id, &foreign) &&
+        knhv::BindNestedAdmission(&vcpu, &foreign);
+    Check(state, "an active vCPU must belong to the backing owner",
+          switched && rejects_without_mutation(kSession));
+    vcpu.admission = admission;
+}
+
+void CheckDispatchAfterAdmissionReset(TestState& state,
+                                      knhv::SyntheticGuestBacking& backing,
+                                      knhv::NestedVcpu& vcpu) {
+    knhv::ResetNestedAdmission(&vcpu);
+    knhv::VmxInstruction instruction = {};
+    instruction.version = knhv::kNestedModelVersion;
+    instruction.size = sizeof(instruction);
+    instruction.instruction_length = 3;
+    instruction.opcode = knhv::VmxOpcode::Vmxon;
+    const auto blocked = knhv::DispatchSyntheticInstruction(
+        backing, vcpu, kSession, instruction, 70U);
+    Check(state, "an inactive session keeps the validated instruction length",
+          blocked.status == knhv::HvStatus::NestedUnavailable &&
+              blocked.action == knhv::NestedAction::VirtualUnsupported &&
+              blocked.instruction_length == instruction.instruction_length &&
+              vcpu.vmxon_active == 0);
+    instruction.size = 0;
+    const auto malformed = knhv::DispatchSyntheticInstruction(
+        backing, vcpu, kSession, instruction, 71U);
+    Check(state, "an inactive session still reports a malformed instruction",
+          malformed.status == knhv::HvStatus::InvalidParameter &&
+              vcpu.vmxon_active == 0);
 }
 
 void CheckTargetProbe(TestState& state, knhv::SyntheticGuestBacking& backing,
@@ -265,7 +373,7 @@ void CheckTargetProbe(TestState& state, knhv::SyntheticGuestBacking& backing,
     knhv::u64 request_id = 100U;
     const auto send = [&](const knhv::VmxInstruction& instruction,
                           knhv::NestedResult& result) {
-        result = knhv::DispatchSyntheticInstruction(backing, vcpu, instruction,
+        result = knhv::DispatchSyntheticInstruction(backing, vcpu, kSession, instruction,
                                                    request_id++);
         return true;
     };
@@ -302,11 +410,12 @@ void CheckLegacyDispatch(TestState& state) {
     knhv::NestedCapabilities capabilities = {};
     knhv::InitializeNestedCapabilities(&capabilities);
     const bool initialized = knhv::InitializeSyntheticGuestBacking(
-        *backing, *pages, capabilities.vmx_revision);
+        *backing, *pages, kSession, 0, capabilities.vmx_revision);
     const auto memory = knhv::BindSyntheticGuestBacking(*backing);
     knhv::InitializeNestedVcpu(vcpu.get(), &capabilities, &memory);
     knhv::NestedAdmissionDecision admission = {};
-    const bool admitted = initialized && knhv::BuildSyntheticNestedAdmission(1U, &admission) &&
+    const bool admitted = initialized &&
+                          knhv::BuildSyntheticNestedAdmission(kSession.client_id, &admission) &&
                           knhv::BindNestedAdmission(vcpu.get(), &admission);
     Check(state, "synthetic backing remains usable under laboratory admission", admitted);
     if (!admitted) return;
@@ -351,10 +460,12 @@ void CheckLegacyDispatch(TestState& state) {
               vcpu->current_vmcs_gpa == region_low);
     CheckSplitWrites(state, *backing, *vcpu);
     CheckFailureObservation(state, *backing, *vcpu);
+    CheckDispatchIdentity(state, *backing, *vcpu);
     CheckTargetProbe(state, *backing, *vcpu);
     Check(state, "synthetic VMXOFF still completes after an operand failure",
           invoke(knhv::VmxOpcode::Vmxoff).status == knhv::HvStatus::Success &&
               vcpu->vmxon_active == 0);
+    CheckDispatchAfterAdmissionReset(state, *backing, *vcpu);
 }
 
 }  // namespace

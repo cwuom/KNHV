@@ -7,7 +7,7 @@
 
 namespace knhv {
 
-constexpr u32 kMaxClientSessions = 4U;
+constexpr u32 kMaxClientSessions = kSyntheticGuestSlots;
 
 struct KnHvClientSession {
     u8 active;

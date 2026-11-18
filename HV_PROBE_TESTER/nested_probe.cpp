@@ -723,6 +723,22 @@ void PrintUsage() {
               "[--device \\\\.\\KNHVNestedTest]");
 }
 
+bool CheckSlotOperands(HANDLE device, knhv::u64& request_id,
+                       const knhv::HvSessionKey& session) {
+    auto instruction = MakeInstruction(knhv::VmxOpcode::Vmxon);
+    instruction.linear_operand = kVmxonOperandLinear;
+    knhv::NestedResult result = {};
+    if (!SendInstruction(device, request_id++, session, instruction, &result) ||
+        result.status != knhv::HvStatus::Success ||
+        result.action != knhv::NestedAction::ResumeL1) {
+        return false;
+    }
+    instruction = MakeInstruction(knhv::VmxOpcode::Vmxoff);
+    return SendInstruction(device, request_id++, session, instruction, &result) &&
+           result.status == knhv::HvStatus::Success &&
+           result.action == knhv::NestedAction::ResumeL1;
+}
+
 bool CheckReclaimedSessionSlots(const wchar_t* device_name, knhv::u64& request_id) {
     constexpr unsigned expected_slots = 4U;
     for (unsigned round = 0; round < 2U; ++round) {
@@ -734,6 +750,8 @@ bool CheckReclaimedSessionSlots(const wchar_t* device_name, knhv::u64& request_i
             if (!RegisterClient(device, request_id++, &response) ||
                 response.status != knhv::HvStatus::Success ||
                 response.client_id == 0 || response.generation == 0) break;
+            const knhv::HvSessionKey key{response.client_id, response.generation, 0};
+            if (!CheckSlotOperands(device, request_id, key)) break;
         }
         // closing the file releases every session without a separate release request
         const bool closed = CloseHandle(device) != FALSE;

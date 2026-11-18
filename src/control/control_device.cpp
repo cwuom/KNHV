@@ -129,11 +129,12 @@ KnHvClientSession* AllocateSession(KnHvDeviceExtension* extension,
 
 bool InitializeNestedSession(KnHvDeviceExtension& extension, KnHvClientSession* session) {
     if (session == nullptr || extension.synthetic_guest_pages == nullptr) return false;
-    const auto slot = session - extension.sessions;
+    const auto slot = static_cast<u32>(session - extension.sessions);
     NestedCapabilities capabilities = {};
     InitializeNestedCapabilities(&capabilities);
+    const HvSessionKey owner{session->status.client_id, session->status.generation, 0};
     if (!InitializeSyntheticGuestBacking(session->guest_memory,
-            extension.synthetic_guest_pages[slot], capabilities.vmx_revision)) return false;
+            extension.synthetic_guest_pages[slot], owner, slot, capabilities.vmx_revision)) return false;
     const NestedMemory memory = BindSyntheticGuestBacking(session->guest_memory);
     InitializeNestedVcpu(&session->nested_vcpu, &capabilities, &memory);
     // this auxiliary device is a laboratory model, never a hardware owner
@@ -660,7 +661,7 @@ NTSTATUS HandleNestedInstruction(KnHvDeviceExtension* extension,
         return SetIrpResult(irp, STATUS_INVALID_HANDLE, 0);
     }
     response.result = DispatchSyntheticInstruction(session->guest_memory,
-        session->nested_vcpu, instruction, request_id);
+        session->nested_vcpu, session_key, instruction, request_id);
     KeReleaseSpinLock(&extension->state_lock, old_irql);
     *output = response;
     return SetIrpResult(irp, STATUS_SUCCESS, sizeof(*output));
