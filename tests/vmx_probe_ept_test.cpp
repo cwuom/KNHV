@@ -621,10 +621,30 @@ ProbeBackingFixture::ProbeBackingFixture(const knhv::VmxProbeEptIdentity& identi
     space_ = knhv::PrepareVmxProbeGuestTables(guest_tables_);
     space_.max_physical_address_bits = kPhysicalBits;
     guest_copy = guest_tables_;
+
+    using namespace knhv;
+    auto& sample = vmcs_observation.sample;
+    sample.size = sizeof(sample);
+    sample.version = kVmxCapabilityContractVersion;
+    sample.logical_index = identity.logical_index;
+    sample.processor_number = identity.logical_index;
+    sample.generation = identity.generation;
+    sample.status = kVmxCapabilitySampleCollected;
+    sample.vmx_basic = 1ULL | (static_cast<u64>(kEptPageSize) << 32U) | (6ULL << 50U);
+    const VmxControlCapability pair{
+        sizeof(VmxControlCapability), kVmxCapabilityContractVersion,
+        static_cast<u32>(VmxControlEncoding::Pair32), 0, 0, 0};
+    sample.pin_controls = sample.primary_controls = sample.secondary_controls =
+        sample.exit_controls = sample.entry_controls = pair;
+    sample.tertiary_controls = pair;
+    sample.tertiary_controls.encoding = static_cast<u32>(VmxControlEncoding::AllowedOne64);
+    vmcs_observation.address = {identity.generation, identity.logical_index, kPhysicalBits,
+                                VmxProbeNxState::Supported};
+    (void)PrepareVmxProbeVmcsPage(vmcs_observation, inventory_, kProbeVmcsFrame, vmcs_page);
 }
 
 knhv::VmxProbeResidentBacking ProbeBackingFixture::View() const {
-    return {inventory_, image_, kTableFrames, space_, guest_tables_, readback_, Lookup, true};
+    return {inventory_, image_, kTableFrames, space_, guest_tables_, readback_, Lookup, true, &vmcs_};
 }
 
 bool ProbeBackingFixture::Read(void* context, knhv::u64 physical, void* destination,

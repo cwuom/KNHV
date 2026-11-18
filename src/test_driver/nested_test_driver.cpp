@@ -168,9 +168,9 @@ NTSTATUS PrepareResidentVmcsPage(ProbeSelftestStorage& storage,
     if (!IsVmxCapabilitySampleUsable(&observation.sample)) return STATUS_NOT_SUPPORTED;
     // keep the VMCS address outside the inventory walked by the guest and EPT readers
     storage.vmcs_frame = static_cast<u64>(MmGetPhysicalAddress(&storage.vmcs).QuadPart);
-    const u32 revision = static_cast<u32>(observation.sample.vmx_basic & kVmxBasicRevisionMask);
+    const VmxProbeVmcsBacking vmcs{storage.vmcs_frame, observation, storage.vmcs};
     return PrepareVmxProbeVmcsPage(observation, storage.inventory, storage.vmcs_frame, storage.vmcs) &&
-           VerifyVmxProbeVmcsPage(storage.vmcs, revision) ? STATUS_SUCCESS : STATUS_DATA_ERROR;
+           VerifyUnexposedVmxProbeVmcs(vmcs, storage.inventory) ? STATUS_SUCCESS : STATUS_DATA_ERROR;
 }
 
 ResidentProbeSelftestResult PrepareResidentProbe(ProbeSelftestStorage& storage,

@@ -41,7 +41,7 @@ bool MatchesHardwareBinding(const VmxProbeHardwareBinding& actual,
                             const VmxProbeHardwareBinding& expected) {
     return MatchesProbeIdentity(actual.identity, expected.identity) &&
            actual.launch_sequence == expected.launch_sequence &&
-           actual.vmcs_id == expected.vmcs_id && actual.ept_pointer == expected.ept_pointer;
+           actual.vmcs_frame == expected.vmcs_frame && actual.ept_pointer == expected.ept_pointer;
 }
 
 bool MatchesPageInventory(const VmxProbePageInventory& actual,
@@ -158,7 +158,7 @@ bool VmxProbeRoundTrip::Begin(const VmxProbeRoundRequest& request,
 
 VmxProbeBackingStatus VmxProbeRoundTrip::CheckResidentBacking(
     const VmxProbeResidentBacking& backing, u64 ept_pointer) const {
-    if (phase_ != Phase::LaunchReady || hardware_.vmcs_id != 0) {
+    if (phase_ != Phase::LaunchReady || hardware_.vmcs_frame != 0) {
         return VmxProbeBackingStatus::InvalidTrial;
     }
     return CheckBackingContents(backing, ept_pointer, false);
@@ -194,9 +194,13 @@ VmxProbeBackingStatus VmxProbeRoundTrip::CheckBackingContents(
 
 bool VmxProbeRoundTrip::RetainForHardware(const VmxProbeHardwareBinding& binding,
                                           const VmxProbeResidentBacking& backing) {
-    if (phase_ != Phase::LaunchReady || hardware_.vmcs_id != 0 || binding.vmcs_id == 0 ||
+    const auto* vmcs = backing.vmcs;
+    if (phase_ != Phase::LaunchReady || hardware_.vmcs_frame != 0 || vmcs == nullptr ||
+        binding.vmcs_frame != vmcs->frame ||
+        vmcs->observation.address.physical_bits != backing.space.max_physical_address_bits ||
         !MatchesProbeIdentity(binding.identity, request_.identity) ||
         binding.launch_sequence != request_.launch_sequence ||
+        !VerifyUnexposedVmxProbeVmcs(*vmcs, backing.inventory) ||
         CheckResidentBacking(backing, binding.ept_pointer) != VmxProbeBackingStatus::Ready) {
         return false;
     }
@@ -211,7 +215,7 @@ bool VmxProbeRoundTrip::RetainForHardware(const VmxProbeHardwareBinding& binding
 
 VmxProbeBackingStatus VmxProbeRoundTrip::VerifyEntryBacking(
     const VmxProbeHardwareBinding& binding, const VmxProbeResidentBacking& backing) {
-    if (hardware_.vmcs_id == 0 || (phase_ != Phase::LaunchReady && phase_ != Phase::ResumeReady)) {
+    if (hardware_.vmcs_frame == 0 || (phase_ != Phase::LaunchReady && phase_ != Phase::ResumeReady)) {
         return VmxProbeBackingStatus::InvalidTrial;
     }
     if (!MatchesHardwareBinding(binding, hardware_) ||
@@ -247,7 +251,7 @@ void VmxProbeRoundTrip::Abort() noexcept {
 bool VmxProbeRoundTrip::AcknowledgeRecovery(const VmxProbeHardwareBinding& binding,
                                             u64 last_entry_sequence,
                                             VmxProbeRecoveryStep step) {
-    if (phase_ != Phase::Terminal || hardware_.vmcs_id == 0 ||
+    if (phase_ != Phase::Terminal || hardware_.vmcs_frame == 0 ||
         last_entry_sequence != last_authorized_entry_sequence_ ||
         !MatchesHardwareBinding(binding, hardware_) ||
         recovery_steps_ >= kRecoveryStepCount || static_cast<u32>(step) != recovery_steps_) {
@@ -259,7 +263,7 @@ bool VmxProbeRoundTrip::AcknowledgeRecovery(const VmxProbeHardwareBinding& bindi
 
 bool VmxProbeRoundTrip::TryReleasePages() {
     if (phase_ != Phase::Terminal ||
-        (hardware_.vmcs_id != 0 && recovery_steps_ != kRecoveryStepCount)) {
+        (hardware_.vmcs_frame != 0 && recovery_steps_ != kRecoveryStepCount)) {
         return false;
     }
     phase_ = Phase::Released;
@@ -282,7 +286,7 @@ VmxProbeRoundDecision VmxProbeRoundTrip::AuthorizeEntry(
     const bool resuming = phase_ == Phase::ResumeReady;
     const auto entry = resuming ? VmxProbeRoundEntry::Resume : VmxProbeRoundEntry::Launch;
     const u64 entry_sequence = request_.launch_sequence + (resuming ? 1U : 0U);
-    if (hardware_.vmcs_id == 0 || verified_entry_sequence_ != entry_sequence ||
+    if (hardware_.vmcs_frame == 0 || verified_entry_sequence_ != entry_sequence ||
         !MatchesProbeIdentity(request.identity, request_.identity) ||
         request.entry != entry || request.entry_sequence != entry_sequence ||
         !IsWithinTimeWindow(request.now_tsc) ||

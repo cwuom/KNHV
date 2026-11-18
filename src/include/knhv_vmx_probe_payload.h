@@ -2,7 +2,7 @@
 
 #include "knhv_ept12_walk.h"
 #include "knhv_vmx_probe_guest.h"
-#include "knhv_vmx_probe_timer.h"
+#include "knhv_vmx_probe_preflight.h"
 
 namespace knhv {
 
@@ -61,7 +61,7 @@ struct VmxProbeRoundDecision {
 struct VmxProbeHardwareBinding {
     VmxProbeEptIdentity identity;
     u64 launch_sequence;
-    u64 vmcs_id;
+    u64 vmcs_frame;
     u64 ept_pointer;
 };
 
@@ -77,6 +77,7 @@ struct VmxProbeResidentBacking {
     const Ept12Memory& readback;
     VmxProbeLookupPayloadFn lookup_payload;
     bool nx_supported;
+    const VmxProbeVmcsBacking* vmcs = nullptr;
 };
 
 enum class VmxProbeBackingStatus : u32 {
@@ -99,7 +100,7 @@ public:
                const VmxProbePayloadPage& result);
     VmxProbeBackingStatus CheckResidentBacking(const VmxProbeResidentBacking& backing,
                                                 u64 ept_pointer) const;
-    // retain the private pages before any operation could expose them to hardware
+    // verify and retain the private pages before any operation could expose them to hardware
     bool RetainForHardware(const VmxProbeHardwareBinding& binding,
                            const VmxProbeResidentBacking& backing);
     VmxProbeRoundDecision Observe(const VmxProbeRoundExit& observation);

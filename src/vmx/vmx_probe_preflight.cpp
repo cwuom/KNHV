@@ -58,6 +58,28 @@ bool IsProbeVmcsFrameInRange(u64 frame, u64 extent) {
            frame <= extent - kVmxRegionPageBytes;
 }
 
+u32 ProbeVmcsRevision(const VmxProbeCapabilityObservation& observation,
+                      const VmxProbePageInventory& inventory, u64 vmcs_frame) {
+    const auto& sample = observation.sample;
+    const auto& address = observation.address;
+    const auto& identity = inventory.identity;
+    if (!IsVmxCapabilitySampleUsable(&sample) || !SupportsProbeRegionFormat(sample.vmx_basic) ||
+        sample.generation != address.generation || sample.generation != identity.generation ||
+        sample.logical_index != address.logical_index || sample.logical_index != identity.logical_index ||
+        identity.session.client_id == 0 || identity.session.generation == 0 ||
+        identity.session.reserved != 0 || !IsVmxProbePhysicalWidthValid(address.physical_bits) ||
+        inventory.count < kVmxProbeGuestPageCount + kVmxProbeEptTableCount ||
+        inventory.count > kVmxProbePageLimit) return 0;
+
+    const u64 extent = 1ULL << address.physical_bits;
+    if (!IsProbeVmcsFrameInRange(vmcs_frame, extent)) return 0;
+    for (u32 index = 0; index < inventory.count; ++index) {
+        const u64 frame = inventory.pages[index].backing_physical;
+        if (!IsProbeVmcsFrameInRange(frame, extent) || frame == vmcs_frame) return 0;
+    }
+    return static_cast<u32>(sample.vmx_basic & kVmxBasicRevisionMask);
+}
+
 VmxProbeAddressSample ReadProbeAddress(const VmxProbeCaptureSource& source,
                                        const VmxProbeCaptureCpu& cpu) {
     u32 registers[4]{};
@@ -183,26 +205,10 @@ VmxProbeCapabilityObservation CollectVmxProbeCapabilityObservation(
 bool PrepareVmxProbeVmcsPage(const VmxProbeCapabilityObservation& observation,
                              const VmxProbePageInventory& inventory,
                              u64 vmcs_frame, VmxProbeVmcsPage& page) {
-    const auto& sample = observation.sample;
-    const auto& address = observation.address;
-    const auto& identity = inventory.identity;
-    if (!IsVmxCapabilitySampleUsable(&sample) || !SupportsProbeRegionFormat(sample.vmx_basic) ||
-        sample.generation != address.generation || sample.generation != identity.generation ||
-        sample.logical_index != address.logical_index || sample.logical_index != identity.logical_index ||
-        identity.session.client_id == 0 || identity.session.generation == 0 ||
-        identity.session.reserved != 0 || !IsVmxProbePhysicalWidthValid(address.physical_bits) ||
-        inventory.count < kVmxProbeGuestPageCount + kVmxProbeEptTableCount ||
-        inventory.count > kVmxProbePageLimit) return false;
-
-    const u64 extent = 1ULL << address.physical_bits;
-    if (!IsProbeVmcsFrameInRange(vmcs_frame, extent)) return false;
-    for (u32 index = 0; index < inventory.count; ++index) {
-        const u64 frame = inventory.pages[index].backing_physical;
-        if (!IsProbeVmcsFrameInRange(frame, extent) || frame == vmcs_frame) return false;
-    }
-
+    const u32 revision = ProbeVmcsRevision(observation, inventory, vmcs_frame);
+    if (revision == 0) return false;
     memset(&page, 0, sizeof(page));
-    page.revision = static_cast<u32>(sample.vmx_basic & kVmxBasicRevisionMask);
+    page.revision = revision;
     return true;
 }
 
@@ -213,6 +219,12 @@ bool VerifyVmxProbeVmcsPage(const VmxProbeVmcsPage& page, u32 expected_revision)
         if (value != 0) return false;
     }
     return true;
+}
+
+bool VerifyUnexposedVmxProbeVmcs(const VmxProbeVmcsBacking& vmcs,
+                                const VmxProbePageInventory& inventory) {
+    return VerifyVmxProbeVmcsPage(vmcs.page,
+        ProbeVmcsRevision(vmcs.observation, inventory, vmcs.frame));
 }
 
 VmxProbeAddressSample DecodeVmxProbeAddressSample(u32 max_extended_leaf,

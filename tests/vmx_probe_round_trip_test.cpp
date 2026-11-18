@@ -10,7 +10,7 @@ namespace {
 using namespace knhv;
 
 constexpr VmxProbeRoundRequest kRun{{{123, 5, 0}, 91, 2}, 17, 0xA123B456U, 100, 200, 9};
-constexpr VmxProbeHardwareBinding kHardware{kRun.identity, kRun.launch_sequence, 27,
+constexpr VmxProbeHardwareBinding kHardware{kRun.identity, kRun.launch_sequence, kProbeVmcsFrame,
                                             kProbeBackingEptPointer};
 constexpr VmxProbeTimerCapability kTimer{9, 2, 3};
 constexpr VmxProbeEntryRequest kLaunchRequest{kRun.identity, 17, 110, VmxProbeRoundEntry::Launch};
@@ -451,7 +451,7 @@ void CheckHardwareBinding(TestState& state) {
     auto stale_sequence = kHardware;
     --stale_sequence.launch_sequence;
     auto missing_vmcs = kHardware;
-    missing_vmcs.vmcs_id = 0;
+    missing_vmcs.vmcs_frame = 0;
     auto invalid_eptp = kHardware;
     invalid_eptp.ept_pointer &= kEptPageSize - 1U;
     Check(state, "retention rejects foreign or incomplete bindings before first use",
@@ -474,6 +474,67 @@ void CheckHardwareBinding(TestState& state) {
               !run.trip.RetainForHardware(kHardware, stale->View()));
     Check(state, "retention binds the private hardware lifetime exactly once",
           run.Retain() && !run.Retain());
+}
+
+void CheckPrivateVmcsBinding(TestState& state) {
+    ProbeRun run;
+    const bool prepared = run.Prepare() && run.trip.Begin(kRun, run.code, run.result);
+    auto& fixture = run.Backing();
+    const auto backing = fixture.View();
+    const auto rejects = [&](u64 frame, const VmxProbeVmcsBacking* vmcs) {
+        auto binding = kHardware;
+        binding.vmcs_frame = frame;
+        auto candidate = backing;
+        candidate.vmcs = vmcs;
+        const auto reads_before = fixture.read_calls;
+        return !run.trip.RetainForHardware(binding, candidate) &&
+               fixture.read_calls == reads_before;
+    };
+    const auto rejects_frame = [&](u64 frame) {
+        const VmxProbeVmcsBacking candidate{frame, fixture.vmcs_observation, fixture.vmcs_page};
+        return rejects(frame, &candidate);
+    };
+    Check(state, "retention rejects a guest or EPT frame used as the private VMCS",
+          prepared && rejects_frame(backing.inventory.pages[0].backing_physical) &&
+              rejects_frame(backing.frames.physical[0]));
+    Check(state, "retention requires a registered VMCS frame matching the binding",
+          rejects(kProbeVmcsFrame, nullptr) &&
+              rejects(kProbeVmcsFrame + kEptPageSize, backing.vmcs) &&
+              rejects_frame(0) && rejects_frame(kProbeVmcsFrame + 1U) &&
+              rejects_frame(1ULL << fixture.vmcs_observation.address.physical_bits));
+
+    auto& observation = fixture.vmcs_observation;
+    ++observation.sample.generation;
+    const bool stale_capture = rejects(kProbeVmcsFrame, backing.vmcs);
+    --observation.sample.generation;
+    --observation.address.physical_bits;
+    const bool width_mismatch = rejects(kProbeVmcsFrame, backing.vmcs);
+    ++observation.address.physical_bits;
+    Check(state, "retention requires the VMCS capture to match the backing generation and width",
+          stale_capture && width_mismatch);
+
+    auto& page = fixture.vmcs_page;
+    ++page.revision;
+    const bool wrong_revision = rejects(kProbeVmcsFrame, backing.vmcs);
+    --page.revision;
+    ++page.abort_indicator;
+    const bool aborted = rejects(kProbeVmcsFrame, backing.vmcs);
+    --page.abort_indicator;
+    page.data[0] = 1;
+    const bool dirty = rejects(kProbeVmcsFrame, backing.vmcs);
+    page.data[0] = 0;
+    Check(state, "retention verifies the unexposed page before allowing a later retry",
+          wrong_revision && aborted && dirty && run.Retain());
+
+    // after retention the opaque bytes may be maintained by the processor
+    page.data[0] = 1;
+    const auto launched = run.Authorize(kLaunchRequest, kTimer);
+    run.WriteSlots(kRun.ticket, 0);
+    const auto first = run.trip.Observe(kLaunchExit);
+    Check(state, "entry and resume recheck mappings without inspecting the retained VMCS bytes",
+          launched.action == VmxProbeRoundAction::Launch &&
+              first.action == VmxProbeRoundAction::AwaitResume &&
+              run.Authorize(kResumeRequest, kTimer).action == VmxProbeRoundAction::Resume);
 }
 
 void CheckHardwareRecovery(TestState& state) {
@@ -501,7 +562,7 @@ void CheckHardwareRecovery(TestState& state) {
               !run.trip.AcknowledgeRecovery(kHardware, 0, Step::HostQuiescent) &&
               !run.trip.TryReleasePages());
     auto other_vmcs = kHardware;
-    ++other_vmcs.vmcs_id;
+    other_vmcs.vmcs_frame += kEptPageSize;
     auto other_eptp = kHardware;
     other_eptp.ept_pointer += kEptPageSize;
     Check(state, "clearing another VMCS or invalidating another EPTP cannot release this probe",
@@ -703,6 +764,7 @@ void RunVmxProbeRoundTripContract(TestState& state) {
     CheckResidentPayloadBinding(state);
     CheckResidentPagingBinding(state);
     CheckHardwareBinding(state);
+    CheckPrivateVmcsBinding(state);
     CheckHardwareRecovery(state);
     CheckChangedEntryMappings(state);
     CheckChangedEntryRegistration(state);

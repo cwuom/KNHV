@@ -65,11 +65,20 @@ struct VmxProbeVmcsPage {
 };
 static_assert(sizeof(VmxProbeVmcsPage) == kEptPageSize);
 
+// the owner derives the frame from this page and keeps it private until retention
+struct VmxProbeVmcsBacking {
+    u64 frame;
+    const VmxProbeCapabilityObservation& observation;
+    const VmxProbeVmcsPage& page;
+};
+
 // prepare only a private page that is outside all probe guest and EPT mappings
 bool PrepareVmxProbeVmcsPage(const VmxProbeCapabilityObservation& observation,
                              const VmxProbePageInventory& inventory,
                              u64 vmcs_frame, VmxProbeVmcsPage& page);
 bool VerifyVmxProbeVmcsPage(const VmxProbeVmcsPage& page, u32 expected_revision);
+bool VerifyUnexposedVmxProbeVmcs(const VmxProbeVmcsBacking& vmcs,
+                                const VmxProbePageInventory& inventory);
 
 constexpr bool IsVmxProbePhysicalWidthValid(u32 bits) {
     return bits >= 32U && bits <= kEptMaxPhysicalAddressBits;

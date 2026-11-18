@@ -6,6 +6,7 @@
 namespace knhv_tests {
 
 constexpr knhv::u64 kProbeBackingRoot = 0x18000;
+constexpr knhv::u64 kProbeVmcsFrame = 0x50000;
 constexpr knhv::u64 kProbeBackingEptPointer =
     kProbeBackingRoot | ((knhv::kVmxProbeEptTableCount - 1U) << 3U) | knhv::kEptMemoryTypeWb;
 
@@ -20,6 +21,8 @@ struct ProbeBackingFixture {
 
     knhv::VmxProbeEptImage ept_copy{};
     knhv::VmxProbeGuestPageTables guest_copy{};
+    knhv::VmxProbeCapabilityObservation vmcs_observation{};
+    knhv::VmxProbeVmcsPage vmcs_page{};
     knhv::u64 read_calls = 0;
     const knhv::VmxProbePayloadPage* code;
     const knhv::VmxProbePayloadPage* result;
@@ -33,6 +36,7 @@ private:
     knhv::VmxProbeGuestPageTables guest_tables_{};
     knhv::GuestAddressSpace space_{};
     knhv::Ept12Memory readback_{this, Read};
+    const knhv::VmxProbeVmcsBacking vmcs_{kProbeVmcsFrame, vmcs_observation, vmcs_page};
 };
 
 }  // namespace knhv_tests
