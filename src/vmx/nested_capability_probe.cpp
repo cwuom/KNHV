@@ -259,7 +259,7 @@ bool PublishNestedCapabilityObservation() {
     }
 
     KNHV_PASSIVE_PRINT(
-        "[KNHV] nested probe prerequisites: eligible=%u/%u first_cpu=%d gaps=0x%03X generation=%llu\n",
+        "[KNHV] nested probe prerequisites: eligible=%u/%u first_cpu=%d gaps=0x%04X generation=%llu\n",
         eligible_count, expected, first_eligible_cpu, capability_gaps, generation);
     knhv::VmxCapabilityMatrix matrix = {};
     const bool matrix_built = knhv::BuildVmxCapabilityMatrix(

@@ -5,9 +5,31 @@ namespace {
 
 constexpr u64 kRequiredEptInvalidation =
     kVmxEptVpidCapInvept | kVmxEptVpidCapInveptSingleContext;
+constexpr u32 kPinExternalInterruptExiting = 1U << 0;
+constexpr u32 kPinNmiExiting = 1U << 3;
+constexpr u32 kPrimaryHltExiting = 1U << 7;
+constexpr u32 kPrimaryUnconditionalIoExiting = 1U << 24;
 constexpr u32 kGuestIa32eControl = 1U << 9;
 constexpr u32 kHostAddressSpaceSizeControl = 1U << 9;
+constexpr u32 kEntryLoadGuestEfer = 1U << 15;
+constexpr u32 kExitLoadHostEfer = 1U << 21;
 constexpr u32 kCpuidNx = 1U << 20;
+
+constexpr VmxControlSet kProbeControls{
+    sizeof(VmxControlSet), kVmxCapabilityContractVersion,
+    kPinExternalInterruptExiting | kPinNmiExiting | kVmxPinActivatePreemptionTimer,
+    kVmxPrimaryActivateSecondary | kPrimaryHltExiting | kPrimaryUnconditionalIoExiting,
+    kVmxSecondaryEnableEpt, kHostAddressSpaceSizeControl | kExitLoadHostEfer,
+    kGuestIa32eControl | kEntryLoadGuestEfer, 0};
+
+// Intel SDM tables 27-5, 27-6, 27-14 and 27-17 identify the reserved default-one bits
+// the active CR3 and debug controls are excluded from these masks
+constexpr u32 kPinReservedDefaultOnes = 0x00000016U;
+constexpr u32 kPrimaryReservedDefaultOnes = 0x04006172U;
+constexpr u32 kExitReservedDefaultOnes = 0x00036DFBU;
+constexpr u32 kEntryReservedDefaultOnes = 0x000011FBU;
+constexpr u32 kControlPrerequisiteGaps = kVmxProbeGapFeatureControl | kVmxProbeGapEpt |
+    kVmxProbeGapTimerControl | kVmxProbeGapGuestIa32e | kVmxProbeGapHostIa32e;
 
 }  // namespace
 
@@ -27,6 +49,26 @@ VmxProbeAddressSample DecodeVmxProbeAddressSample(u32 max_extended_leaf,
         result.physical_bits = physical_bits;
     }
     return result;
+}
+
+bool BuildVmxProbeControlPlan(const VmxCapabilitySample& sample, u64 generation,
+                              u32 logical_index, VmxProbeControlPlan& plan) {
+    plan = {};
+    if (sample.generation != generation || sample.logical_index != logical_index) return false;
+
+    VmxControlSet controls{};
+    if (!NormalizeVmxControlSet(&sample, &kProbeControls, &controls) ||
+        (controls.pin_controls & ~(kProbeControls.pin_controls | kPinReservedDefaultOnes)) != 0 ||
+        (controls.primary_controls & ~(kProbeControls.primary_controls |
+                                       kPrimaryReservedDefaultOnes)) != 0 ||
+        controls.secondary_controls != kProbeControls.secondary_controls ||
+        (controls.exit_controls & ~(kProbeControls.exit_controls | kExitReservedDefaultOnes)) != 0 ||
+        (controls.entry_controls & ~(kProbeControls.entry_controls | kEntryReservedDefaultOnes)) != 0 ||
+        controls.tertiary_controls != 0) {
+        return false;
+    }
+    plan = {generation, logical_index, controls};
+    return true;
 }
 
 u32 ClassifyVmxProbeCapabilityGaps(const VmxCapabilitySample& sample,
@@ -56,6 +98,11 @@ u32 ClassifyVmxProbeCapabilityGaps(const VmxCapabilitySample& sample,
     }
     if ((sample.exit_controls.allowed_one & kHostAddressSpaceSizeControl) == 0) {
         gaps |= kVmxProbeGapHostIa32e;
+    }
+    VmxProbeControlPlan plan{};
+    if ((gaps & kControlPrerequisiteGaps) == 0 &&
+        !BuildVmxProbeControlPlan(sample, generation, logical_index, plan)) {
+        gaps |= kVmxProbeGapControlProfile;
     }
     if (address.generation != generation || address.logical_index != logical_index) {
         return gaps | kVmxProbeGapAddressObservation;

@@ -18,6 +18,7 @@ constexpr u32 kVmxProbeGapAddressObservation = 1U << 9;
 constexpr u32 kVmxProbeGapPhysicalWidth = 1U << 10;
 constexpr u32 kVmxProbeGapNxObservation = 1U << 11;
 constexpr u32 kVmxProbeGapNxUnsupported = 1U << 12;
+constexpr u32 kVmxProbeGapControlProfile = 1U << 13;
 
 enum class VmxProbeNxState : u32 { Unknown, Unsupported, Supported };
 constexpr u32 kVmxProbeExtendedBaseLeaf = 0x80000000U;
@@ -31,6 +32,12 @@ struct VmxProbeAddressSample {
     VmxProbeNxState nx;
 };
 
+struct VmxProbeControlPlan {
+    u64 generation;
+    u32 logical_index;
+    VmxControlSet controls;
+};
+
 constexpr bool IsVmxProbePhysicalWidthValid(u32 bits) {
     return bits >= 32U && bits <= kEptMaxPhysicalAddressBits;
 }
@@ -42,6 +49,11 @@ VmxProbeAddressSample DecodeVmxProbeAddressSample(u32 max_extended_leaf,
 
 // the kernel sampler collects the processor index and CPUID on a single logical CPU
 VmxProbeAddressSample CaptureVmxProbeAddressSample(u64 generation);
+
+// select controls for the fixed isolated payload using this CPU's capability masks
+// host state, the VMCS fields and the recovery path require separate validation
+bool BuildVmxProbeControlPlan(const VmxCapabilitySample& sample, u64 generation,
+                              u32 logical_index, VmxProbeControlPlan& plan);
 
 // a zero mask reports the selected capability prerequisites only
 u32 ClassifyVmxProbeCapabilityGaps(const VmxCapabilitySample& sample,

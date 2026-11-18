@@ -207,6 +207,14 @@ void CheckProbeCapabilityGaps(TestState& state) {
     const auto gaps = [&] { return ClassifyVmxProbeCapabilityGaps(sample, timer, address, 9, 3); };
     Check(state, "probe preflight accepts matching EPT, timer and mode capabilities",
           gaps() == 0);
+    sample.primary_controls.mandatory_one |= 1U << 28U;
+    Check(state, "an unprepared mandatory MSR bitmap prevents probe eligibility",
+          gaps() == kVmxProbeGapControlProfile);
+    sample = MakeSample(3);
+    sample.entry_controls.allowed_one &= ~(1U << 15U);
+    Check(state, "IA-32e capability alone does not supply the guest EFER control",
+          gaps() == kVmxProbeGapControlProfile);
+    sample = MakeSample(3);
     Check(state, "missing samples report unavailable instead of hardware feature loss",
           ClassifyVmxProbeCapabilityGaps({}, timer, address, 9, 3) == kVmxProbeGapSampleUnavailable);
     Check(state, "probe preflight requires the selected CPU and sampling generation",
@@ -264,6 +272,52 @@ void CheckProbeCapabilityGaps(TestState& state) {
     address = {9, 3, 46, VmxProbeNxState::Unsupported};
     Check(state, "an enumerated absence of NX is distinct from a missing sample",
           gaps() == kVmxProbeGapNxUnsupported);
+}
+
+void CheckProbeControlPlan(TestState& state) {
+    using namespace knhv;
+    auto sample = MakeSample(3);
+    sample.pin_controls.mandatory_one = 1U << 1U;
+    sample.primary_controls.mandatory_one = 1U << 6U;
+    sample.exit_controls.mandatory_one = 1U << 8U;
+    sample.entry_controls.mandatory_one = 1U << 12U;
+    VmxProbeControlPlan plan{};
+    Check(state, "probe control selection binds the fixed profile and reserved bits to the CPU",
+          BuildVmxProbeControlPlan(sample, 9, 3, plan) &&
+              plan.generation == 9 && plan.logical_index == 3 &&
+              plan.controls.pin_controls == ((1U << 0U) | (1U << 1U) | (1U << 3U) |
+                                             kVmxPinActivatePreemptionTimer) &&
+              plan.controls.primary_controls == (kVmxPrimaryActivateSecondary |
+                  (1U << 6U) | (1U << 7U) | (1U << 24U)) &&
+              plan.controls.secondary_controls == kVmxSecondaryEnableEpt &&
+              plan.controls.entry_controls == ((1U << 9U) | (1U << 12U) | (1U << 15U)) &&
+              plan.controls.exit_controls == ((1U << 8U) | (1U << 9U) | (1U << 21U)) &&
+              plan.controls.tertiary_controls == 0);
+    const auto previous = plan;
+    const auto rejects = [&](const VmxCapabilitySample& capability, u64 generation, u32 cpu) {
+        plan = previous;
+        return !BuildVmxProbeControlPlan(capability, generation, cpu, plan) &&
+               plan.generation == 0 && plan.logical_index == 0 && plan.controls.size == 0 &&
+               plan.controls.pin_controls == 0 && plan.controls.primary_controls == 0 &&
+               plan.controls.secondary_controls == 0 && plan.controls.exit_controls == 0 &&
+               plan.controls.entry_controls == 0 && plan.controls.tertiary_controls == 0;
+    };
+    Check(state, "a probe control plan cannot be reused for another CPU or generation",
+          rejects(sample, 9, 4) && rejects(sample, 10, 3));
+    auto unavailable = sample;
+    unavailable.exit_controls.allowed_one &= ~(1U << 21U);
+    Check(state, "the fixed profile requires host EFER load on exit", rejects(unavailable, 9, 3));
+    auto forced = sample;
+    forced.secondary_controls.mandatory_one = kVmxSecondaryEnableVpid;
+    Check(state, "forced VPID cannot use the profile without a VPID lease", rejects(forced, 9, 3));
+    forced = sample;
+    forced.exit_controls.mandatory_one |= 1U << 15U;
+    Check(state, "forced interrupt acknowledgement requires a different recovery profile",
+          rejects(forced, 9, 3));
+    forced = sample;
+    forced.entry_controls.mandatory_one |= 1U << 2U;
+    Check(state, "legacy default-one debug loading is active and needs its own state",
+          rejects(forced, 9, 3));
 }
 
 void CheckSampleContract(TestState& state) {
@@ -470,6 +524,7 @@ void RunVmxCapabilityModelContract(TestState& state) {
     CheckProbeTimerBudget(state);
     CheckProbeTimerIdentity(state);
     CheckProbeCapabilityGaps(state);
+    CheckProbeControlPlan(state);
     CheckControlEncoding(state);
     CheckSampleContract(state);
     CheckControlDependencies(state);
