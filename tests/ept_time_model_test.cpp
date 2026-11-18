@@ -4,6 +4,7 @@
 #include "knhv_time.h"
 
 #include <cstring>
+#include <limits>
 
 namespace knhv_tests {
 namespace {
@@ -601,6 +602,47 @@ void CheckTimeCompositionContract(TestState& state) {
           !knhv::NextTimeGeneration(~0ULL, &next));
 }
 
+void CheckTimeRebaseFloor(TestState& state) {
+    using knhv::TimeResultCode;
+    auto clamped = MakeTransform();
+    clamped.last_virtual_tsc = 100;
+    knhv::u64 value = 0;
+    Check(state, "rebase records the actual projection as the new monotonic floor",
+          knhv::RebaseTscTransform(&clamped, 200, 120) &&
+              knhv::ApplyTscTransform(&clamped, 180, &value) == TimeResultCode::Success &&
+              value == 200 && clamped.last_virtual_tsc == 200);
+
+    auto strict = MakeTransform();
+    strict.flags = 0;
+    value = 17;
+    Check(state, "strict rebased time rejects samples below the new floor",
+          knhv::RebaseTscTransform(&strict, 200, 0) &&
+              knhv::ApplyTscTransform(&strict, 199, &value) == TimeResultCode::NonMonotonic &&
+              value == 17);
+
+    auto fractional = MakeTransform();
+    fractional.scale_q32_32 = knhv::kTimeScaleOneQ32_32 / 2;
+    Check(state, "time rebase preserves the fractional tick phase",
+          knhv::RebaseTscTransform(&fractional, 1, 1) &&
+              knhv::ApplyTscTransform(&fractional, 2, &value) == TimeResultCode::Success &&
+              value == 2);
+
+    auto negative = MakeTransform();
+    negative.offset_ticks = (std::numeric_limits<knhv::i64>::min)();
+    negative.base_virtual_tsc =
+        static_cast<knhv::u64>((std::numeric_limits<knhv::i64>::max)()) + 1ULL;
+    Check(state, "time rebase accepts a representable offset after a wide adjustment",
+          knhv::RebaseTscTransform(&negative, 0, negative.base_virtual_tsc) &&
+              knhv::ApplyTscTransform(&negative, 0, &value) == TimeResultCode::Success &&
+              value == negative.base_virtual_tsc && negative.offset_ticks == 0);
+
+    auto rejected = MakeTransform();
+    const auto before = rejected;
+    Check(state, "an unrepresentable rebased offset preserves the transform",
+          !knhv::RebaseTscTransform(&rejected, 0, ~0ULL) &&
+              std::memcmp(&rejected, &before, sizeof(rejected)) == 0);
+}
+
 void CheckNestedTimeStateContract(TestState& state) {
     knhv::NestedTimeState nested = {};
     knhv::InitializeNestedTimeState(8, &nested);
@@ -679,6 +721,7 @@ void RunEptTimeModelContract(TestState& state) {
     CheckTimeContract(state);
     CheckCalibrationEndpointDrift(state);
     CheckTimeCompositionContract(state);
+    CheckTimeRebaseFloor(state);
     CheckNestedTimeStateContract(state);
 }
 

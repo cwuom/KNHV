@@ -98,6 +98,7 @@ TimeResultCode ObserveTimeSample(const TscTransform* transform,
 bool CalibrateTscTransform(const TscQpcSample* first,
                            const TscQpcSample* second, u64 generation,
                            u64 max_drift_ticks, TscTransform* transform);
+// advance the monotonic floor while keeping the existing fixed-point phase
 bool RebaseTscTransform(TscTransform* transform, u64 source_tsc,
                         u64 minimum_virtual_tsc);
 bool NextTimeGeneration(u64 current_generation, u64* next_generation);

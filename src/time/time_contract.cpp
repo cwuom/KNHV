@@ -74,8 +74,8 @@ NestedTimeResultCode MapNestedTimeResult(TimeResultCode status) {
     }
 }
 
-TimeResultCode ProjectTscTransform(const TscTransform* transform,
-                                   u64 source_tsc, u64* virtual_tsc) {
+TimeResultCode ProjectTscWithoutOffset(const TscTransform* transform,
+                                      u64 source_tsc, u64* ticks) {
     if (source_tsc < transform->base_tsc) {
         return TimeResultCode::NonMonotonic;
     }
@@ -84,13 +84,9 @@ TimeResultCode ProjectTscTransform(const TscTransform* transform,
     if (!MultiplyShift32(delta, transform->scale_q32_32, &scaled)) {
         return TimeResultCode::Overflow;
     }
-    u64 candidate = 0;
-    if (!AddUnsigned(transform->base_virtual_tsc, scaled, &candidate) ||
-        !AddSigned(candidate, transform->offset_ticks, &candidate)) {
-        return TimeResultCode::Overflow;
-    }
-    *virtual_tsc = candidate;
-    return TimeResultCode::Success;
+    return AddUnsigned(transform->base_virtual_tsc, scaled, ticks)
+               ? TimeResultCode::Success
+               : TimeResultCode::Overflow;
 }
 
 }  // namespace
@@ -114,8 +110,11 @@ TimeResultCode ApplyTscTransform(const TscTransform* transform,
     }
     u64 candidate = 0;
     const TimeResultCode status =
-        ProjectTscTransform(transform, source_tsc, &candidate);
+        ProjectTscWithoutOffset(transform, source_tsc, &candidate);
     if (status != TimeResultCode::Success) return status;
+    if (!AddSigned(candidate, transform->offset_ticks, &candidate)) {
+        return TimeResultCode::Overflow;
+    }
     if (transform->last_virtual_tsc != 0 &&
         candidate < transform->last_virtual_tsc) {
         if ((transform->flags & kTimeFlagMonotonicClamp) == 0) {
@@ -227,24 +226,23 @@ bool RebaseTscTransform(TscTransform* transform, u64 source_tsc,
         (transform->flags & kTimeFlagPaused) != 0) {
         return false;
     }
-    u64 projected = 0;
+    u64 before_offset = 0;
     const TimeResultCode status =
-        ProjectTscTransform(transform, source_tsc, &projected);
-    if (status != TimeResultCode::Success) return false;
+        ProjectTscWithoutOffset(transform, source_tsc, &before_offset);
+    u64 projected = 0;
+    if (status != TimeResultCode::Success ||
+        !AddSigned(before_offset, transform->offset_ticks, &projected)) {
+        return false;
+    }
     u64 target = minimum_virtual_tsc;
     if (target < transform->last_virtual_tsc) {
         target = transform->last_virtual_tsc;
     }
-    if (projected < target) {
-        const u64 delta = target - projected;
-        if (delta > static_cast<u64>(kI64Maximum)) return false;
-        const i64 adjustment = static_cast<i64>(delta);
-        if (transform->offset_ticks > kI64Maximum - adjustment) {
-            return false;
-        }
-        transform->offset_ticks += adjustment;
+    if (projected < target &&
+        !DifferenceToSigned(target, before_offset, &transform->offset_ticks)) {
+        return false;
     }
-    transform->last_virtual_tsc = target;
+    transform->last_virtual_tsc = projected < target ? target : projected;
     return true;
 }
 
