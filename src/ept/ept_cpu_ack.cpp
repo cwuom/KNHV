@@ -180,8 +180,8 @@ bool EptInvalidationUpdate::TrackGeneration(
         pending_.state == static_cast<u32>(EptGenerationState::Pending)) {
         return false;
     }
-    if (pending_.state == static_cast<u32>(EptGenerationState::Active) &&
-        (current.generation != pending_.generation ||
+    if (active_generation_ != nullptr &&
+        (current.generation != active_generation_number_ ||
          owner_id != identity_.owner_id || binding_epoch != identity_.binding_epoch)) {
         return false;
     }
@@ -209,9 +209,9 @@ bool EptInvalidationUpdate::Begin(EptGeneration& current,
          rundown_->binding_epoch_ != identity.binding_epoch)) {
         return false;
     }
-    if (pending_.state == static_cast<u32>(EptGenerationState::Active) &&
+    if (active_generation_ != nullptr &&
         (active_generation_ != &current || !SameBinding(identity_, identity) ||
-         current.generation != pending_.generation ||
+         current.generation != active_generation_number_ ||
          identity.operation_id <= identity_.operation_id ||
          identity.topology_epoch < identity_.topology_epoch)) {
         return false;
@@ -224,6 +224,7 @@ bool EptInvalidationUpdate::Begin(EptGeneration& current,
     }
     staged.required_cpu_acks = acks_.target_count;
     active_generation_ = &current;
+    active_generation_number_ = current.generation;
     pending_ = staged;
     identity_ = identity;
     if (rundown_ != nullptr) rundown_->state_ = EptGenerationRundown::State::Frozen;
@@ -236,20 +237,33 @@ bool EptInvalidationUpdate::Acknowledge(const EptInvalidationReceipt& receipt) {
            AcknowledgeEptCpu(&acks_, receipt.generation, receipt.logical_cpu_index);
 }
 
+bool EptInvalidationUpdate::IsPendingFor(const EptInvalidationIdentity& identity,
+                                         const EptGeneration* current) const {
+    return current != nullptr && current == active_generation_ &&
+           pending_.state == static_cast<u32>(EptGenerationState::Pending) &&
+           SameInvalidation(identity_, identity) &&
+           current->generation == active_generation_number_ &&
+           IsActiveGeneration(*current);
+}
+
+bool EptInvalidationUpdate::Cancel(const EptInvalidationIdentity& identity,
+                                   const EptGeneration* current) {
+    if (!IsPendingFor(identity, current)) return false;
+    // keep the last operation identity so the retry cannot consume old receipts
+    pending_ = {};
+    acks_ = {};
+    if (rundown_ != nullptr) rundown_->state_ = EptGenerationRundown::State::Open;
+    return true;
+}
+
 bool EptInvalidationUpdate::Publish(const EptInvalidationIdentity& identity,
                                     EptGeneration* current) {
-    if (current == nullptr || current != active_generation_ ||
-        pending_.state != static_cast<u32>(EptGenerationState::Pending) ||
-        !SameInvalidation(identity_, identity) ||
-        current->generation != pending_.parent_generation) {
-        return false;
-    }
-    EptGeneration next = {};
-    if (!BeginEptGeneration(current, &next) ||
+    if (!IsPendingFor(identity, current) ||
         !PublishEptGenerationWithCpuAcks(&pending_, &acks_)) {
         return false;
     }
     *current = pending_;
+    active_generation_number_ = current->generation;
     if (rundown_ != nullptr) {
         // the old generation keeps its own references across later updates
         rundown_->active_ = nullptr;

@@ -93,7 +93,7 @@ private:
 };
 
 // keep one update per binding lifetime and advance non-reused operation IDs
-// serialize access and keep the CPU enrollment frozen until publication
+// serialize access and keep the CPU enrollment frozen while an update is pending
 // keep the active generation object at a stable address for this binding
 class EptInvalidationUpdate {
 public:
@@ -108,9 +108,15 @@ public:
                const u32* logical_cpu_indices, u32 cpu_count);
     bool Acknowledge(const EptInvalidationReceipt& receipt);
     bool Publish(const EptInvalidationIdentity& identity, EptGeneration* current);
+    // cancel only an unpublished update whose active mappings were left intact
+    bool Cancel(const EptInvalidationIdentity& identity, const EptGeneration* current);
 
 private:
+    bool IsPendingFor(const EptInvalidationIdentity& identity,
+                      const EptGeneration* current) const;
+
     EptGeneration* active_generation_ = nullptr;
+    u64 active_generation_number_ = 0;
     EptGenerationRundown* rundown_ = nullptr;
     bool rundown_required_ = false;
     EptInvalidationIdentity identity_ = {};

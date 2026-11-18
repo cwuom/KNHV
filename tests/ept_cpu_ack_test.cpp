@@ -414,6 +414,88 @@ void CheckRundownAcrossUpdates(TestState& state) {
               new_rundown.TryRetire(&retired) && retired == 8);
 }
 
+void CheckCancelledPublication(TestState& state) {
+    using knhv::EptInvalidationIdentity;
+    using knhv::EptInvalidationScope;
+    auto current = MakeActive();
+    const auto before = current;
+    const EptInvalidationIdentity first{
+        51, 52, 53, 54, EptInvalidationScope::EptContext};
+    auto next = first;
+    next.operation_id++;
+    const knhv::u32 targets[] = {0, 65};
+    knhv::EptInvalidationUpdate update;
+    knhv::EptGenerationRundown rundown;
+    knhv::EptGenerationReference held;
+    knhv::EptGenerationReference resumed;
+    knhv::u64 retired = ~0ULL;
+
+    Check(state, "EPT cancellation requires a pending update",
+          !update.Cancel(first, &current));
+    Check(state, "EPT freezes the old generation while invalidation is pending",
+          update.TrackGeneration(current, rundown, 51, 52) &&
+              rundown.Acquire(held) && update.Begin(current, first, targets, 2) &&
+              update.Acknowledge({first, 8, 0, true}) && !rundown.Acquire(resumed));
+
+    auto foreign = first;
+    foreign.binding_epoch++;
+    auto other = current;
+    current.generation++;
+    const bool rejects_changed_generation = !update.Cancel(first, &current);
+    current = before;
+    Check(state, "EPT cancellation refuses stale or unrelated identity",
+          rejects_changed_generation && !update.Cancel(foreign, &current) &&
+              !update.Cancel(first, &other) && !update.Cancel(first, nullptr) &&
+              !rundown.Acquire(resumed));
+    Check(state, "EPT cancellation reopens the original generation without retirement",
+          update.Cancel(first, &current) && !update.Cancel(first, &current) &&
+              !update.Publish(first, &current) &&
+              !update.Acknowledge({first, 8, 65, true}) &&
+              std::memcmp(&current, &before, sizeof(current)) == 0 &&
+              rundown.Acquire(resumed) && !rundown.TryRetire(&retired) &&
+              retired == ~0ULL);
+
+    auto old_topology = next;
+    old_topology.topology_epoch--;
+    auto new_owner = next;
+    new_owner.owner_id++;
+    Check(state, "EPT retry still requires a fresh operation in the same binding",
+          !update.Begin(current, first, targets, 2) &&
+              !update.Begin(other, next, targets, 2) &&
+              !update.Begin(current, new_owner, targets, 2) &&
+              !update.Begin(current, old_topology, targets, 2) &&
+              update.Begin(current, next, targets, 2));
+    Check(state, "EPT cancellation discards both former and late CPU receipts",
+          !update.Acknowledge({first, 8, 0, true}) &&
+              update.Acknowledge({next, 8, 65, true}) &&
+              !update.Publish(next, &current) &&
+              update.Acknowledge({next, 8, 0, true}) &&
+              update.Publish(next, &current) && current.generation == 8);
+    Check(state, "EPT retirement still waits for both pre-cancel and resumed readers",
+          !update.Cancel(next, &current) && !rundown.TryRetire(&retired) &&
+              rundown.Release(held) && !rundown.TryRetire(&retired) &&
+              rundown.Release(resumed) && rundown.TryRetire(&retired) && retired == 7);
+}
+
+void CheckCancelledUntrackedPublication(TestState& state) {
+    auto current = MakeActive();
+    const auto before = current;
+    const knhv::EptInvalidationIdentity first{
+        61, 62, 63, 64, knhv::EptInvalidationScope::EptContext};
+    auto next = first;
+    next.operation_id++;
+    knhv::EptInvalidationUpdate update;
+    const knhv::u32 cpu = 7;
+    Check(state, "EPT cancels an untracked update even after its last ACK",
+          update.Begin(current, first, &cpu, 1) &&
+              update.Acknowledge({first, 8, cpu, true}) &&
+              update.Cancel(first, &current) &&
+              std::memcmp(&current, &before, sizeof(current)) == 0 &&
+              !update.Begin(current, first, &cpu, 1) &&
+              update.Begin(current, next, &cpu, 1) &&
+              !update.Publish(next, &current));
+}
+
 void CheckFullCapacity(TestState& state) {
     std::array<knhv::u32, 4096> cpus = {};
     for (knhv::u32 index = 0; index < cpus.size(); ++index) {
@@ -443,6 +525,8 @@ void RunEptCpuAckContract(TestState& state) {
     CheckBoundPublicationReuse(state);
     CheckRundownPublicationGate(state);
     CheckRundownAcrossUpdates(state);
+    CheckCancelledPublication(state);
+    CheckCancelledUntrackedPublication(state);
     CheckFullCapacity(state);
 }
 
