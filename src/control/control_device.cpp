@@ -154,11 +154,9 @@ bool InitializeNestedSession(KnHvDeviceExtension& extension, KnHvClientSession* 
 
 void ResetClientSession(KnHvDeviceExtension& extension, KnHvClientSession* session,
                         ResidentProbeReleasePath path) {
-    if (session->resident_probe != nullptr) {
-        const HvSessionKey key{session->status.client_id, session->status.generation, 0};
-        const bool released = extension.resident_lifecycle.release(session->resident_probe);
-        extension.resident_releases.Record({key, path, released});
-    }
+    const HvSessionKey key{session->status.client_id, session->status.generation, 0};
+    ReleaseResidentProbeAllocation(session->resident_probe, extension.resident_lifecycle.release,
+                                   key, path, extension.resident_releases);
     ResetSyntheticGuestBacking(session->guest_memory);
     RtlZeroMemory(session, sizeof(*session));
 }
@@ -195,7 +193,7 @@ void ReleaseSessionsForFile(KnHvDeviceExtension* extension,
 bool CompleteResidentProbeRegistration(KnHvDeviceExtension& extension,
                                         KnHvClientSession& session, PFILE_OBJECT owner_file,
                                         const HvSessionKey& key) {
-    void* staged = extension.resident_lifecycle.prepare(key);
+    auto* staged = extension.resident_lifecycle.prepare(key);
     const bool prepared = staged != nullptr;
     KIRQL old_irql = PASSIVE_LEVEL;
     KeAcquireSpinLock(&extension.state_lock, &old_irql);
@@ -207,22 +205,15 @@ bool CompleteResidentProbeRegistration(KnHvDeviceExtension& extension,
         // the synthetic session can still be used if optional preparation was unavailable
         session.resident_probe = staged;
         session.state = KnHvClientSessionState::Published;
-        staged = nullptr;
-    }
-    KeReleaseSpinLock(&extension.state_lock, old_irql);
-    const bool has_staged_page = staged != nullptr;
-    const bool released = has_staged_page && extension.resident_lifecycle.release(staged);
-    if (has_staged_page || completion == ResidentProbeCompletion::Cancel) {
+    } else {
         // keep the cancelled slot occupied until its private allocation has been freed
-        KeAcquireSpinLock(&extension.state_lock, &old_irql);
-        if (has_staged_page) {
-            extension.resident_releases.Record({key, ResidentProbeReleasePath::Discarded, released});
-        }
+        ReleaseResidentProbeAllocation(staged, extension.resident_lifecycle.release,
+            key, ResidentProbeReleasePath::Discarded, extension.resident_releases);
         if (completion == ResidentProbeCompletion::Cancel) {
             ReleaseClientSession(extension, &session);
         }
-        KeReleaseSpinLock(&extension.state_lock, old_irql);
     }
+    KeReleaseSpinLock(&extension.state_lock, old_irql);
     if (published) {
         KNHV_PASSIVE_PRINT("[KNHV] probe session backing: client=%llu generation=%u prepared=%u\n",
                           key.client_id, key.generation, prepared ? 1U : 0U);

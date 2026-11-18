@@ -38,4 +38,15 @@ struct ResidentProbeReleaseLog {
     }
 };
 
+// the caller serializes the slot and supplies a synchronous software pool release
+template <typename Allocation>
+void ReleaseResidentProbeAllocation(Allocation*& backing, void (*release)(Allocation*),
+                                     const HvSessionKey& key, ResidentProbeReleasePath path,
+                                     ResidentProbeReleaseLog& log) {
+    if (backing == nullptr) return;
+    release(backing);
+    backing = nullptr;
+    log.Record({key, path, true});
+}
+
 }  // namespace knhv

@@ -67,6 +67,32 @@ bool Rejected(const VmxProbeRoundDecision& decision) {
     return decision.action == VmxProbeRoundAction::Reject && HasNoEntryPermit(decision);
 }
 
+void CheckSoftwareProbeBacking(TestState& state) {
+    ProbeRun run;
+    const bool prepared = run.Prepare();
+    auto& fixture = run.Backing();
+    auto backing = fixture.View();
+    backing.vmcs = nullptr;
+    const auto verify = [&](const VmxProbeEptIdentity& identity) {
+        return VerifyVmxProbePreparedBacking(backing, identity, kHardware.ept_pointer,
+                                             kRun.ticket, run.code, run.result);
+    };
+    Check(state, "a software probe can verify prepared pages without retaining a VMCS",
+          prepared && verify(kRun.identity) == VmxProbeBackingStatus::Ready);
+    auto stale = kRun.identity;
+    --stale.generation;
+    const auto reads = fixture.read_calls;
+    Check(state, "software verification does not read tables from the wrong generation",
+          verify(stale) == VmxProbeBackingStatus::EptRejected && fixture.read_calls == reads);
+    run.WriteSlots(kRun.ticket, 0);
+    Check(state, "software verification rejects a result page with an existing marker",
+          verify(kRun.identity) == VmxProbeBackingStatus::PayloadRejected);
+    run.WriteSlots(0, 0);
+    fixture.result = &run.code;
+    Check(state, "software verification still requires the result page to match its registered frame",
+          verify(kRun.identity) == VmxProbeBackingStatus::PayloadRejected);
+}
+
 void CheckRoundTrip(TestState& state) {
     ProbeRun run;
     Check(state, "probe exit before a prepared launch cannot produce a continuation",
@@ -747,6 +773,7 @@ void CheckRecoveryWithoutLaunchPermit(TestState& state) {
 }  // namespace
 
 void RunVmxProbeRoundTripContract(TestState& state) {
+    CheckSoftwareProbeBacking(state);
     CheckRoundTrip(state);
     CheckUnboundHardwareEntry(state);
     CheckUnauthorizedLaunchExit(state);

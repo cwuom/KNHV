@@ -10,10 +10,12 @@ namespace knhv {
 
 constexpr u32 kMaxClientSessions = kSyntheticGuestSlots;
 
+struct KnHvSoftwareResidentProbe;
+
 struct KnHvResidentProbeLifecycle {
-    void* (*prepare)(const HvSessionKey& key);
-    // release only backing unexposed to hardware and do not wait under the session lock
-    bool (*release)(void* backing);
+    KnHvSoftwareResidentProbe* (*prepare)(const HvSessionKey& key);
+    // software-only nonpaged allocations must be returned synchronously at DISPATCH_LEVEL
+    void (*release)(KnHvSoftwareResidentProbe* backing);
 };
 
 struct KnHvClientSession {
@@ -21,7 +23,7 @@ struct KnHvClientSession {
     u8 nested_ready;
     u16 reserved;
     PFILE_OBJECT owner_file;
-    void* resident_probe;
+    KnHvSoftwareResidentProbe* resident_probe;
     HvSessionStatusOut status;
     HvOwnerLeaseV2 lease;
     u8 lease_active;

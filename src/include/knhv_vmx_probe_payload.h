@@ -84,6 +84,11 @@ enum class VmxProbeBackingStatus : u32 {
     InvalidTrial, EptRejected, NxUnavailable, GuestRejected, PayloadRejected, Ready
 };
 
+// verify prepared pages without constructing or retaining an entry trial
+VmxProbeBackingStatus VerifyVmxProbePreparedBacking(
+    const VmxProbeResidentBacking& backing, const VmxProbeEptIdentity& identity,
+    u64 ept_pointer, u32 ticket, const VmxProbePayloadPage& code, const VmxProbePayloadPage& result);
+
 enum class VmxProbeRecoveryStep : u32 {
     HostQuiescent, VmcsCleared, EptInvalidated, ReferencesDrained
 };
@@ -124,9 +129,6 @@ public:
 
 private:
     bool IsWithinTimeWindow(u64 now_tsc) const noexcept;
-    bool MatchesEntryPayload(bool resuming) const;
-    VmxProbeBackingStatus CheckBackingContents(const VmxProbeResidentBacking& backing,
-                                              u64 ept_pointer, bool resuming) const;
 
     enum class Phase : u32 {
         Empty, LaunchReady, LaunchAuthorized, ResumeReady, ResumeAuthorized, Terminal, Released

@@ -50,6 +50,48 @@ void CheckResidentProbeReleaseLog(TestState& state) {
               first.key.client_id == 1 && last.key.client_id == kResidentProbeReleaseCapacity);
 }
 
+void CheckResidentProbeAllocationRelease(TestState& state) {
+    using namespace knhv;
+    struct Allocation {
+        const ResidentProbeReleaseLog* log;
+        u32 releases;
+        u32 records_at_release;
+    };
+    const auto release = +[](Allocation* probe) {
+        probe->records_at_release = probe->log->count;
+        ++probe->releases;
+    };
+    ResidentProbeReleaseLog evidence = {};
+    const HvSessionKey key{11, 4, 0};
+    constexpr ResidentProbeReleasePath paths[] = {
+        ResidentProbeReleasePath::Explicit, ResidentProbeReleasePath::Cleanup,
+        ResidentProbeReleasePath::Unload, ResidentProbeReleasePath::Discarded};
+    for (auto path : paths) {
+        Allocation probe{&evidence, 0, 0};
+        Allocation* owned = &probe;
+        const u32 before = evidence.count;
+        ReleaseResidentProbeAllocation(owned, release, key, path, evidence);
+        const auto& receipt = evidence.records[before];
+        Check(state, "software pool release precedes the receipt for this session and path",
+              probe.releases == 1 && probe.records_at_release == before && owned == nullptr &&
+                  evidence.count == before + 1 && !evidence.overflow && receipt.released &&
+                  receipt.path == path && receipt.key.client_id == key.client_id &&
+                  receipt.key.generation == key.generation);
+        ReleaseResidentProbeAllocation(owned, release, key, path, evidence);
+        Check(state, "an already cleared owner cannot return the allocation again",
+              probe.releases == 1 && evidence.count == before + 1);
+    }
+    while (evidence.count < kResidentProbeReleaseCapacity) {
+        evidence.Record({key, ResidentProbeReleasePath::Cleanup, true});
+    }
+    Allocation probe{&evidence, 0, 0};
+    Allocation* owned = &probe;
+    ReleaseResidentProbeAllocation(owned, release, key, ResidentProbeReleasePath::Unload, evidence);
+    Check(state, "release evidence overflow cannot prevent a software allocation from being freed",
+          probe.releases == 1 && owned == nullptr && evidence.overflow &&
+              evidence.count == kResidentProbeReleaseCapacity);
+}
+
 void CheckLineLimits(const fs::path& root, TestState& state) {
     const std::array<fs::path, 6> roots = {
         root / "src", root / "tests", root / "tools",
@@ -234,20 +276,18 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
                "const VmxProbeResidentBacking backing{inventory, storage.image, frames, storage.space",
                "storage.guest_tables, readback, FindResidentProbePayload",
                "storage.nx_supported",
-               "trial.CheckResidentBacking(backing, storage.image.ept_pointer)"}) &&
+               "VerifyVmxProbePreparedBacking(backing, identity, storage.image.ept_pointer,",
+               "kSelfCheckTicket, storage.payload[kCodePageIndex], storage.payload[kResultPageIndex]"}) &&
               !Contains(test_driver, "MmMapIoSpace") && !Contains(test_driver, "__vmx"));
     Check(state, "isolated EPT self-test releases its temporary pages before device publication",
           ContainsInOrder(test_driver,
-              {"NTSTATUS PrepareResidentProbePayload", "storage.payload[kCodePageIndex]",
-               "storage.payload[kResultPageIndex]", "request{identity,",
-               "PrepareVmxProbePayload(request.ticket", "trial.Begin(request, code, result)",
-               "ResidentProbeSelftestResult PrepareResidentProbe(",
-               "PrepareResidentProbePayload(storage, identity, storage.trial)",
+              {"ResidentProbeSelftestResult PrepareResidentProbe(",
+               "PrepareVmxProbePayload(kSelfCheckTicket, storage.payload[kCodePageIndex]",
+               "storage.payload[kResultPageIndex]",
                "PrepareVmxProbeGuestTables(storage.guest_tables)",
                "VerifyVmxProbeGuestTranslations(space, storage.guest_tables)",
-               "VerifyResidentProbeTables(storage, space, identity, storage.trial, result)",
-               "ExAllocatePool2(POOL_FLAG_NON_PAGED", "bool FreeResidentProbe",
-               "storage.trial.Abort()", "if (!storage.trial.TryReleasePages())",
+               "VerifyResidentProbeTables(storage, space, identity, result)",
+               "ExAllocatePool2(POOL_FLAG_NON_PAGED", "void FreeResidentProbe",
                "ExFreePoolWithTag(pool, kProbeReadbackTag)",
                "ResidentProbeSelftestResult RunResidentProbeSelftest(const VmxProbeCapabilityObservation&",
                "identity{kSelfCheckSession, address.generation, address.logical_index}",
@@ -259,12 +299,12 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
     Check(state, "isolated VMCS preparation uses a separately owned page and the same CPU sample",
           ContainsInOrder(test_driver,
               {"UCHAR ept_tables", "VmxProbeVmcsPage vmcs", "VmxProbeEptImage image",
-               "offsetof(ProbeSelftestStorage, vmcs) == kResidentPageCount * PAGE_SIZE",
+               "offsetof(KnHvSoftwareResidentProbe, vmcs) == kResidentPageCount * PAGE_SIZE",
                "NTSTATUS PrepareResidentVmcsPage", "MmGetPhysicalAddress(&storage.vmcs)",
                "VmxProbeVmcsBacking vmcs{storage.vmcs_frame, observation, storage.vmcs}",
                "PrepareVmxProbeVmcsPage(observation, storage.inventory",
                "VerifyUnexposedVmxProbeVmcs(vmcs, storage.inventory)",
-               "void* PrepareSessionResidentProbe",
+               "KnHvSoftwareResidentProbe* PrepareSessionResidentProbe",
                "CaptureVmxProbeCapabilityObservation(key.client_id)",
                "PrepareResidentProbe(*storage, identity, observation)",
                "probe session VMCS page:"}) && !Contains(test_driver, "__vmx"));
@@ -280,8 +320,9 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
                "KeAcquireSpinLock(&extension.state_lock", "DecideResidentProbeCompletion(session.state",
                "IsControlFileOpen(owner_file)", "SessionMatchesKey",
                "session.resident_probe = staged", "KnHvClientSessionState::Published",
-               "KeReleaseSpinLock(&extension.state_lock", "release(staged)",
-               "ResidentProbeCompletion::Cancel", "ReleaseClientSession(extension, &session)"}) &&
+               "ReleaseResidentProbeAllocation(staged", "ResidentProbeReleasePath::Discarded",
+               "ResidentProbeCompletion::Cancel", "ReleaseClientSession(extension, &session)",
+               "KeReleaseSpinLock(&extension.state_lock"}) &&
           ContainsInOrder(control,
               {"NTSTATUS HandleRegisterClient", "AllocateSession(extension, owner_file)",
                "KeReleaseSpinLock(&extension->state_lock, old_irql);\n    if (",
@@ -301,15 +342,29 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
           ContainsInOrder(control,
               {"void ResetClientSession", "session->resident_probe", "resident_lifecycle.release",
                "RtlZeroMemory(session, sizeof(*session))"}));
-    Check(state, "isolated release evidence records the actual pool result before clearing its session",
+    const auto control_header = Source(root, "src/control/knhv_control_device.h", state);
+    Check(state, "the unloadable control device releases software-owned allocations synchronously",
+          Contains(control_header, "void (*release)(KnHvSoftwareResidentProbe* backing)") &&
+          Contains(control_header, "KnHvSoftwareResidentProbe* resident_probe") &&
           ContainsInOrder(control,
-              {"void ResetClientSession", "const HvSessionKey key{session->status.client_id",
-               "const bool released = extension.resident_lifecycle.release",
-               "resident_releases.Record({key, path, released})", "RtlZeroMemory(session"}) &&
+              {"void ResetClientSession", "ReleaseResidentProbeAllocation(session->resident_probe",
+               "RtlZeroMemory(session, sizeof(*session))"}) &&
           ContainsInOrder(test_driver,
-              {"bool FreeResidentProbe", "storage.trial.TryReleasePages()",
-               "ExFreePoolWithTag(pool, kProbeReadbackTag)", "return true;",
-               "bool ReleaseSessionResidentProbe", "return FreeResidentProbe("}));
+              {"void FreeResidentProbe", "ExFreePoolWithTag(pool, kProbeReadbackTag)",
+               "void ReleaseSessionResidentProbe", "FreeResidentProbe(*backing)"}) &&
+          !Contains(test_driver, "VmxProbeRoundTrip") &&
+          !Contains(test_driver, "TryReleasePages(") &&
+          !Contains(test_driver, "RetainForHardware(") &&
+          !Contains(test_driver, "AuthorizeEntry("));
+    Check(state, "explicit release returns success only after returning the software allocation",
+          ContainsInOrder(control,
+              {"NTSTATUS HandleReleaseSession",
+               "ReleaseClientSession(*extension, session, ResidentProbeReleasePath::Explicit)",
+               "KeReleaseSpinLock(&extension->state_lock, old_irql)",
+               "return SetIrpResult(irp, STATUS_SUCCESS, 0);"}) &&
+          ContainsInOrder(control,
+              {"void ReleaseClientSession", "ResetClientSession(extension, session, path)",
+               "--extension.active_sessions"}));
     Check(state, "isolated release evidence is emitted only after the device is drained",
           ContainsInOrder(control,
               {"void KnHvUnloadControlDriver", "IoReleaseRemoveLockAndWait",
@@ -1866,6 +1921,7 @@ void CheckPureModels(TestState& state) {
 void RunSourceContract(const fs::path& root, TestState& state) {
     CheckResidentProbeCompletion(state);
     CheckResidentProbeReleaseLog(state);
+    CheckResidentProbeAllocationRelease(state);
     CheckLineLimits(root, state);
     CheckNoStaleReferenceNames(root, state);
     CheckProjectIdentity(root, state);
