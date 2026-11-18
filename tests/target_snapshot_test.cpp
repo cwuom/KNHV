@@ -344,6 +344,88 @@ void CheckMatrixPath(TestState& state) {
               knhv::TargetEvidenceSnapshotStatus::GenerationMismatch);
 }
 
+void CheckCrossMatrixCoverage(TestState& state) {
+    const std::array<knhv::CpuMatrixSample, 2> cpu_samples = {
+        MakeCpuSample(0U), MakeCpuSample(1U)};
+    const std::array<knhv::VmxCapabilitySample, 2> vmx_samples = {
+        MakeVmxSample(0U, 19U), MakeVmxSample(1U, 19U)};
+    using Status = knhv::TargetEvidenceSnapshotStatus;
+
+    auto other_index = vmx_samples;
+    other_index[1].logical_index = 2U;
+    const auto mismatched = MakeNativeCapability(cpu_samples, other_index);
+    knhv::TargetEvidenceSnapshotResult result{};
+    Check(state, "different logical processor sets cannot produce a manifest",
+          !knhv::BuildTargetEvidenceManifestFromSnapshot(
+              &mismatched, cpu_samples.data(), 2U, other_index.data(), 2U,
+              &result) &&
+              result.status == static_cast<std::uint32_t>(
+                                   Status::CoverageIncomplete));
+
+    auto remapped = vmx_samples;
+    remapped[0].processor_number = 1U;
+    remapped[1].processor_number = 0U;
+    auto snapshot = MakeNativeCapability(cpu_samples, remapped);
+    Check(state, "snapshot rejects a different index-to-slot mapping",
+          knhv::ValidateTargetEvidenceSnapshot(
+              &snapshot, cpu_samples.data(), 2U, remapped.data(), 2U) ==
+              Status::CoverageIncomplete);
+
+    remapped = vmx_samples;
+    remapped[1].processor_group = 1U;
+    snapshot = MakeNativeCapability(cpu_samples, remapped);
+    Check(state, "snapshot rejects a different processor group",
+          knhv::ValidateTargetEvidenceSnapshot(
+              &snapshot, cpu_samples.data(), 2U, remapped.data(), 2U) ==
+              Status::CoverageIncomplete);
+
+    snapshot = MakeNativeCapability(cpu_samples, vmx_samples);
+    knhv::BuildVmxCapabilityMatrix(vmx_samples.data(), 1U, 1U,
+                                    &snapshot.vmx_matrix);
+    Check(state, "snapshot rejects different complete processor counts",
+          knhv::ValidateTargetEvidenceSnapshot(
+              &snapshot, cpu_samples.data(), 2U, vmx_samples.data(), 1U) ==
+              Status::CoverageIncomplete);
+
+    auto missing_vmx = cpu_samples;
+    for (auto& sample : missing_vmx) {
+        sample.feature_flags &= ~knhv::kCpuMatrixFeatureVmx;
+    }
+    snapshot = MakeNativeCapability(missing_vmx, vmx_samples);
+    Check(state, "native VMX coverage requires CPUID VMX support",
+          knhv::ValidateTargetEvidenceSnapshot(
+              &snapshot, missing_vmx.data(), 2U, vmx_samples.data(), 2U) ==
+              Status::CoverageIncomplete);
+
+    auto grouped_cpu = cpu_samples;
+    grouped_cpu[1].processor_group = 1U;
+    grouped_cpu[1].processor_number = 0U;
+    auto reordered = vmx_samples;
+    reordered[0] = vmx_samples[1];
+    reordered[0].processor_group = 1U;
+    reordered[0].processor_number = 0U;
+    reordered[1] = vmx_samples[0];
+    snapshot = MakeNativeCapability(grouped_cpu, reordered);
+    Check(state, "snapshot accepts reordered samples across groups",
+          knhv::ValidateTargetEvidenceSnapshot(
+              &snapshot, grouped_cpu.data(), 2U, reordered.data(), 2U) ==
+              Status::Success);
+
+    snapshot = mismatched;
+    snapshot.verdict =
+        static_cast<std::uint32_t>(knhv::TargetEvidenceVerdict::Blocked);
+    Check(state, "blocked snapshot preserves unmatched diagnostic samples",
+          knhv::ValidateTargetEvidenceSnapshot(
+              &snapshot, cpu_samples.data(), 2U, other_index.data(), 2U) ==
+              Status::Success);
+    Check(state, "blocked manifest omits capability flag for unmatched samples",
+          knhv::BuildTargetEvidenceManifestFromSnapshot(
+              &snapshot, cpu_samples.data(), 2U, other_index.data(), 2U,
+              &result) &&
+              (result.manifest.flags &
+               knhv::kTargetEvidenceFlagCapabilityComplete) == 0U);
+}
+
 void CheckReleaseAndOwnerPath(TestState& state) {
     const std::array<knhv::CpuMatrixSample, 2> cpu_samples = {
         MakeCpuSample(0U), MakeCpuSample(1U)};
@@ -468,6 +550,7 @@ void RunTargetEvidenceSnapshotContract(TestState& state) {
     CheckAbiAndText(state);
     CheckSyntheticPath(state);
     CheckMatrixPath(state);
+    CheckCrossMatrixCoverage(state);
     CheckReleaseAndOwnerPath(state);
     CheckMalformedSnapshot(state);
     CheckInventoryPath(state);

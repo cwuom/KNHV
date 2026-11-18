@@ -599,8 +599,10 @@ VT-d, DMA, device, or certificate-store state itself.
 The target snapshot adapter is the boundary before the writer. It accepts a
 versioned snapshot plus raw per-processor CPU and VMX samples, recomputes both
 matrices, checks owner and generation consistency, and forwards only a valid
-candidate to the writer. The adapter is host-only; privileged collection and
-hardware execution remain explicit target-side operations.
+candidate to the writer. Complete native Intel capabilities require CPUID VMX
+support and matching logical processor indices, group numbers, and group-local
+processor numbers across both matrices. The adapter runs on the host;
+privileged collection and hardware execution run on the target.
 
 The collector binding contract is the provenance boundary after package
 verification. A target-side collector supplies its identity, capture id,

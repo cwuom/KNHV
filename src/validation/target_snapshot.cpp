@@ -102,7 +102,28 @@ bool IsOwnerEvidencePresent(const TargetEvidenceSnapshot& snapshot) {
            HasFlag(snapshot, kTargetEvidenceSnapshotFlagOwnerGate);
 }
 
-bool IsCapabilityComplete(const TargetEvidenceSnapshot& snapshot) {
+bool HaveMatchingProcessorSamples(const CpuMatrixSample* cpu_samples,
+                                  const VmxCapabilitySample* vmx_samples,
+                                  u32 count) {
+    for (u32 cpu_index = 0U; cpu_index < count; ++cpu_index) {
+        const auto& cpu = cpu_samples[cpu_index];
+        u32 vmx_index = 0U;
+        while (vmx_index < count &&
+               vmx_samples[vmx_index].logical_index != cpu.logical_index) {
+            ++vmx_index;
+        }
+        if (vmx_index == count ||
+            vmx_samples[vmx_index].processor_group != cpu.processor_group ||
+            vmx_samples[vmx_index].processor_number != cpu.processor_number) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsCapabilityComplete(const TargetEvidenceSnapshot& snapshot,
+                          const CpuMatrixSample* cpu_samples,
+                          const VmxCapabilitySample* vmx_samples) {
     if (!HasFlag(snapshot, kTargetEvidenceSnapshotFlagCpuMatrix) ||
         !IsCompleteCpuMatrix(snapshot.cpu_matrix)) {
         return false;
@@ -110,10 +131,15 @@ bool IsCapabilityComplete(const TargetEvidenceSnapshot& snapshot) {
     const auto profile = static_cast<TargetEvidenceProfile>(snapshot.profile);
     if (profile != TargetEvidenceProfile::NativeIntelL0) return true;
     return HasFlag(snapshot, kTargetEvidenceSnapshotFlagVmxMatrix) &&
-           IsCompleteVmxMatrix(snapshot.vmx_matrix);
+           IsCompleteVmxMatrix(snapshot.vmx_matrix) &&
+           (snapshot.cpu_matrix.flags & kCpuMatrixSummaryAllVmx) != 0U &&
+           snapshot.cpu_matrix.sample_count == snapshot.vmx_matrix.sample_count &&
+           HaveMatchingProcessorSamples(cpu_samples, vmx_samples,
+                                        snapshot.cpu_matrix.sample_count);
 }
 
-u32 BuildManifestFlags(const TargetEvidenceSnapshot& snapshot) {
+u32 BuildManifestFlags(const TargetEvidenceSnapshot& snapshot,
+                       bool capability_complete) {
     u32 flags = 0U;
     if (HasFlag(snapshot, kTargetEvidenceSnapshotFlagArtifacts)) {
         flags |= kTargetEvidenceFlagArtifactsVerified |
@@ -125,7 +151,7 @@ u32 BuildManifestFlags(const TargetEvidenceSnapshot& snapshot) {
     if (HasFlag(snapshot, kTargetEvidenceSnapshotFlagSignature)) {
         flags |= kTargetEvidenceFlagSignatureVerified;
     }
-    if (IsCapabilityComplete(snapshot)) {
+    if (capability_complete) {
         flags |= kTargetEvidenceFlagCapabilityComplete;
     }
     if (HasFlag(snapshot, kTargetEvidenceSnapshotFlagHardwareEvidence)) {
@@ -164,14 +190,15 @@ u32 BuildManifestFlags(const TargetEvidenceSnapshot& snapshot) {
     return flags;
 }
 
-TargetEvidenceManifest MakeManifest(const TargetEvidenceSnapshot& snapshot) {
+TargetEvidenceManifest MakeManifest(const TargetEvidenceSnapshot& snapshot,
+                                    bool capability_complete) {
     TargetEvidenceManifest manifest{};
     manifest.size = sizeof(manifest);
     manifest.version = kTargetEvidenceContractVersion;
     manifest.profile = snapshot.profile;
     manifest.stage = snapshot.stage;
     manifest.verdict = snapshot.verdict;
-    manifest.flags = BuildManifestFlags(snapshot);
+    manifest.flags = BuildManifestFlags(snapshot, capability_complete);
     if (IsOwnerEvidencePresent(snapshot)) {
         manifest.owner_kind = snapshot.owner_observation.provider_owner;
         manifest.owner_state = snapshot.owner_observation.provider_state;
@@ -460,8 +487,10 @@ TargetEvidenceSnapshotStatus ValidateTargetEvidenceSnapshot(
         snapshot->warning_count != 0U) {
         return TargetEvidenceSnapshotStatus::CoverageIncomplete;
     }
+    const bool capability_complete =
+        IsCapabilityComplete(*snapshot, cpu_samples, vmx_samples);
     if (HasFlag(*snapshot, kTargetEvidenceSnapshotFlagDeviceProfiles) &&
-        (!hardware || !IsCapabilityComplete(*snapshot))) {
+        (!hardware || !capability_complete)) {
         return TargetEvidenceSnapshotStatus::CoverageIncomplete;
     }
     if (HasFlag(*snapshot, kTargetEvidenceSnapshotFlagPerformance) &&
@@ -471,7 +500,7 @@ TargetEvidenceSnapshotStatus ValidateTargetEvidenceSnapshot(
     }
 
     if (IsRequiredForPass(*snapshot, kTargetEvidenceFlagCapabilityComplete) &&
-        !IsCapabilityComplete(*snapshot)) {
+        !capability_complete) {
         return TargetEvidenceSnapshotStatus::CoverageIncomplete;
     }
     if (IsRequiredForPass(*snapshot, kTargetEvidenceFlagHardwareTarget) &&
@@ -571,7 +600,8 @@ bool BuildTargetEvidenceManifestFromSnapshot(
         return false;
     }
 
-    const TargetEvidenceManifest candidate = MakeManifest(*snapshot);
+    const TargetEvidenceManifest candidate = MakeManifest(
+        *snapshot, IsCapabilityComplete(*snapshot, cpu_samples, vmx_samples));
     if (!IsTargetEvidenceManifestValid(&candidate)) {
         SetFailure(result, TargetEvidenceSnapshotStatus::WriterRejected,
                    TargetEvidenceReason::InvalidManifest);
