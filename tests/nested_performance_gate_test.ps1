@@ -206,6 +206,15 @@ $report = Invoke-Case (New-Plan) @(New-Observations 30 100.1 105.2 110.11)
 Check 'a decimal value exactly on the limit passes' (
     $report.code -eq 0 -and $report.report.comparisons[0].upper_loss -eq 0.10)
 
+$smallPlan = New-Plan 1
+$report = Invoke-Case $smallPlan @(New-Observations 1 100 105 1e-100)
+Check 'a positive duration that would become zero blocks the comparison' (
+    $report.code -eq 2 -and $report.report.reason -like '*observation value*run-N1-1*')
+
+$report = Invoke-Case $smallPlan @(New-Observations 1 1e-28 1e-28 1.4e-28)
+Check 'decimal conversion cannot erase a difference between positive durations' (
+    $report.code -eq 2 -and $report.report.reason -like '*observation value*run-N1-1*')
+
 $report = Invoke-Case (New-Plan) @(New-Observations 30 80 110 115)
 Check 'total loss fails when the incremental gate passes' (
     $report.code -eq 1 -and $report.report.verdict -eq 'fail' -and
@@ -362,6 +371,25 @@ Write-RunEvidence $records $plan {
 $report = Invoke-Case $plan $records -RequireRunEvidence
 Check 'matching raw file hash cannot make a substituted normalized value admissible' (
     $report.code -eq 2 -and $report.report.reason -like '*measurement*run-N1-1*')
+
+$preciseRows = @(New-Observations 1 100 105 109)
+$preciseRows[2].value = 9007199254740993L
+Write-RunEvidence $preciseRows $smallPlan
+$report = Invoke-Case $smallPlan $preciseRows -RequireRunEvidence -ChangeSampleJson {
+    param($json)
+    $json.Replace('9007199254740993', '9.007199254740992e15')
+}
+Check 'raw integers above the exact double range cannot match a rounded summary' (
+    $report.code -eq 2 -and $report.report.reason -like '*measurement differs*run-N1-1*')
+
+$preciseRows[2].value = 9007199254740992L
+Write-RunEvidence $preciseRows $smallPlan
+$report = Invoke-Case $smallPlan $preciseRows -RequireRunEvidence -ChangeSampleJson {
+    param($json)
+    $json.Replace('9007199254740992', '9.007199254740992e15')
+}
+Check 'equivalent integer and scientific notation can attest the same measurement' (
+    $report.code -eq 3 -and $report.report.comparisons[0].pairs -eq 1)
 
 Write-RunEvidence $records $plan {
     param($record)

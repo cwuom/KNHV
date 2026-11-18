@@ -483,7 +483,9 @@ from the same run can share this file.
 A failed run may omit measurement values. Keep the metric ID, unit, and
 workload identity for every metric reported for that run. The strict mode
 checks measurement values and status against the raw record before comparing
-the groups. A mismatched or invalid record blocks the numerical comparison.
+the groups. A passing value must be positive and retain its parsed value in
+the decimal representation used to compute loss. A mismatched or invalid
+record blocks the numerical comparison.
 A bound raw candidate failure remains a `fail` even when other observations
 have invalid evidence. A clock digest claimed by different boot IDs blocks
 the comparison and cannot attest a failure for either boot. The report scope is

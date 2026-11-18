@@ -24,10 +24,26 @@ function Test-Integer($Value, [int]$Minimum) {
         $Value -ge $Minimum -and $Value -le [int]::MaxValue
 }
 
-function Test-MeasurementValue($Value) {
-    return ($Value -is [int] -or $Value -is [long] -or
-            $Value -is [double] -or $Value -is [decimal]) -and
-        $Value -gt 0 -and ![double]::IsInfinity($Value) -and ![double]::IsNaN($Value)
+function Read-MeasurementValue($Value, [string]$ErrorMessage) {
+    if (($Value -is [int] -or $Value -is [long] -or $Value -is [decimal]) -and $Value -gt 0) {
+        return [decimal]$Value
+    }
+    if ($Value -is [double] -and $Value -gt 0 -and ![double]::IsInfinity($Value)) {
+        $culture = [Globalization.CultureInfo]::InvariantCulture
+        $style = [Globalization.NumberStyles]::Float
+        $text = $Value.ToString('R', $culture)
+        $roundTrip = [double]0
+        # older .NET formatters can need seventeen digits to round-trip a double
+        if (![double]::TryParse($text, $style, $culture, [ref]$roundTrip) -or $roundTrip -ne $Value) {
+            $text = $Value.ToString('G17', $culture)
+        }
+        $measurement = [decimal]0
+        if ([decimal]::TryParse($text, $style, $culture, [ref]$measurement) -and $measurement -gt 0 -and
+            [double]::Parse($measurement.ToString($culture), $style, $culture) -eq $Value) {
+            return $measurement
+        }
+    }
+    throw $ErrorMessage
 }
 
 function Get-RegularArtifact([string]$Path) {
@@ -149,8 +165,7 @@ function Read-RunEvidence($Row, $Definition, [string]$Directory, [hashtable]$Cac
     }
     $value = $null
     if ($run.status -ceq 'pass') {
-        if (!(Test-MeasurementValue $metric.value)) { throw "invalid raw measurement: $($Row.run_id)" }
-        $value = $metric.value
+        $value = Read-MeasurementValue $metric.value "invalid raw measurement: $($Row.run_id)"
     }
     return @{ status = $run.status; value = $value; record = $run }
 }
@@ -252,13 +267,14 @@ function Confirm-RowIdentity($Row, $FrozenPlan, [hashtable]$Metrics) {
     }
 }
 
-function Confirm-RowMeasurement($Row) {
+function Read-RowMeasurement($Row) {
     if ($Row.status -isnot [string] -or @('pass', 'fail') -cnotcontains $Row.status) {
         throw "invalid normalized status: $($Row.run_id)"
     }
-    if ($Row.status -ceq 'pass' -and !(Test-MeasurementValue $Row.value)) {
-        throw "invalid observation value: $($Row.run_id)"
+    if ($Row.status -ceq 'pass') {
+        return Read-MeasurementValue $Row.value "invalid observation value: $($Row.run_id)"
     }
+    return $null
 }
 
 function Add-CandidateFailure($Row, $Failures, [hashtable]$Recorded) {
@@ -292,7 +308,7 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
             if ($needsRunEvidence) {
                 $raw = Read-RunEvidence $row $Metrics[$row.metric].definition $Directory $runEvidence
             } else {
-                Confirm-RowMeasurement $row
+                $measurement = Read-RowMeasurement $row
                 Confirm-Artifact $Directory $row.raw_file $row.raw_sha256 $artifactHashes
             }
             if ($RequireClockEvidence) {
@@ -318,9 +334,9 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
                 if ($row.group -ceq 'N1' -and $raw.status -ceq 'fail') {
                     $pendingFailures.Add($row)
                 }
-                Confirm-RowMeasurement $row
+                $measurement = Read-RowMeasurement $row
                 if ($raw.status -cne $row.status) { throw "raw run status mismatch: $($row.run_id)" }
-                if ($raw.status -ceq 'pass' -and $raw.value -ne $row.value) {
+                if ($raw.status -ceq 'pass' -and $raw.value -ne $measurement) {
                     throw "raw measurement differs from the normalized value: $($row.run_id)"
                 }
             }
@@ -341,7 +357,9 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
             if ($pairs[$row.pair_id].ContainsKey($row.group)) {
                 throw "duplicate observation: $($row.metric) $($row.pair_id) $($row.group)"
             }
-            $pairs[$row.pair_id][$row.group] = $row
+            $pairs[$row.pair_id][$row.group] = @{
+                status = $row.status; value = $measurement; block_id = $row.block_id
+            }
             $bootBlocks[$row.boot_id] = $row.block_id
             $pairBlocks[$row.pair_id] = $row.block_id
             $runLocations[$row.run_id] = $runLocation
@@ -430,9 +448,8 @@ function Compare-Reference($Entry, [string]$Reference, $FrozenPlan) {
             return $result
         }
         try {
-            # preserve the inclusive boundary for decimal measurement values
-            $baseline = [decimal]$pair[$Reference].value
-            $difference = [decimal]$pair.N1.value - $baseline
+            $baseline = $pair[$Reference].value
+            $difference = $pair.N1.value - $baseline
             $loss = if ($metric.direction -ceq 'lower') { $difference / $baseline }
                     else { -$difference / $baseline }
         } catch {
