@@ -593,11 +593,14 @@ void CheckTeardownContract(const fs::path& root, TestState& state) {
               Contains(stop, "WaitTargetOperation"));
     Check(state, "stop recognizes confirmed completion only after joining the worker",
           ContainsInOrder(stop, {"NTSTATUS WaitTargetOperation",
-              "if (cancelled || IsTargetWorkTerminal(state))",
+              "const bool stopExecuting", "work->Operation == TargetOperationStop",
+              "state == TargetWorkExecuting", "ResolveTargetWorkTimeout",
               "ZwWaitForSingleObject(threadHandle, FALSE, &grace)",
               "STATUS_SUCCESS", "CloseCompletedTargetWork(work)",
-              "if (!cancelled && CanConfirmLateTargetStop(*work, result))",
-              "return STATUS_SUCCESS;", "return STATUS_IO_TIMEOUT;"}));
+              "CanConfirmLateTargetStop(*work, result)",
+              "TargetWorkTimeoutDisposition::StopConfirmed",
+              "return STATUS_SUCCESS;", "TargetWorkTimeoutDisposition::Drained",
+              "return STATUS_IO_TIMEOUT;", "*unresolved = true;"}));
     Check(state, "stop confirmation requires the exact stop worker and released VMCS",
           ContainsInOrder(stop, {"bool CanConfirmLateTargetStop",
               "work.Operation != TargetOperationStop", "result != STATUS_SUCCESS",

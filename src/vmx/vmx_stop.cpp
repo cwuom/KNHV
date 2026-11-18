@@ -761,20 +761,29 @@ NTSTATUS WaitTargetOperation(u32 processorIndex,
         }
 
         const LONG state = InterlockedCompareExchange(&work->State, 0, 0);
-        if (cancelled || IsTargetWorkTerminal(state)) {
-            LARGE_INTEGER grace{};
-            grace.QuadPart = -kTargetCancelGrace100ns;
-            if (ZwWaitForSingleObject(threadHandle, FALSE, &grace) ==
-                STATUS_SUCCESS) {
-                const NTSTATUS result = CloseCompletedTargetWork(work);
-                if (!cancelled && CanConfirmLateTargetStop(*work, result)) {
-                    KNHV_PASSIVE_PRINT(
-                        "[KNHV] CPU %u late stop confirmed: generation=%ld\n",
-                        processorIndex, work->Generation);
-                    return STATUS_SUCCESS;
+        const bool stopExecuting = work->Operation == TargetOperationStop &&
+                                   state == TargetWorkExecuting;
+        NTSTATUS result = STATUS_PENDING;
+        const auto disposition = knhv::ResolveTargetWorkTimeout(
+            {cancelled, IsTargetWorkTerminal(state), stopExecuting},
+            [&] {
+                LARGE_INTEGER grace{};
+                grace.QuadPart = -kTargetCancelGrace100ns;
+                if (ZwWaitForSingleObject(threadHandle, FALSE, &grace) != STATUS_SUCCESS) {
+                    return false;
                 }
-                return STATUS_IO_TIMEOUT;
-            }
+                result = CloseCompletedTargetWork(work);
+                return true;
+            },
+            [&] { return CanConfirmLateTargetStop(*work, result); });
+        if (disposition == knhv::TargetWorkTimeoutDisposition::StopConfirmed) {
+            KNHV_PASSIVE_PRINT(
+                "[KNHV] CPU %u late stop confirmed: generation=%ld executing_on_timeout=%u\n",
+                processorIndex, work->Generation, stopExecuting ? 1U : 0U);
+            return STATUS_SUCCESS;
+        }
+        if (disposition == knhv::TargetWorkTimeoutDisposition::Drained) {
+            return STATUS_IO_TIMEOUT;
         }
     }
 

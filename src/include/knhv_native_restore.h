@@ -62,6 +62,26 @@ LaunchDpcTimeoutDisposition ResolveLaunchDpcTimeout(CancelQueued&& cancelQueued,
                                : LaunchDpcTimeoutDisposition::Unresolved;
 }
 
+struct TargetWorkTimeout {
+    bool Cancelled;
+    bool Terminal;
+    bool StopExecuting;
+};
+
+enum class TargetWorkTimeoutDisposition { Unresolved, Drained, StopConfirmed };
+
+template <typename JoinWorker, typename ConfirmStop>
+TargetWorkTimeoutDisposition ResolveTargetWorkTimeout(const TargetWorkTimeout& timeout,
+                                                       JoinWorker&& joinWorker,
+                                                       ConfirmStop&& confirmStop) {
+    const bool shouldJoin = timeout.Cancelled || timeout.Terminal || timeout.StopExecuting;
+    if (!shouldJoin || !joinWorker()) {
+        return TargetWorkTimeoutDisposition::Unresolved;
+    }
+    return !timeout.Cancelled && confirmStop() ? TargetWorkTimeoutDisposition::StopConfirmed
+                                              : TargetWorkTimeoutDisposition::Drained;
+}
+
 inline bool IsNativeDataSegmentRestorable(
     const NativeDataSegmentCache& cache, std::uint64_t descriptor,
     std::uint64_t gdtLimit, bool hasMsrBase, unsigned linearBits) {

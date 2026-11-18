@@ -64,12 +64,53 @@ void CheckLaunchDpcTimeout(TestState& state) {
           unresolved == LaunchDpcTimeoutDisposition::Unresolved && rechecks == 2);
 }
 
+void CheckTargetWorkTimeout(TestState& state) {
+    using knhv::TargetWorkTimeout;
+    using Outcome = knhv::TargetWorkTimeoutDisposition;
+    struct Case {
+        const char* name;
+        TargetWorkTimeout timeout;
+        bool joins;
+        bool provesStop;
+        Outcome outcome;
+        unsigned waits;
+        unsigned confirmations;
+    };
+    constexpr TargetWorkTimeout executingStop{false, false, true};
+    const Case cases[] = {
+        {"executing stop is confirmed when it joins with native proof", executingStop,
+         true, true, Outcome::StopConfirmed, 1, 1},
+        {"an exited stop worker without native proof is drained but timed out", executingStop,
+         true, false, Outcome::Drained, 1, 1},
+        {"an executing stop that does not join stays unresolved", executingStop,
+         false, true, Outcome::Unresolved, 1, 0},
+        {"an executing non-stop task does not extend the deadline", {false, false, false},
+         true, true, Outcome::Unresolved, 0, 0},
+        {"a terminal stop worker must still join for confirmation", {false, true, false},
+         true, true, Outcome::StopConfirmed, 1, 1},
+        {"a terminal worker that has not exited stays unresolved", {false, true, false},
+         false, true, Outcome::Unresolved, 1, 0},
+        {"a cancelled worker drains without confirming a hardware stop", {true, true, false},
+         true, true, Outcome::Drained, 1, 0},
+    };
+    for (const auto& test : cases) {
+        unsigned waits = 0;
+        unsigned confirmations = 0;
+        const auto outcome = knhv::ResolveTargetWorkTimeout(test.timeout,
+            [&] { ++waits; return test.joins; },
+            [&] { ++confirmations; return waits == 1 && test.joins && test.provesStop; });
+        Check(state, test.name, outcome == test.outcome && waits == test.waits &&
+              confirmations == test.confirmations);
+    }
+}
+
 }  // namespace
 
 void RunNativeRestoreContract(TestState& state) {
     CheckNativeStopCompletion(state);
     CheckNativeLaunchRelease(state);
     CheckLaunchDpcTimeout(state);
+    CheckTargetWorkTimeout(state);
     constexpr std::uint64_t data = 0x00CFF3000000FFFFULL;
     const knhv::NativeDataSegmentCache baseline{0x2B, 0, 0xFFFFFFFF, 0xC0F3};
     const auto valid = [](const knhv::NativeDataSegmentCache& cache,
