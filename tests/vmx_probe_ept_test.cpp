@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include "vmx_probe_backing_fixture.h"
 
 #include "knhv_vmx_probe_ept.h"
 #include "knhv_ept12_walk.h"
@@ -15,7 +16,7 @@ namespace {
 using knhv::VmxProbePageRole;
 
 constexpr knhv::VmxProbeEptIdentity kIdentity{{31, 5, 0}, 17, 2};
-constexpr knhv::u64 kControlRoot = 0x18000;
+constexpr knhv::u64 kControlRoot = kProbeBackingRoot;
 constexpr knhv::u32 kPhysicalBits = 48;
 
 knhv::VmxProbePageInventory MakeInventory() {
@@ -578,25 +579,39 @@ void CheckObservedAddressWidth(TestState& state) {
 
 }  // namespace
 
-knhv::VmxProbeVerifiedEpt MakeVerifiedProbeEptFixture(const knhv::VmxProbeEptIdentity& identity,
-                                                     knhv::VmxProbeEptImage& resident) {
-    auto inventory = MakeImageInventory();
-    inventory.identity = identity;
+ProbeBackingFixture::ProbeBackingFixture(const knhv::VmxProbeEptIdentity& identity,
+                                          const knhv::VmxProbePayloadPage& code_page,
+                                          const knhv::VmxProbePayloadPage& result_page)
+    : code(&code_page), result(&result_page), inventory_(MakeImageInventory()) {
+    inventory_.identity = identity;
     for (knhv::u32 index = 0; index < knhv::kVmxProbeGuestPageCount; ++index) {
-        inventory.pages[index].guest_physical -= kImageWindow;
+        inventory_.pages[index].guest_physical -= kImageWindow;
     }
     auto eptp = MakeEptp();
     eptp.generation = identity.generation;
-    auto image = std::make_unique<knhv::VmxProbeEptImage>();
-    knhv::VmxProbeVerifiedEpt verified;
-    if (knhv::BuildVmxProbeEptImage(inventory, identity, eptp, kPhysicalBits,
-                                   kTableFrames, *image)) {
-        resident = *image;
-        const knhv::Ept12Memory readback{&resident, ReadImageEntry};
-        (void)knhv::VerifyVmxProbeEptTableCopy(inventory, *image, kTableFrames,
-                                            kPhysicalBits, readback, &verified);
-    }
-    return verified;
+    (void)knhv::BuildVmxProbeEptImage(inventory_, identity, eptp, kPhysicalBits, kTableFrames, image_);
+    ept_copy = image_;
+    space_ = knhv::PrepareVmxProbeGuestTables(guest_tables_);
+    space_.max_physical_address_bits = kPhysicalBits;
+    guest_copy = guest_tables_;
+}
+
+knhv::VmxProbeResidentBacking ProbeBackingFixture::View() const {
+    return {inventory_, image_, kTableFrames, space_, guest_tables_, readback_, Lookup, true};
+}
+
+bool ProbeBackingFixture::Read(void* context, knhv::u64 physical, void* destination,
+                               knhv::u32 length) {
+    auto& fixture = *static_cast<ProbeBackingFixture*>(context);
+    CombinedProbeReadback view{fixture.ept_copy, fixture.inventory_, fixture.guest_copy};
+    return ReadCombinedEntry(&view, physical, destination, length);
+}
+
+const knhv::VmxProbePayloadPage* ProbeBackingFixture::Lookup(void* context, knhv::u64 frame) {
+    const auto& fixture = *static_cast<const ProbeBackingFixture*>(context);
+    if (frame == fixture.inventory_.pages[0].backing_physical) return fixture.code;
+    if (frame == fixture.inventory_.pages[2].backing_physical) return fixture.result;
+    return nullptr;
 }
 
 void RunVmxProbeEptContract(TestState& state) {

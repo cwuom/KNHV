@@ -64,6 +64,24 @@ struct VmxProbeHardwareBinding {
     u64 ept_pointer;
 };
 
+// these views come from one owner and remain stable while checks run
+using VmxProbeLookupPayloadFn = const VmxProbePayloadPage* (*)(void* context, u64 frame);
+
+struct VmxProbeResidentBacking {
+    const VmxProbePageInventory& inventory;
+    const VmxProbeEptImage& image;
+    const VmxProbeEptTableFrames& frames;
+    const GuestAddressSpace& space;
+    const VmxProbeGuestPageTables& guest_tables;
+    const Ept12Memory& readback;
+    VmxProbeLookupPayloadFn lookup_payload;
+    bool nx_supported;
+};
+
+enum class VmxProbeBackingStatus : u32 {
+    InvalidTrial, EptRejected, NxUnavailable, GuestRejected, PayloadRejected, Ready
+};
+
 enum class VmxProbeRecoveryStep : u32 {
     HostQuiescent, VmcsCleared, EptInvalidated, ReferencesDrained
 };
@@ -78,9 +96,11 @@ public:
 
     bool Begin(const VmxProbeRoundRequest& request, const VmxProbePayloadPage& code,
                const VmxProbePayloadPage& result);
+    VmxProbeBackingStatus CheckResidentBacking(const VmxProbeResidentBacking& backing,
+                                                u64 ept_pointer) const;
     // retain the private pages before any operation could expose them to hardware
     bool RetainForHardware(const VmxProbeHardwareBinding& binding,
-                           const VmxProbeVerifiedEpt& paging);
+                           const VmxProbeResidentBacking& backing);
     VmxProbeRoundDecision Observe(const VmxProbeRoundExit& observation);
 
     // sample time on the owner CPU and use the permit immediately in the same trial
@@ -97,6 +117,7 @@ public:
 
 private:
     bool IsWithinTimeWindow(u64 now_tsc) const noexcept;
+    bool MatchesEntryPayload(bool resuming) const;
 
     enum class Phase : u32 {
         Empty, LaunchReady, LaunchAuthorized, ResumeReady, ResumeAuthorized, Terminal, Released
@@ -105,6 +126,7 @@ private:
     VmxProbeRoundRequest request_ = {};
     u64 last_tsc_ = 0;
     u32 timer_rate_shift_ = 0;
+    const VmxProbePayloadPage* launch_code_ = nullptr;
     const VmxProbePayloadPage* result_ = nullptr;
     VmxProbeHardwareBinding hardware_ = {};
     u32 recovery_steps_ = 0;

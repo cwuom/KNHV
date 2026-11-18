@@ -68,12 +68,46 @@ bool ReadResidentProbeEntry(void* context, u64 physical, void* destination, u32 
     return false;
 }
 
+const VmxProbePayloadPage* FindResidentProbePayload(void* context, u64 frame) {
+    if (context == nullptr) return nullptr;
+    const auto& view = *static_cast<const ResidentPagingReadback*>(context);
+    if (frame == view.inventory.pages[kCodePageIndex].backing_physical) {
+        return &view.storage.payload[kCodePageIndex];
+    }
+    if (frame == view.inventory.pages[kResultPageIndex].backing_physical) {
+        return &view.storage.payload[kResultPageIndex];
+    }
+    return nullptr;
+}
+
+NTSTATUS RecordResidentBackingStatus(VmxProbeBackingStatus status,
+                                     ResidentProbeSelftestResult& result) {
+    switch (status) {
+    case VmxProbeBackingStatus::Ready:
+        result.combined = STATUS_SUCCESS;
+        return STATUS_SUCCESS;
+    case VmxProbeBackingStatus::PayloadRejected:
+        result.combined = STATUS_SUCCESS;
+        result.payload = STATUS_DATA_ERROR;
+        return STATUS_SUCCESS;
+    case VmxProbeBackingStatus::GuestRejected:
+        result.combined = STATUS_DATA_ERROR;
+        return STATUS_SUCCESS;
+    case VmxProbeBackingStatus::NxUnavailable:
+        result.combined = STATUS_NOT_SUPPORTED;
+        return STATUS_SUCCESS;
+    default:
+        return STATUS_DATA_ERROR;
+    }
+}
+
 NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
                                   const GuestAddressSpace& space,
-                                  const VmxProbeAddressSample& address,
-                                  const VmxProbeEptIdentity& identity, NTSTATUS& combined) {
+                                  const VmxProbeEptIdentity& identity, const VmxProbeRoundTrip& trial,
+                                  ResidentProbeSelftestResult& result) {
+    const auto& address = result.address;
     if (!IsVmxProbePhysicalWidthValid(address.physical_bits)) {
-        combined = STATUS_NOT_SUPPORTED;
+        result.combined = STATUS_NOT_SUPPORTED;
         return STATUS_NOT_SUPPORTED;
     }
     VmxProbePageInventory inventory = {};
@@ -103,20 +137,13 @@ NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
     }
     ResidentPagingReadback view{storage, inventory};
     const Ept12Memory readback{&view, ReadResidentProbeEntry};
-    if (!VerifyVmxProbeEptTableCopy(inventory, storage.image, frames,
-                                   address.physical_bits, readback)) {
-        return STATUS_DATA_ERROR;
-    }
-    if (address.nx != VmxProbeNxState::Supported) {
-        combined = STATUS_NOT_SUPPORTED;
-        return STATUS_SUCCESS;
-    }
     auto bound_space = space;
     bound_space.max_physical_address_bits = address.physical_bits;
-    combined = VerifyVmxProbeCombinedTranslations(bound_space, storage.guest_tables,
-        inventory, eptp, address.physical_bits, readback)
-                   ? STATUS_SUCCESS : STATUS_DATA_ERROR;
-    return STATUS_SUCCESS;
+    const VmxProbeResidentBacking backing{inventory, storage.image, frames, bound_space,
+        storage.guest_tables, readback, FindResidentProbePayload,
+        address.nx == VmxProbeNxState::Supported};
+    return RecordResidentBackingStatus(
+        trial.CheckResidentBacking(backing, storage.image.ept_pointer), result);
 }
 
 NTSTATUS PrepareResidentProbePayload(ProbeSelftestStorage& storage,
@@ -141,19 +168,20 @@ ResidentProbeSelftestResult RunResidentProbeSelftest() {
     }
     auto* storage = new (pool) ProbeSelftestStorage;
     VmxProbeRoundTrip trial;
-    NTSTATUS payload = PrepareResidentProbePayload(*storage, identity, trial);
+    ResidentProbeSelftestResult result{STATUS_INVALID_DEVICE_STATE, STATUS_INVALID_DEVICE_STATE,
+        STATUS_INVALID_DEVICE_STATE, STATUS_INVALID_DEVICE_STATE, address};
+    result.payload = PrepareResidentProbePayload(*storage, identity, trial);
     const auto space = PrepareVmxProbeGuestTables(storage->guest_tables);
-    const NTSTATUS guest = VerifyVmxProbeGuestTranslations(space, storage->guest_tables)
+    result.guest = VerifyVmxProbeGuestTranslations(space, storage->guest_tables)
                                ? STATUS_SUCCESS : STATUS_DATA_ERROR;
-    NTSTATUS combined = STATUS_INVALID_DEVICE_STATE;
-    const NTSTATUS ept = VerifyResidentProbeTables(*storage, space, address, identity, combined);
+    result.ept = VerifyResidentProbeTables(*storage, space, identity, trial, result);
     trial.Abort();
     if (trial.TryReleasePages()) {
         ExFreePoolWithTag(pool, kProbeReadbackTag);
     } else {
-        payload = STATUS_DEVICE_BUSY;
+        result.payload = STATUS_DEVICE_BUSY;
     }
-    return {ept, guest, combined, payload, address};
+    return result;
 }
 
 }  // namespace

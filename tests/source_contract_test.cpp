@@ -190,12 +190,11 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
                "RtlCopyMemory(storage.ept_tables[level]",
                "storage.image.entries[level], PAGE_SIZE",
                "ResidentPagingReadback view{storage, inventory}",
-               "VerifyVmxProbeEptTableCopy(inventory, storage.image, frames,",
-               "address.physical_bits, readback)",
-               "address.nx != VmxProbeNxState::Supported",
                "bound_space.max_physical_address_bits = address.physical_bits",
-               "VerifyVmxProbeCombinedTranslations(bound_space, storage.guest_tables",
-               "inventory, eptp, address.physical_bits, readback"}) &&
+               "const VmxProbeResidentBacking backing{inventory, storage.image, frames, bound_space",
+               "storage.guest_tables, readback, FindResidentProbePayload",
+               "address.nx == VmxProbeNxState::Supported",
+               "trial.CheckResidentBacking(backing, storage.image.ept_pointer)"}) &&
               !Contains(test_driver, "MmMapIoSpace") && !Contains(test_driver, "__vmx"));
     Check(state, "isolated EPT self-test releases its temporary pages before device publication",
           ContainsInOrder(test_driver,
@@ -208,7 +207,7 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
                "PrepareResidentProbePayload(*storage, identity, trial)",
                "PrepareVmxProbeGuestTables(storage->guest_tables)",
                "VerifyVmxProbeGuestTranslations(space, storage->guest_tables)",
-               "VerifyResidentProbeTables(*storage, space, address, identity, combined)",
+               "VerifyResidentProbeTables(*storage, space, identity, trial, result)",
                "trial.Abort()", "if (trial.TryReleasePages())",
                "ExFreePoolWithTag(pool, kProbeReadbackTag)",
                "NTSTATUS DriverEntry", "RunResidentProbeSelftest()",

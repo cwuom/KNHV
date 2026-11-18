@@ -1,23 +1,17 @@
 #include "test_support.h"
-
-#include "knhv_vmx_probe_payload.h"
+#include "vmx_probe_backing_fixture.h"
 
 #include <memory>
 #include <string.h>
 
 namespace knhv_tests {
-knhv::VmxProbeVerifiedEpt MakeVerifiedProbeEptFixture(const knhv::VmxProbeEptIdentity& identity,
-                                                     knhv::VmxProbeEptImage& resident);
-
 namespace {
 
 using namespace knhv;
 
 constexpr VmxProbeRoundRequest kRun{{{123, 5, 0}, 91, 2}, 17, 0xA123B456U, 100, 200, 9};
-VmxProbeEptImage paging_fixture{};
-const VmxProbeVerifiedEpt kPaging = MakeVerifiedProbeEptFixture(kRun.identity, paging_fixture);
-const VmxProbeHardwareBinding kHardware{kRun.identity, kRun.launch_sequence, 27,
-                                       kPaging.EptPointer()};
+constexpr VmxProbeHardwareBinding kHardware{kRun.identity, kRun.launch_sequence, 27,
+                                            kProbeBackingEptPointer};
 constexpr VmxProbeTimerCapability kTimer{9, 2, 3};
 constexpr VmxProbeEntryRequest kLaunchRequest{kRun.identity, 17, 110, VmxProbeRoundEntry::Launch};
 constexpr VmxProbeRoundExit kLaunchExit{
@@ -30,6 +24,7 @@ struct ProbeRun {
     VmxProbePayloadPage code = {};
     VmxProbePayloadPage result = {};
     VmxProbeRoundTrip trip;
+    std::unique_ptr<ProbeBackingFixture> backing;
 
     bool Prepare() {
         return PrepareVmxProbePayload(kRun.ticket, code, result);
@@ -37,8 +32,17 @@ struct ProbeRun {
 
     bool Start() {
         return Prepare() && trip.Begin(kRun, code, result) &&
-               trip.RetainForHardware(kHardware, kPaging) &&
+               Retain() &&
                trip.AuthorizeEntry(kLaunchRequest, kTimer).action == VmxProbeRoundAction::Launch;
+    }
+
+    ProbeBackingFixture& Backing() {
+        if (!backing) backing = std::make_unique<ProbeBackingFixture>(kRun.identity, code, result);
+        return *backing;
+    }
+
+    bool Retain() {
+        return trip.RetainForHardware(kHardware, Backing().View());
     }
 
     void WriteSlots(u32 first, u32 second) {
@@ -64,7 +68,7 @@ void CheckRoundTrip(TestState& state) {
     Check(state, "the round trip binds the prepared result page once",
           run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
               !run.trip.Begin(kRun, run.code, run.result) &&
-              run.trip.RetainForHardware(kHardware, kPaging));
+              run.Retain());
     const auto launch = run.trip.AuthorizeEntry(kLaunchRequest, kTimer);
     Check(state, "launch authorizes the first RIP and a countdown within the remaining budget",
           launch.action == VmxProbeRoundAction::Launch && launch.next_rip == 0x1000 &&
@@ -111,7 +115,7 @@ void CheckUnboundHardwareEntry(TestState& state) {
 void CheckUnauthorizedLaunchExit(TestState& state) {
     ProbeRun run;
     const bool armed = run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
-                       run.trip.RetainForHardware(kHardware, kPaging);
+                       run.Retain();
     run.WriteSlots(kRun.ticket, 0);
     Check(state, "a matching first exit without launch authorization is rejected",
           armed && Rejected(run.trip.Observe(kLaunchExit)) &&
@@ -273,7 +277,7 @@ void CheckLaunchAuthorizationRejections(TestState& state) {
                             const VmxProbeTimerCapability& timer, u8 result_byte = 0) {
         ProbeRun run;
         if (!run.Prepare() || !run.trip.Begin(kRun, run.code, run.result) ||
-            !run.trip.RetainForHardware(kHardware, kPaging)) return false;
+            !run.Retain()) return false;
         run.result[0] = result_byte;
         if (!Rejected(run.trip.AuthorizeEntry(entry, timer))) return false;
         return run.Prepare() && Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer));
@@ -370,12 +374,71 @@ void CheckUnpublishedPageRelease(TestState& state) {
     Check(state, "an unpublished trial allows exactly one page release", run.trip.TryReleasePages());
     run.trip.Abort();
     Check(state, "repeated cancellation cannot reissue a page release",
-          !run.trip.TryReleasePages() && !run.trip.RetainForHardware(kHardware, kPaging));
+          !run.trip.TryReleasePages() && !run.Retain());
+}
+
+void CheckChangedLaunchPayload(TestState& state) {
+    ProbeRun run;
+    const bool prepared = run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
+                          run.Retain();
+    run.code[0] ^= 1U;
+    Check(state, "launch rejects a changed byte in the retained code page",
+          prepared && Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer)) &&
+              !run.trip.TryReleasePages());
+}
+
+void CheckResidentPayloadBinding(TestState& state) {
+    ProbeRun run;
+    auto replacement = std::make_unique<ProbeRun>();
+    const bool prepared = run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
+                          replacement->Prepare();
+    auto& fixture = run.Backing();
+    auto view = fixture.View();
+    const auto rejects_payload = [&] {
+        return run.trip.CheckResidentBacking(view, kHardware.ept_pointer) ==
+                   VmxProbeBackingStatus::PayloadRejected &&
+               !run.trip.RetainForHardware(kHardware, view);
+    };
+    fixture.code = &replacement->code;
+    Check(state, "matching bytes in a different resident code object cannot retain the trial",
+          prepared && rejects_payload());
+    fixture.code = &run.code;
+    fixture.result = &replacement->result;
+    Check(state, "a different zeroed resident result object cannot retain the trial",
+          rejects_payload());
+    fixture.result = &run.result;
+    const auto lookup = view.lookup_payload;
+    view.lookup_payload = nullptr;
+    Check(state, "a missing owned payload lookup prevents retaining the trial", rejects_payload());
+    view.lookup_payload = lookup;
+    run.code[kVmxProbePayloadCodeBytes] ^= 1U;
+    Check(state, "binding rechecks the payload contents after Begin", rejects_payload());
+    Check(state, "only the original prepared payload objects can retain the verified backing",
+          run.Prepare() && run.Retain());
+}
+
+void CheckResidentPagingBinding(TestState& state) {
+    ProbeRun run;
+    const bool prepared = run.Prepare() && run.trip.Begin(kRun, run.code, run.result);
+    auto& fixture = run.Backing();
+    auto view = fixture.View();
+    view.nx_supported = false;
+    Check(state, "unknown NX support prevents retaining an otherwise verified EPT",
+          prepared && run.trip.CheckResidentBacking(view, kHardware.ept_pointer) ==
+                          VmxProbeBackingStatus::NxUnavailable &&
+              !run.trip.RetainForHardware(kHardware, view));
+    view.nx_supported = true;
+    fixture.guest_copy.entries[0][0] = 0;
+    Check(state, "EPT verification alone cannot retain a probe with invalid guest backing",
+          run.trip.CheckResidentBacking(view, kHardware.ept_pointer) ==
+                  VmxProbeBackingStatus::GuestRejected &&
+              !run.trip.RetainForHardware(kHardware, view));
 }
 
 void CheckHardwareBinding(TestState& state) {
     ProbeRun run;
     const bool prepared = run.Prepare() && run.trip.Begin(kRun, run.code, run.result);
+    const auto backing = run.Backing().View();
     auto wrong_cpu = kHardware;
     ++wrong_cpu.identity.logical_index;
     auto stale_sequence = kHardware;
@@ -385,35 +448,32 @@ void CheckHardwareBinding(TestState& state) {
     auto invalid_eptp = kHardware;
     invalid_eptp.ept_pointer &= kEptPageSize - 1U;
     Check(state, "retention rejects foreign or incomplete bindings before first use",
-          prepared && !run.trip.RetainForHardware(wrong_cpu, kPaging) &&
-              !run.trip.RetainForHardware(stale_sequence, kPaging) &&
-              !run.trip.RetainForHardware(missing_vmcs, kPaging) &&
-              !run.trip.RetainForHardware(invalid_eptp, kPaging));
-    auto other_cpu_resident = std::make_unique<VmxProbeEptImage>();
-    const auto other_cpu_paging = MakeVerifiedProbeEptFixture(wrong_cpu.identity, *other_cpu_resident);
+          prepared && !run.trip.RetainForHardware(wrong_cpu, backing) &&
+              !run.trip.RetainForHardware(stale_sequence, backing) &&
+              !run.trip.RetainForHardware(missing_vmcs, backing) &&
+              !run.trip.RetainForHardware(invalid_eptp, backing));
+    const auto other_cpu = std::make_unique<ProbeBackingFixture>(wrong_cpu.identity, run.code,
+                                                                  run.result);
     auto stale_identity = kRun.identity;
     --stale_identity.generation;
-    auto stale_resident = std::make_unique<VmxProbeEptImage>();
-    const auto stale_paging = MakeVerifiedProbeEptFixture(stale_identity, *stale_resident);
+    const auto stale = std::make_unique<ProbeBackingFixture>(stale_identity, run.code, run.result);
     auto other_root = kHardware;
     other_root.ept_pointer += kEptPageSize;
-    Check(state, "retention requires an independent readback for this CPU, generation and EPTP",
-          other_cpu_paging.EptPointer() == kHardware.ept_pointer &&
-              stale_paging.EptPointer() == kHardware.ept_pointer &&
-              !run.trip.RetainForHardware(kHardware, VmxProbeVerifiedEpt{}) &&
-              !run.trip.RetainForHardware(other_root, kPaging) &&
-              !run.trip.RetainForHardware(kHardware, other_cpu_paging) &&
-              !run.trip.RetainForHardware(kHardware, stale_paging));
+    Check(state, "retention requires current backing for this CPU, generation and EPTP",
+          other_cpu->View().image.ept_pointer == kHardware.ept_pointer &&
+              stale->View().image.ept_pointer == kHardware.ept_pointer &&
+              !run.trip.RetainForHardware(other_root, backing) &&
+              !run.trip.RetainForHardware(kHardware, other_cpu->View()) &&
+              !run.trip.RetainForHardware(kHardware, stale->View()));
     Check(state, "retention binds the private hardware lifetime exactly once",
-          run.trip.RetainForHardware(kHardware, kPaging) &&
-              !run.trip.RetainForHardware(kHardware, kPaging));
+          run.Retain() && !run.Retain());
 }
 
 void CheckHardwareRecovery(TestState& state) {
     ProbeRun run;
     using Step = VmxProbeRecoveryStep;
     const bool retained = run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
-                          run.trip.RetainForHardware(kHardware, kPaging);
+                          run.Retain();
     Check(state, "recovery cannot be acknowledged while entry is still available",
           retained && !run.trip.AcknowledgeRecovery(kHardware, Step::HostQuiescent));
     run.trip.Abort();
@@ -467,6 +527,9 @@ void RunVmxProbeRoundTripContract(TestState& state) {
     CheckResumeTimerRateChange(state);
     CheckRoundTripAbort(state);
     CheckUnpublishedPageRelease(state);
+    CheckChangedLaunchPayload(state);
+    CheckResidentPayloadBinding(state);
+    CheckResidentPagingBinding(state);
     CheckHardwareBinding(state);
     CheckHardwareRecovery(state);
 }
