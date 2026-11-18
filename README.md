@@ -288,6 +288,14 @@ The verifier expects one record each for EPT resident readback, guest paging,
 and the combined walk. All three require status zero and page counts of 4/7,
 4/3, and 4/3, respectively. This scope covers software paging self-tests.
 
+For a candidate that emits `probe control observation`, use
+`-RequireVmxCapabilityObservation` to require the resident and capability
+records together. The verifier correlates the control and address records by
+CPU index and publishes the capability sample, timer rate, and gap mask under
+`vmx_capability_observation`. A passing result covers the selected prerequisites
+on the sampled CPU. Physical VM entry, recovery, and third-party coexistence
+require separate evidence.
+
 ### 📊 Nested performance comparisons from target data
 
 `Compare-NestedPerformance.ps1` evaluates N1 against the applicable B0 and B1

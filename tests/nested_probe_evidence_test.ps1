@@ -51,6 +51,7 @@ $kdMarkers = @(
     '[KNHV] probe combined walk: status=0x00000000 tables=4 leaves=3'
 )
 $kdAddress = '[KNHV] probe address observation: cpu=17 width=39 nx=2'
+$kdControl = '[KNHV] probe control observation: cpu=17 generation=1 sample=0x01 timer=1 shift=0 gaps=0x0000'
 $kdPayload = '[KNHV] probe payload prepared: status=0x00000000 bytes=26 slots=2'
 
 function Check([string]$Name, [bool]$Condition) {
@@ -103,15 +104,18 @@ function New-Fixture {
         missing_log = ''
         tamper = ''
         encoding = 'utf8'
+        expected_shift = 0
     }
 }
 
 function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
-                     [scriptblock]$Mutate = {}, [switch]$Paging, [switch]$Resident) {
+                     [scriptblock]$Mutate = {}, [switch]$Paging, [switch]$Resident,
+                     [switch]$Vmx, [string]$Reason = '') {
     $fixture = New-Fixture
-    if ($Resident) {
+    if ($Resident -or $Vmx) {
         $fixture.logs.kd = "$kdAddress`r`n$($fixture.logs.kd)$kdPayload`r`n"
     }
+    if ($Vmx) { $fixture.logs.kd += "$kdControl`r`n" }
     [void](& $Mutate $fixture)
     ++$script:caseSequence
     $directory = Join-Path $FixtureDirectory "case-$script:caseSequence-$fixtureRun"
@@ -122,7 +126,7 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
         default { [Text.UTF8Encoding]::new($false, $true) }
     }
     $files = $logFiles
-    if ($Paging -or $Resident) { $files = $files + @{ kd = 'windbg.txt' } }
+    if ($Paging -or $Resident -or $Vmx) { $files = $files + @{ kd = 'windbg.txt' } }
     foreach ($role in $files.Keys) {
         if ($fixture.missing_log -eq $role) {
             $fixture.capture.log_sha256[$role] = 'e' * 64
@@ -155,17 +159,28 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
         }
         if ($Paging) { $arguments.RequirePagingSelftests = $true }
         if ($Resident) { $arguments.RequireResidentSelftests = $true }
+        if ($Vmx) { $arguments.RequireVmxCapabilityObservation = $true }
         $output = & $tool @arguments | Out-String
         $code = $LASTEXITCODE
         $report = ConvertFrom-Json -InputObject $output
-        $matches = $code -eq $ExitCode -and $report.verdict -ceq $Verdict
+        $matches = $code -eq $ExitCode -and $report.verdict -ceq $Verdict -and
+            (!$Reason -or $report.reason.Contains($Reason))
         if ($matches -and $Verdict -eq 'pass') {
-            if ($Resident) {
-                $matches = $report.scope -ceq 'isolated-software-contract-with-resident-selftests' -and
+            if ($Resident -or $Vmx) {
+                $scope = if ($Vmx) { 'isolated-software-contract-with-vmx-capability-observation' }
+                         else { 'isolated-software-contract-with-resident-selftests' }
+                $matches = $report.scope -ceq $scope -and
                     $report.log_sha256.kd -ceq $fixture.capture.log_sha256.kd -and
                     $report.address_observation.cpu -eq 17 -and
                     $report.address_observation.physical_bits -eq 39 -and
                     $report.address_observation.nx -eq 2
+                if ($Vmx) {
+                    $observation = $report.vmx_capability_observation
+                    $matches = $matches -and $observation.cpu -eq 17 -and
+                        $observation.generation -eq 1 -and $observation.sample_status -eq 1 -and
+                        $observation.timer_present -is [bool] -and $observation.timer_present -and
+                        $observation.rate_shift -eq $fixture.expected_shift -and $observation.gaps -eq 0
+                }
             } elseif ($Paging) {
                 $matches = $report.scope -ceq 'isolated-software-contract-with-paging-selftests' -and
                     $report.log_sha256.kd -ceq $fixture.capture.log_sha256.kd
@@ -176,6 +191,7 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
         Check $Name $matches
         if (!$matches) {
             Write-Host "  expected=$Verdict/$ExitCode actual=$($report.verdict)/$code"
+            Write-Host "  reason=$($report.reason)"
         }
     } catch {
         Check $Name $false
@@ -430,6 +446,96 @@ Invoke-Case 'resident evidence fails on a mismatched successful payload size' 'f
     param($fixture)
     $fixture.logs.kd = $fixture.logs.kd.Replace('bytes=26 slots=2', 'bytes=25 slots=2')
 } -Resident
+
+Invoke-Case 'VMX evidence retains matching CPU, generation and zero timer shift' 'pass' 0 -Vmx
+Invoke-Case 'VMX evidence accepts shift 31 and a Unicode go prompt' 'pass' 0 {
+    param($fixture)
+    $fixture.encoding = 'utf16le'
+    $fixture.expected_shift = 31
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdControl,
+        ('10: kd> g ' + $kdControl.Replace('shift=0', 'shift=31')))
+} -Vmx
+Invoke-Case 'VMX evidence still requires all resident self-tests' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdPayload, '')
+} -Vmx -Reason 'probe payload prepared'
+Invoke-Case 'VMX evidence rejects KD bytes changed after capture' 'blocked' 2 {
+    param($fixture)
+    $fixture.tamper = 'kd'
+} -Vmx -Reason 'digest mismatch'
+Invoke-Case 'VMX evidence rejects a duplicate control marker' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd += "$kdControl`r`n"
+} -Vmx -Reason 'expected one WinDbg'
+Invoke-Case 'VMX evidence rejects a duplicate truncated control marker' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd += "[KNHV] probe control observation`r`n"
+} -Vmx -Reason 'expected one WinDbg'
+Invoke-Case 'VMX evidence rejects a debugger echo in place of the control record' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdControl, "10: kd> .echo $kdControl")
+} -Vmx -Reason 'expected one WinDbg'
+Invoke-Case 'legacy resident evidence still accepts a capture without a VMX marker' 'pass' 0 -Resident
+
+foreach ($case in @(
+    @{ name = 'missing control record'; find = $kdControl; with = ''; reason = 'expected one WinDbg' }
+    @{ name = 'different CPU'; find = 'cpu=17 generation'; with = 'cpu=18 generation'; reason = 'CPU or generation' }
+    @{ name = 'wrong generation'; find = 'generation=1'; with = 'generation=2'; reason = 'CPU or generation' }
+    @{ name = 'invalid timer shift'; find = 'shift=0'; with = 'shift=32'; reason = 'VMX control fields' }
+    @{ name = 'unknown gap bit'; find = 'gaps=0x0000'; with = 'gaps=0x4000'; reason = 'VMX control fields' }
+    @{ name = 'invalid sample flags'; find = 'sample=0x01'; with = 'sample=0x03'; reason = 'VMX control fields' }
+    @{ name = 'unsampled timer reported ready'; find = 'timer=1'; with = 'timer=0'; reason = 'timer capability' }
+    @{ name = 'sample failure reported ready'; find = 'sample=0x01'; with = 'sample=0x02'; reason = 'unavailable VMX sample' }
+    @{ name = 'unavailable MSR sample'; find = 'sample=0x01 timer=1 shift=0 gaps=0x0000'; with = 'sample=0x02 timer=0 shift=0 gaps=0x0001'; reason = 'VMX capability sample was unavailable' }
+    @{ name = 'unproven VMX owner'; find = 'sample=0x01 timer=1 shift=0 gaps=0x0000'; with = 'sample=0x04 timer=0 shift=0 gaps=0x0001'; reason = 'VMX capability sample was unavailable' }
+    @{ name = 'missing timer observation'; find = 'timer=1 shift=0 gaps=0x0000'; with = 'timer=0 shift=0 gaps=0x0040'; reason = 'VMX capability observation is incomplete' }
+    @{ name = 'inconsistent physical width gap'; find = 'gaps=0x0000'; with = 'gaps=0x0400'; reason = 'address capability' }
+    @{ name = 'control profile gap with missing EPT prerequisites'; find = 'gaps=0x0000'; with = 'gaps=0x2008'; reason = 'control profile prerequisites' }
+)) {
+    Invoke-Case "VMX evidence blocks $($case.name)" 'blocked' 2 {
+        param($fixture)
+        $fixture.logs.kd = $fixture.logs.kd.Replace($case.find, $case.with)
+    } -Vmx -Reason $case.reason
+}
+Invoke-Case 'VMX evidence fails when the fixed control combination is unsupported' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('gaps=0x0000', 'gaps=0x2000')
+} -Vmx -Reason '0x2000'
+Invoke-Case 'VMX evidence retains an explicit feature-control gap with no timer sample' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('timer=1 shift=0 gaps=0x0000',
+        'timer=0 shift=0 gaps=0x0044')
+} -Vmx -Reason '0x0044'
+Invoke-Case 'VMX evidence fails when this environment does not advertise VT-x' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('sample=0x01 timer=1 shift=0 gaps=0x0000',
+        'sample=0x10 timer=0 shift=0 gaps=0x0001')
+} -Vmx -Reason 'VT-x is unavailable in the sampled environment'
+Invoke-Case 'VMX evidence blocks when width is unknown and dependent paging is unsupported' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('width=39', 'width=0').
+        Replace('gaps=0x0000', 'gaps=0x0400').
+        Replace($kdMarkers[0], '[KNHV] probe EPT resident readback: status=0xC00000BB tables=0 leaves=0').
+        Replace($kdMarkers[2], '[KNHV] probe combined walk: status=0xC00000BB tables=0 leaves=0')
+} -Vmx -Reason 'VMX capability observation is incomplete'
+Invoke-Case 'VMX evidence blocks when NX is unknown and dependent combined paging is unsupported' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('nx=2', 'nx=0').
+        Replace('gaps=0x0000', 'gaps=0x0800').
+        Replace($kdMarkers[2], '[KNHV] probe combined walk: status=0xC00000BB tables=0 leaves=0')
+} -Vmx -Reason 'VMX capability observation is incomplete'
+Invoke-Case 'VMX evidence fails on a confirmed unsupported NX observation' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('nx=2', 'nx=1').
+        Replace('gaps=0x0000', 'gaps=0x1000').
+        Replace($kdMarkers[2], '[KNHV] probe combined walk: status=0xC00000BB tables=0 leaves=0')
+} -Vmx -Reason 'NX unsupported'
+Invoke-Case 'VMX evidence still fails independent paging errors if NX is unknown' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('nx=2', 'nx=0').
+        Replace('gaps=0x0000', 'gaps=0x0800').
+        Replace($kdMarkers[2], '[KNHV] probe combined walk: status=0xC000003E tables=0 leaves=0')
+} -Vmx -Reason 'WinDbg self-test failed'
 
 Write-Host "Probe evidence tests: $($checks.passed) passed, $($checks.failed) failed"
 if ($checks.failed -ne 0) { exit 1 }

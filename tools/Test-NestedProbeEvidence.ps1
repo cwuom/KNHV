@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$ExpectedProbeSha256,
     [Parameter(Mandatory)][string]$ServiceName,
     [switch]$RequirePagingSelftests,
-    [switch]$RequireResidentSelftests
+    [switch]$RequireResidentSelftests,
+    [switch]$RequireVmxCapabilityObservation
 )
 
 Set-StrictMode -Version Latest
@@ -122,7 +123,7 @@ function Read-KdSelftestRecord([string[]]$Lines, [string]$Name, [string]$Fields)
     return $match
 }
 
-function Get-FailedPagingSelftests([string[]]$Lines) {
+function Get-FailedPagingSelftests([string[]]$Lines, [Collections.IDictionary]$VmxAddress) {
     $expectedLeaves = [ordered]@{
         'probe EPT resident readback' = '7'
         'probe guest paging' = '3'
@@ -131,6 +132,15 @@ function Get-FailedPagingSelftests([string[]]$Lines) {
     $fields = 'status=0x([0-9a-fA-F]{8})[ \t]+tables=([0-9]+)[ \t]+leaves=([0-9]+)'
     foreach ($stage in $expectedLeaves.Keys) {
         $match = Read-KdSelftestRecord $Lines $stage $fields
+        # the resident driver skips these walks when their address inputs are missing
+        $addressUnavailable = $null -ne $VmxAddress -and (
+            ($stage -eq 'probe EPT resident readback' -and $VmxAddress.physical_bits -eq 0) -or
+            ($stage -eq 'probe combined walk' -and
+                ($VmxAddress.physical_bits -eq 0 -or $VmxAddress.nx -eq 0)))
+        if ($addressUnavailable -and $match.Groups[1].Value -ieq 'C00000BB' -and
+            $match.Groups[2].Value -ceq '0' -and $match.Groups[3].Value -ceq '0') {
+            continue
+        }
         if ($match.Groups[1].Value -cne '00000000' -or $match.Groups[2].Value -cne '4' -or
             $match.Groups[3].Value -cne $expectedLeaves[$stage]) {
             $stage
@@ -150,6 +160,55 @@ function Read-KdAddressObservation([string[]]$Lines) {
     return [ordered]@{ cpu = $cpu; physical_bits = $width; nx = [int]$match.Groups[3].Value }
 }
 
+function Read-KdVmxCapabilityObservation([string[]]$Lines, [Collections.IDictionary]$Address) {
+    $fields = 'cpu=([0-9]{1,4})[ \t]+generation=([0-9]{1,20})[ \t]+' +
+        'sample=0x([0-9a-fA-F]{2})[ \t]+timer=([01])[ \t]+shift=([0-9]{1,2})[ \t]+gaps=0x([0-9a-fA-F]{4})'
+    $match = Read-KdSelftestRecord $Lines 'probe control observation' $fields
+    $cpu = [int]$match.Groups[1].Value
+    if ($cpu -ne $Address.cpu -or $match.Groups[2].Value -cne '1') {
+        throw 'WinDbg VMX observation CPU or generation does not match the isolated capture'
+    }
+    $status = [Convert]::ToInt32($match.Groups[3].Value, 16)
+    $timerPresent = $match.Groups[4].Value -ceq '1'
+    $shift = [int]$match.Groups[5].Value
+    $gaps = [Convert]::ToInt32($match.Groups[6].Value, 16)
+    # these bounds follow the isolated driver status, timer and preflight contracts
+    $knownGapMask = 0x3FFF
+    if ($status -notin @(0x01, 0x02, 0x04, 0x10) -or $shift -gt 31 -or $gaps -gt $knownGapMask) {
+        throw 'invalid WinDbg VMX control fields'
+    }
+    if ($status -eq 0x01) {
+        # the collected sample cannot report missing sample or mismatched CPU tags
+        $identityGapMask = 0x0203
+        if ($gaps -band $identityGapMask) { throw 'inconsistent WinDbg VMX sample identity gaps' }
+        $controlProfilePrerequisites = 0x01AC
+        if (($gaps -band 0x2000) -and ($gaps -band $controlProfilePrerequisites)) {
+            throw 'inconsistent WinDbg VMX control profile prerequisites'
+        }
+        $timerGapMask = 0x0060
+        $timerGaps = $gaps -band $timerGapMask
+        if ($timerGaps -eq $timerGapMask -or $timerPresent -ne ($timerGaps -eq 0) -or
+            (!$timerPresent -and $shift -ne 0) -or ($timerPresent -and ($gaps -band 0x0004))) {
+            throw 'inconsistent WinDbg timer capability fields'
+        }
+        $addressGaps = 0
+        if ($Address.physical_bits -eq 0) { $addressGaps = $addressGaps -bor 0x0400 }
+        if ($Address.nx -eq 0) { $addressGaps = $addressGaps -bor 0x0800 }
+        if ($Address.nx -eq 1) { $addressGaps = $addressGaps -bor 0x1000 }
+        if (($gaps -band 0x1C00) -ne $addressGaps) { throw 'inconsistent WinDbg address capability gaps' }
+    } elseif ($timerPresent -or $shift -ne 0 -or $gaps -ne 0x0001) {
+        throw 'inconsistent WinDbg fields for an unavailable VMX sample'
+    }
+    return [ordered]@{
+        cpu = $cpu
+        generation = [int]$match.Groups[2].Value
+        sample_status = $status
+        timer_present = $timerPresent
+        rate_shift = $shift
+        gaps = $gaps
+    }
+}
+
 function Test-KdPayloadSelftest([string[]]$Lines) {
     $fields = 'status=0x([0-9a-fA-F]{8})[ \t]+bytes=([0-9]+)[ \t]+slots=([0-9]+)'
     $match = Read-KdSelftestRecord $Lines 'probe payload prepared' $fields
@@ -165,12 +224,17 @@ $report = [ordered]@{
     capture_sha256 = $null
     log_sha256 = [ordered]@{}
 }
-$needsWinDbg = $RequirePagingSelftests -or $RequireResidentSelftests
-if ($RequireResidentSelftests) {
+$needsResident = $RequireResidentSelftests -or $RequireVmxCapabilityObservation
+$needsWinDbg = $RequirePagingSelftests -or $needsResident
+if ($needsResident) {
     $report.scope = 'isolated-software-contract-with-resident-selftests'
     $report.address_observation = $null
 } elseif ($RequirePagingSelftests) {
     $report.scope = 'isolated-software-contract-with-paging-selftests'
+}
+if ($RequireVmxCapabilityObservation) {
+    $report.scope = 'isolated-software-contract-with-vmx-capability-observation'
+    $report.vmx_capability_observation = $null
 }
 try {
     $shaPattern = '\A[0-9a-fA-F]{64}\z'
@@ -232,9 +296,17 @@ try {
     $report.reason = 'capture logs match the expected isolated probe contract'
     if ($needsWinDbg) {
         $kdLines = $logs.kd -split '\r?\n'
-        $failedSelftests = @(Get-FailedPagingSelftests $kdLines)
-        if ($RequireResidentSelftests) {
-            $report.address_observation = Read-KdAddressObservation $kdLines
+        $vmxAddress = $null
+        if ($RequireVmxCapabilityObservation) {
+            $vmxAddress = Read-KdAddressObservation $kdLines
+            $report.address_observation = $vmxAddress
+            $report.vmx_capability_observation = Read-KdVmxCapabilityObservation $kdLines $vmxAddress
+        }
+        $failedSelftests = @(Get-FailedPagingSelftests $kdLines $vmxAddress)
+        if ($needsResident) {
+            if (!$RequireVmxCapabilityObservation) {
+                $report.address_observation = Read-KdAddressObservation $kdLines
+            }
             if (!(Test-KdPayloadSelftest $kdLines)) {
                 $failedSelftests += 'probe payload prepared'
             }
@@ -247,7 +319,26 @@ try {
             throw "WinDbg self-test failed: $($failedSelftests -join ', ')"
         }
         $report.reason = 'capture logs match the isolated probe and paging self-tests'
-        if ($RequireResidentSelftests) {
+        if ($RequireVmxCapabilityObservation) {
+            $vmx = $report.vmx_capability_observation
+            if ($vmx.sample_status -eq 0x10) {
+                $report.verdict = 'fail'
+                throw 'VT-x is unavailable in the sampled environment'
+            }
+            if ($vmx.sample_status -ne 0x01) {
+                throw ('VMX capability sample was unavailable (status 0x{0:X2})' -f $vmx.sample_status)
+            }
+            # preserve explicit control gaps even when a dependent observation is missing
+            $unsupportedGapMask = 0x31BC
+            if ($vmx.gaps -band $unsupportedGapMask) {
+                $report.verdict = 'fail'
+                throw ('VMX probe capability requirements were not met (gaps=0x{0:X4})' -f $vmx.gaps)
+            }
+            if ($vmx.gaps -ne 0) {
+                throw ('VMX capability observation is incomplete (gaps=0x{0:X4})' -f $vmx.gaps)
+            }
+            $report.reason = 'capture logs match the isolated probe, resident self-tests and VMX capability observation'
+        } elseif ($needsResident) {
             if ($report.address_observation.physical_bits -eq 0 -or
                 $report.address_observation.nx -eq 0) {
                 throw 'physical address width or NX was unavailable in WinDbg address observation'
