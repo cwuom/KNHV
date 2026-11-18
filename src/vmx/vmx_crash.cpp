@@ -81,15 +81,20 @@ bool InitializeHvCrashBlob(u32 cpuCount) {
     return true;
 }
 
-void CaptureHvCrashBlob(ULONG_PTR bugcheckCode,
+static void CaptureHvCrashBlob(ULONG_PTR bugcheckCode,
                               ULONG_PTR bugcheckParam1,
                               ULONG_PTR bugcheckParam2,
                               ULONG_PTR bugcheckParam3,
                               ULONG_PTR bugcheckParam4) {
     if (!g_HvCrashBlob) return;
 
+    // the dump callback runs on one core with all other cores frozen
+    auto* const vcpus = static_cast<VcpuContext*>(ReadPointerAcquire(
+        reinterpret_cast<PVOID volatile*>(&g_VcpuData)));
     const u32 maxSnapshots = g_HvCrashBlob->CpuCount;
-    const u32 snapshotCount = g_ProcessorCount < maxSnapshots ? g_ProcessorCount : maxSnapshots;
+    const u32 availableSnapshots = vcpus ? g_ProcessorCount : 0U;
+    const u32 snapshotCount = availableSnapshots < maxSnapshots
+                                  ? availableSnapshots : maxSnapshots;
     HvCrashBlob* blob = g_HvCrashBlob;
     HvFatalSnapshot* snapshots = blob->CpuSnapshots;
 
@@ -244,158 +249,152 @@ void CaptureHvCrashBlob(ULONG_PTR bugcheckCode,
         out.LastXssWritePrevious = 0;
         out.LastXssWriteRequested = 0;
 
-        if (g_VcpuData && i < g_ProcessorCount) {
-            const VcpuContext& vcpu = g_VcpuData[i];
-            out.Lifecycle = static_cast<u32>(
-                InterlockedCompareExchange(
-                    const_cast<volatile LONG*>(&vcpu.State), 0, 0));
-            out.LaunchStage = static_cast<u32>(
-                InterlockedCompareExchange(
-                    const_cast<volatile LONG*>(&vcpu.LaunchStage), 0, 0));
-            out.VmInstructionError = static_cast<u32>(vcpu.LastVmInstructionError);
-            out.VmExitCount = static_cast<u32>(
-                InterlockedCompareExchange(
-                    const_cast<volatile LONG*>(&vcpu.VmExitCount), 0, 0));
-            out.VmcsSetupPhase = static_cast<u32>(vcpu.VmcsSetupPhase);
-            out.VmcsCurrentState = static_cast<u32>(InterlockedCompareExchange(
-                const_cast<volatile LONG*>(&vcpu.VmcsCurrent), 0, 0));
-            const long fatalSnapshotCommitState =
-                InterlockedCompareExchange(
-                    const_cast<volatile LONG*>(
-                        &vcpu.FatalSnapshotCommitState),
-                    0, 0);
-            out.FatalSnapshotCommitState =
-                static_cast<u32>(fatalSnapshotCommitState);
-            out.FirstExitProbeState = static_cast<u32>(
-                ReadFirstExitProbeState(&vcpu));
-            out.FirstExitProbeBaselineVmExits = static_cast<u32>(
-                InterlockedCompareExchange(
-                    const_cast<volatile LONG*>(
-                        &vcpu.FirstExitProbeBaselineVmExits), 0, 0));
-            out.FirstExitProbeBaselineVmResumes = static_cast<u32>(
-                InterlockedCompareExchange(
-                    const_cast<volatile LONG*>(
-                        &vcpu.FirstExitProbeBaselineVmResumes), 0, 0));
-            out.FirstExitProbeObservedVmExits = static_cast<u32>(
-                InterlockedCompareExchange(
-                    const_cast<volatile LONG*>(
-                        &vcpu.FirstExitProbeObservedVmExits), 0, 0));
-            out.FirstExitProbeObservedVmResumes = static_cast<u32>(
-                InterlockedCompareExchange(
-                    const_cast<volatile LONG*>(
-                        &vcpu.FirstExitProbeObservedVmResumes), 0, 0));
-            out.FirstExitProbeReason = static_cast<u32>(
-                InterlockedCompareExchange(
-                    const_cast<volatile LONG*>(&vcpu.FirstExitProbeReason),
-                    0, 0));
-            out.FirstExitProbeAction = static_cast<u32>(
-                InterlockedCompareExchange(
-                    const_cast<volatile LONG*>(&vcpu.FirstExitProbeAction),
-                    0, 0));
-            out.LaunchFlags = vcpu.LastLaunchFlags;
-            out.FirstExitProbeResumeFlags = static_cast<u64>(
-                InterlockedCompareExchange64(
-                    reinterpret_cast<volatile LONG64*>(
-                        const_cast<u64*>(&vcpu.FirstExitProbeResumeFlags)),
-                    0, 0));
-            out.ExitReasonRaw = vcpu.LastExitReasonRaw;
-            out.ExitMsrIndex = vcpu.LastExitMsrIndex;
-            out.ExitMsrValue = vcpu.LastExitMsrValue;
-            out.ExitQualification = vcpu.LastExitQualification;
-            out.GuestRip = vcpu.LastGuestRip;
-            out.GuestRsp = vcpu.LastGuestRsp;
-            out.GuestRflags = vcpu.LastRflags;
-            out.GuestCr0 = vcpu.LastGuestCr0;
-            out.GuestCr3 = vcpu.LastGuestCr3;
-            out.GuestCr4 = vcpu.LastGuestCr4;
-            out.GuestCr2 = vcpu.LastGuestCr2;
-            out.LaunchRawGuestCr3 =
-                ReadLaunchCr3Field(&vcpu.LaunchRawGuestCr3);
-            out.LaunchGuestCr3 = ReadLaunchCr3Field(&vcpu.LaunchGuestCr3);
-            out.LaunchRawHostCr3 =
-                ReadLaunchCr3Field(&vcpu.LaunchRawHostCr3);
-            out.LaunchHostCr3 = ReadLaunchCr3Field(&vcpu.LaunchHostCr3);
-            out.LaunchCr3Metadata =
-                ReadLaunchCr3Field(&vcpu.LaunchCr3Metadata);
-            out.GuestInterruptibility = vcpu.LastGuestInterruptibility;
-            out.GuestActivity = vcpu.LastGuestActivity;
-            out.EntryIntrInfo = vcpu.LastVmEntryIntrInfo;
-            out.EntryIntrError = vcpu.LastVmEntryIntrError;
-            out.EntryInstructionLength = vcpu.LastVmEntryInstructionLength;
-            out.ExitIntrInfo = vcpu.LastVmExitIntrInfo;
-            out.ExitIntrError = vcpu.LastVmExitIntrError;
-            out.IdtVectoringInfo = vcpu.LastIdtVectoringInfo;
-            out.IdtVectoringError = vcpu.LastIdtVectoringError;
-            out.GuestXcr0 = vcpu.LastGuestXcr0;
-            out.GuestXss = vcpu.LastGuestXss;
-            out.GuestEfer = vcpu.LastGuestEfer;
-            out.GuestPat = vcpu.LastGuestPat;
-            out.GuestDebugctl = vcpu.LastGuestDebugctl;
-            out.GuestSCet = vcpu.LastGuestSCet;
-            out.GuestSsp = vcpu.LastGuestSsp;
-            out.GuestInterruptSspTable = vcpu.LastGuestInterruptSspTable;
-            out.GuestPtCtl = vcpu.LastPtCtl;
-            out.VmInstructionRflags = vcpu.LastVmInstructionRflags;
-            out.NativeTeardownRejectMask = ReadNativeTeardownRejectMask(&vcpu);
-            out.VmcsReadFailed = static_cast<u32>(InterlockedCompareExchange(
-                const_cast<volatile LONG*>(&vcpu.VmcsReadFailed), 0, 0));
-            out.VmcsValueMismatch = static_cast<u32>(InterlockedCompareExchange(
-                const_cast<volatile LONG*>(&vcpu.VmcsValueMismatch), 0, 0));
-            ReadVmcsFailureRecord(&vcpu, &out.VmcsFailureCommitState,
-                                  &out.VmcsFailureReason,
-                                  &out.VmcsFailureArg0,
-                                  &out.VmcsFailureArg1);
-            out.LaunchDescriptorRejectMask = static_cast<u32>(
-                InterlockedCompareExchange(
-                    const_cast<volatile LONG*>(&vcpu.LaunchDescriptorRejectMask),
-                    0, 0));
-            out.XsetbvExitCount = static_cast<u32>(InterlockedCompareExchange(
-                const_cast<volatile LONG*>(&vcpu.XsetbvExitCount), 0, 0));
-            out.XssWriteExitCount = static_cast<u32>(InterlockedCompareExchange(
-                const_cast<volatile LONG*>(&vcpu.XssWriteExitCount), 0, 0));
-            out.XssWriteRejectCount = static_cast<u32>(InterlockedCompareExchange(
-                const_cast<volatile LONG*>(&vcpu.XssWriteRejectCount), 0, 0));
-            out.LaunchDescriptorSelectorsLow = vcpu.LaunchDescriptorSelectorsLow;
-            out.LaunchDescriptorSelectorsHigh = vcpu.LaunchDescriptorSelectorsHigh;
-            out.LaunchDescriptorGdtBase = vcpu.LaunchDescriptorGdtBase;
-            out.LaunchDescriptorIdtBase = vcpu.LaunchDescriptorIdtBase;
-            out.LaunchDescriptorTssBase = vcpu.LaunchDescriptorTssBase;
-            out.LastXsetbvPrevious = vcpu.LastXsetbvPrevious;
-            out.LastXsetbvRequested = vcpu.LastXsetbvRequested;
-            out.LastXssWritePrevious = vcpu.LastXssWritePrevious;
-            out.LastXssWriteRequested = vcpu.LastXssWriteRequested;
-            out.DiagnosticValidity = ReadVmcsDiagnosticValidity(&vcpu);
-            out.FirstVmcsReadField = vcpu.FirstVmcsReadField;
-            out.FirstVmcsReadFlags = vcpu.FirstVmcsReadFlags;
-            out.FirstVmcsReadError = vcpu.FirstVmcsReadError;
-            out.FirstVmcsMismatchField = vcpu.FirstVmcsMismatchField;
-            out.FirstVmcsMismatchExpected = vcpu.FirstVmcsMismatchExpected;
-            out.FirstVmcsMismatchActual = vcpu.FirstVmcsMismatchActual;
-            out.FirstVmcsMismatchMask = vcpu.FirstVmcsMismatchMask;
-            out.FirstVmcsWriteField = vcpu.FirstVmcsWriteField;
-            out.FirstVmcsWriteFlags = vcpu.FirstVmcsWriteFlags;
-            out.FirstVmcsWriteError = vcpu.FirstVmcsWriteError;
-            MemoryBarrier();
-            const long finalFatalSnapshotCommitState =
-                InterlockedCompareExchange(
-                    const_cast<volatile LONG*>(
-                        &vcpu.FatalSnapshotCommitState),
-                    0, 0);
-            if (fatalSnapshotCommitState != HvFatalSnapshotCommitted ||
-                finalFatalSnapshotCommitState != HvFatalSnapshotCommitted ||
-                finalFatalSnapshotCommitState != fatalSnapshotCommitState) {
-                // an uncommitted or changing snapshot is not coherent, so
-                // expose the post-copy state and reject its validity mask
-                out.FatalSnapshotCommitState = static_cast<u32>(
-                    finalFatalSnapshotCommitState);
-                out.DiagnosticValidity = 0;
-            }
+        const VcpuContext& vcpu = vcpus[i];
+        out.Lifecycle = static_cast<u32>(
+            InterlockedCompareExchange(
+                const_cast<volatile LONG*>(&vcpu.State), 0, 0));
+        out.LaunchStage = static_cast<u32>(
+            InterlockedCompareExchange(
+                const_cast<volatile LONG*>(&vcpu.LaunchStage), 0, 0));
+        out.VmInstructionError = static_cast<u32>(vcpu.LastVmInstructionError);
+        out.VmExitCount = static_cast<u32>(
+            InterlockedCompareExchange(
+                const_cast<volatile LONG*>(&vcpu.VmExitCount), 0, 0));
+        out.VmcsSetupPhase = static_cast<u32>(vcpu.VmcsSetupPhase);
+        out.VmcsCurrentState = static_cast<u32>(InterlockedCompareExchange(
+            const_cast<volatile LONG*>(&vcpu.VmcsCurrent), 0, 0));
+        const long fatalSnapshotCommitState =
+            InterlockedCompareExchange(
+                const_cast<volatile LONG*>(
+                    &vcpu.FatalSnapshotCommitState),
+                0, 0);
+        out.FatalSnapshotCommitState =
+            static_cast<u32>(fatalSnapshotCommitState);
+        out.FirstExitProbeState = static_cast<u32>(
+            ReadFirstExitProbeState(&vcpu));
+        out.FirstExitProbeBaselineVmExits = static_cast<u32>(
+            InterlockedCompareExchange(
+                const_cast<volatile LONG*>(
+                    &vcpu.FirstExitProbeBaselineVmExits), 0, 0));
+        out.FirstExitProbeBaselineVmResumes = static_cast<u32>(
+            InterlockedCompareExchange(
+                const_cast<volatile LONG*>(
+                    &vcpu.FirstExitProbeBaselineVmResumes), 0, 0));
+        out.FirstExitProbeObservedVmExits = static_cast<u32>(
+            InterlockedCompareExchange(
+                const_cast<volatile LONG*>(
+                    &vcpu.FirstExitProbeObservedVmExits), 0, 0));
+        out.FirstExitProbeObservedVmResumes = static_cast<u32>(
+            InterlockedCompareExchange(
+                const_cast<volatile LONG*>(
+                    &vcpu.FirstExitProbeObservedVmResumes), 0, 0));
+        out.FirstExitProbeReason = static_cast<u32>(
+            InterlockedCompareExchange(
+                const_cast<volatile LONG*>(&vcpu.FirstExitProbeReason),
+                0, 0));
+        out.FirstExitProbeAction = static_cast<u32>(
+            InterlockedCompareExchange(
+                const_cast<volatile LONG*>(&vcpu.FirstExitProbeAction),
+                0, 0));
+        out.LaunchFlags = vcpu.LastLaunchFlags;
+        out.FirstExitProbeResumeFlags = static_cast<u64>(
+            InterlockedCompareExchange64(
+                reinterpret_cast<volatile LONG64*>(
+                    const_cast<u64*>(&vcpu.FirstExitProbeResumeFlags)),
+                0, 0));
+        out.ExitReasonRaw = vcpu.LastExitReasonRaw;
+        out.ExitMsrIndex = vcpu.LastExitMsrIndex;
+        out.ExitMsrValue = vcpu.LastExitMsrValue;
+        out.ExitQualification = vcpu.LastExitQualification;
+        out.GuestRip = vcpu.LastGuestRip;
+        out.GuestRsp = vcpu.LastGuestRsp;
+        out.GuestRflags = vcpu.LastRflags;
+        out.GuestCr0 = vcpu.LastGuestCr0;
+        out.GuestCr3 = vcpu.LastGuestCr3;
+        out.GuestCr4 = vcpu.LastGuestCr4;
+        out.GuestCr2 = vcpu.LastGuestCr2;
+        out.LaunchRawGuestCr3 =
+            ReadLaunchCr3Field(&vcpu.LaunchRawGuestCr3);
+        out.LaunchGuestCr3 = ReadLaunchCr3Field(&vcpu.LaunchGuestCr3);
+        out.LaunchRawHostCr3 =
+            ReadLaunchCr3Field(&vcpu.LaunchRawHostCr3);
+        out.LaunchHostCr3 = ReadLaunchCr3Field(&vcpu.LaunchHostCr3);
+        out.LaunchCr3Metadata =
+            ReadLaunchCr3Field(&vcpu.LaunchCr3Metadata);
+        out.GuestInterruptibility = vcpu.LastGuestInterruptibility;
+        out.GuestActivity = vcpu.LastGuestActivity;
+        out.EntryIntrInfo = vcpu.LastVmEntryIntrInfo;
+        out.EntryIntrError = vcpu.LastVmEntryIntrError;
+        out.EntryInstructionLength = vcpu.LastVmEntryInstructionLength;
+        out.ExitIntrInfo = vcpu.LastVmExitIntrInfo;
+        out.ExitIntrError = vcpu.LastVmExitIntrError;
+        out.IdtVectoringInfo = vcpu.LastIdtVectoringInfo;
+        out.IdtVectoringError = vcpu.LastIdtVectoringError;
+        out.GuestXcr0 = vcpu.LastGuestXcr0;
+        out.GuestXss = vcpu.LastGuestXss;
+        out.GuestEfer = vcpu.LastGuestEfer;
+        out.GuestPat = vcpu.LastGuestPat;
+        out.GuestDebugctl = vcpu.LastGuestDebugctl;
+        out.GuestSCet = vcpu.LastGuestSCet;
+        out.GuestSsp = vcpu.LastGuestSsp;
+        out.GuestInterruptSspTable = vcpu.LastGuestInterruptSspTable;
+        out.GuestPtCtl = vcpu.LastPtCtl;
+        out.VmInstructionRflags = vcpu.LastVmInstructionRflags;
+        out.NativeTeardownRejectMask = ReadNativeTeardownRejectMask(&vcpu);
+        out.VmcsReadFailed = static_cast<u32>(InterlockedCompareExchange(
+            const_cast<volatile LONG*>(&vcpu.VmcsReadFailed), 0, 0));
+        out.VmcsValueMismatch = static_cast<u32>(InterlockedCompareExchange(
+            const_cast<volatile LONG*>(&vcpu.VmcsValueMismatch), 0, 0));
+        ReadVmcsFailureRecord(&vcpu, &out.VmcsFailureCommitState,
+                              &out.VmcsFailureReason,
+                              &out.VmcsFailureArg0,
+                              &out.VmcsFailureArg1);
+        out.LaunchDescriptorRejectMask = static_cast<u32>(
+            InterlockedCompareExchange(
+                const_cast<volatile LONG*>(&vcpu.LaunchDescriptorRejectMask),
+                0, 0));
+        out.XsetbvExitCount = static_cast<u32>(InterlockedCompareExchange(
+            const_cast<volatile LONG*>(&vcpu.XsetbvExitCount), 0, 0));
+        out.XssWriteExitCount = static_cast<u32>(InterlockedCompareExchange(
+            const_cast<volatile LONG*>(&vcpu.XssWriteExitCount), 0, 0));
+        out.XssWriteRejectCount = static_cast<u32>(InterlockedCompareExchange(
+            const_cast<volatile LONG*>(&vcpu.XssWriteRejectCount), 0, 0));
+        out.LaunchDescriptorSelectorsLow = vcpu.LaunchDescriptorSelectorsLow;
+        out.LaunchDescriptorSelectorsHigh = vcpu.LaunchDescriptorSelectorsHigh;
+        out.LaunchDescriptorGdtBase = vcpu.LaunchDescriptorGdtBase;
+        out.LaunchDescriptorIdtBase = vcpu.LaunchDescriptorIdtBase;
+        out.LaunchDescriptorTssBase = vcpu.LaunchDescriptorTssBase;
+        out.LastXsetbvPrevious = vcpu.LastXsetbvPrevious;
+        out.LastXsetbvRequested = vcpu.LastXsetbvRequested;
+        out.LastXssWritePrevious = vcpu.LastXssWritePrevious;
+        out.LastXssWriteRequested = vcpu.LastXssWriteRequested;
+        out.DiagnosticValidity = ReadVmcsDiagnosticValidity(&vcpu);
+        out.FirstVmcsReadField = vcpu.FirstVmcsReadField;
+        out.FirstVmcsReadFlags = vcpu.FirstVmcsReadFlags;
+        out.FirstVmcsReadError = vcpu.FirstVmcsReadError;
+        out.FirstVmcsMismatchField = vcpu.FirstVmcsMismatchField;
+        out.FirstVmcsMismatchExpected = vcpu.FirstVmcsMismatchExpected;
+        out.FirstVmcsMismatchActual = vcpu.FirstVmcsMismatchActual;
+        out.FirstVmcsMismatchMask = vcpu.FirstVmcsMismatchMask;
+        out.FirstVmcsWriteField = vcpu.FirstVmcsWriteField;
+        out.FirstVmcsWriteFlags = vcpu.FirstVmcsWriteFlags;
+        out.FirstVmcsWriteError = vcpu.FirstVmcsWriteError;
+        MemoryBarrier();
+        const long finalFatalSnapshotCommitState =
+            InterlockedCompareExchange(
+                const_cast<volatile LONG*>(
+                    &vcpu.FatalSnapshotCommitState),
+                0, 0);
+        if (fatalSnapshotCommitState != HvFatalSnapshotCommitted ||
+            finalFatalSnapshotCommitState != HvFatalSnapshotCommitted ||
+            finalFatalSnapshotCommitState != fatalSnapshotCommitState) {
+            // an uncommitted or changing snapshot is not coherent, so
+            // expose the post-copy state and reject its validity mask
+            out.FatalSnapshotCommitState = static_cast<u32>(
+                finalFatalSnapshotCommitState);
+            out.DiagnosticValidity = 0;
         }
-        if (g_VcpuData && i < g_ProcessorCount) {
-            out.VmcsClearFlags = g_VcpuData[i].LastVmclearFlags;
-        } else {
-            out.VmcsClearFlags = 0;
-        }
+        out.VmcsClearFlags = vcpu.LastVmclearFlags;
         out.VmxOffFailureFlags = vmxOffFailureFlags;
     }
 
@@ -405,11 +404,10 @@ void CaptureHvCrashBlob(ULONG_PTR bugcheckCode,
     RtlZeroMemory(traceTail, snapshotCount * HV_TRACE_TAIL_RECORDS *
                                 sizeof(HvTraceRecord));
     for (u32 i = 0; i < snapshotCount; ++i) {
-        if (!g_VcpuData || i >= g_ProcessorCount ||
-            !g_VcpuData[i].TraceRing || g_VcpuData[i].TraceCapacity == 0) {
+        auto& vcpu = vcpus[i];
+        if (!vcpu.TraceRing || vcpu.TraceCapacity == 0) {
             continue;
         }
-        VcpuContext& vcpu = g_VcpuData[i];
         const u64 writeIndex = static_cast<u64>(
             InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(
                                               &vcpu.TraceWriteIndex),

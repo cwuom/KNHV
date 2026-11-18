@@ -1072,31 +1072,35 @@ void StopHypervisorInternal(bool startRollback) {
         return;
     }
 
-    for (u32 i = 0; i < g_ProcessorCount; i++) {
+    // a bug check freezes the stop owner, so unpublish the array before freeing any backing
+    auto* releasedVcpus = static_cast<VcpuContext*>(InterlockedExchangePointer(
+        reinterpret_cast<PVOID volatile*>(&g_VcpuData), nullptr));
+    for (u32 i = 0; i < g_ProcessorCount; ++i) {
+        auto& vcpu = releasedVcpus[i];
         if (startRollback) {
-            WriteHvTrace(&g_VcpuData[i], i, HvTraceEventRollbackDone);
+            WriteHvTrace(&vcpu, i, HvTraceEventRollbackDone);
         }
-        if (g_VcpuData[i].VmxOnVirt) {
-            MmFreeContiguousMemory(g_VcpuData[i].VmxOnVirt);
+        if (vcpu.VmxOnVirt) {
+            MmFreeContiguousMemory(vcpu.VmxOnVirt);
         }
-        if (g_VcpuData[i].VmcsVirt) {
-            MmFreeContiguousMemory(g_VcpuData[i].VmcsVirt);
+        if (vcpu.VmcsVirt) {
+            MmFreeContiguousMemory(vcpu.VmcsVirt);
         }
-        if (g_VcpuData[i].MsrBitmapVirt) {
-            MmFreeContiguousMemory(g_VcpuData[i].MsrBitmapVirt);
+        if (vcpu.MsrBitmapVirt) {
+            MmFreeContiguousMemory(vcpu.MsrBitmapVirt);
         }
-        if (g_VcpuData[i].HostStack) {
-            ExFreePoolWithTag(g_VcpuData[i].HostStack, TAG_HVST);
+        if (vcpu.HostStack) {
+            ExFreePoolWithTag(vcpu.HostStack, TAG_HVST);
         }
-        if (g_VcpuData[i].VmxHostIdt) {
-            ExFreePoolWithTag(g_VcpuData[i].VmxHostIdt, TAG_HVID);
+        if (vcpu.VmxHostIdt) {
+            ExFreePoolWithTag(vcpu.VmxHostIdt, TAG_HVID);
         }
-        if (g_VcpuData[i].TraceRing) {
-            ExFreePoolWithTag(g_VcpuData[i].TraceRing, TAG_HVTR);
+        if (vcpu.TraceRing) {
+            ExFreePoolWithTag(vcpu.TraceRing, TAG_HVTR);
         }
-        if (g_VcpuData[i].NestedState) {
-            ExFreePoolWithTag(g_VcpuData[i].NestedState, TAG_HV00);
-            g_VcpuData[i].NestedState = nullptr;
+        if (vcpu.NestedState) {
+            ExFreePoolWithTag(vcpu.NestedState, TAG_HV00);
+            vcpu.NestedState = nullptr;
         }
     }
     if (g_HvTargetCpuWork) {
@@ -1107,8 +1111,7 @@ void StopHypervisorInternal(bool startRollback) {
         ExFreePoolWithTag(g_HvTargetLaunchDpcWork, TAG_HV00);
         g_HvTargetLaunchDpcWork = nullptr;
     }
-    ExFreePoolWithTag(g_VcpuData, TAG_HV00);
-    g_VcpuData = nullptr;
+    ExFreePoolWithTag(releasedVcpus, TAG_HV00);
     CompleteNativeStop();
 }
 

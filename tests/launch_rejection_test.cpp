@@ -141,7 +141,7 @@ void CheckRollbackDiagnostics(const fs::path& root, TestState& state) {
               "InterlockedExchange(&g_HvLifecycle, kHvLifecycleIdle);"}) &&
           ContainsInOrder(lifecycle, {"void StopHypervisorInternal(bool startRollback)",
               "if (!g_VcpuData)", "CompleteNativeStop();", "return;",
-              "ExFreePoolWithTag(g_VcpuData, TAG_HV00);", "g_VcpuData = nullptr;",
+              "ExFreePoolWithTag(releasedVcpus, TAG_HV00);",
               "CompleteNativeStop();"}) &&
           !Contains(lifecycle, "ReleaseHvCrashBlob();"));
     Check(state, "crash storage release requires a quiesced stop owner without a callback",
@@ -154,6 +154,33 @@ void CheckRollbackDiagnostics(const fs::path& root, TestState& state) {
               "kHvLifecycleStopping", "kHvLifecycleIdle", "KeDeregisterBugCheckReasonCallback(",
               "KeBugCheckEx(", "g_HvBugCheckReasonRegistered = false;",
               "ReleaseStoppedHvCrashBlob();", "InterlockedExchange(&g_HvLifecycle, kHvLifecycleIdle);"}));
+}
+
+void CheckDumpReclamation(const fs::path& root, TestState& state) {
+    const auto lifecycle = ReadText(root / "src/core/vmm.cpp", state);
+    const auto crash = ReadText(root / "src/vmx/vmx_crash.cpp", state);
+    Check(state, "stop unpublishes diagnostic vcpus before releasing any backing",
+          ContainsInOrder(lifecycle, {"void StopHypervisorInternal(bool startRollback)",
+              "if (!StopRuntimeWatchdog())", "if (rendezvousFailed || HasUnresolvedVcpu() ||",
+              "HasUnresolvedTargetWork()", "kHvLifecycleQuarantined", "return;",
+              "InterlockedExchangePointer(", "&g_VcpuData), nullptr)",
+              "auto& vcpu = releasedVcpus[i]", "WriteHvTrace(&vcpu, i, HvTraceEventRollbackDone)",
+              "MmFreeContiguousMemory(vcpu.VmxOnVirt)", "ExFreePoolWithTag(vcpu.TraceRing, TAG_HVTR)",
+              "ExFreePoolWithTag(releasedVcpus, TAG_HV00)"}));
+
+    const auto begin = crash.find("void CaptureHvCrashBlob(");
+    const auto end = crash.find("extern \"C\" VOID HvSecondaryDumpDataCallback(", begin);
+    const auto capture = begin != std::string::npos && end != std::string::npos
+                             ? crash.substr(begin, end - begin) : std::string{};
+    const auto firstRead = capture.find("g_VcpuData");
+    Check(state, "crash capture keeps its header when the detached CPU view is empty",
+          ContainsInOrder(capture, {"ReadPointerAcquire(", "&g_VcpuData",
+              "const u32 availableSnapshots = vcpus ? g_ProcessorCount : 0U;",
+              "blob->SnapshotCount = snapshotCount;", "blob->BugcheckCode = bugcheckCode;",
+              "i < snapshotCount", "const VcpuContext& vcpu = vcpus[i]",
+              "vcpu.TraceRing[slot]"}) &&
+          firstRead != std::string::npos &&
+          capture.find("g_VcpuData", firstRead + 1) == std::string::npos);
 }
 
 }  // namespace
@@ -173,6 +200,7 @@ void RunLaunchRejectionContract(const fs::path& root, TestState& state) {
     CheckLaunchXssDiagnostics(state);
     CheckPublication(state);
     CheckRollbackDiagnostics(root, state);
+    CheckDumpReclamation(root, state);
 }
 
 }  // namespace knhv_tests

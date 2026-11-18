@@ -607,9 +607,6 @@ void RequestFatalStop(GuestContext* context);
 void RequestAuthenticatedUnload(GuestContext* context, u32 exit_reason);
 void ReleaseStoppedHvCrashBlob();
 bool InitializeHvCrashBlob(u32 cpu_count);
-void CaptureHvCrashBlob(ULONG_PTR bugcheck_code, ULONG_PTR bugcheck_arg1,
-                        ULONG_PTR bugcheck_arg2, ULONG_PTR bugcheck_arg3,
-                        ULONG_PTR bugcheck_arg4);
 void StopHypervisorInternal(bool start_rollback);
 void PinImageForParkedCpu();
 bool HasUnresolvedTargetWork();
