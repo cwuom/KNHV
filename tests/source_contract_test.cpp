@@ -183,22 +183,27 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               {"bool ReadResidentProbeEntry", "view.frames.physical[level]",
                "physical - base >= PAGE_SIZE", "view.storage.ept_tables[level] + (physical - base)",
                "NTSTATUS VerifyResidentProbeTables", "MmGetPhysicalAddress(ResidentPage(storage, index))",
-               "BuildVmxProbeEptImage", "RtlCopyMemory(storage.ept_tables[level]",
+               "BuildVmxProbeEptImage", "address.physical_bits, frames, storage.image)",
+               "RtlCopyMemory(storage.ept_tables[level]",
                "storage.image.entries[level], PAGE_SIZE",
                "ResidentEptReadback view{storage, frames}",
                "VerifyVmxProbeEptTableCopy(storage.image, readback)",
-               "VerifyVmxProbeCombinedTranslations(space, storage.guest_tables"}) &&
+               "address.nx != VmxProbeNxState::Supported",
+               "bound_space.max_physical_address_bits = address.physical_bits",
+               "VerifyVmxProbeCombinedTranslations(bound_space, storage.guest_tables",
+               "inventory, eptp, address.physical_bits, readback"}) &&
               !Contains(test_driver, "MmMapIoSpace") && !Contains(test_driver, "__vmx"));
     Check(state, "isolated EPT self-test releases its temporary pages before device publication",
           ContainsInOrder(test_driver,
               {"NTSTATUS PrepareResidentProbePayload", "storage.payload[kCodePageIndex]",
                "storage.payload[kResultPageIndex]", "PrepareVmxProbePayload(kSelfCheckPayloadRequest.ticket",
                "trial.Begin(kSelfCheckPayloadRequest, code, result)",
-               "ResidentProbeSelftestResult RunResidentProbeSelftest()", "ExAllocatePool2(POOL_FLAG_NON_PAGED",
+               "ResidentProbeSelftestResult RunResidentProbeSelftest()", "CaptureVmxProbeAddressSample(",
+               "ExAllocatePool2(POOL_FLAG_NON_PAGED",
                "PrepareResidentProbePayload(*storage)",
                "PrepareVmxProbeGuestTables(storage->guest_tables)",
                "VerifyVmxProbeGuestTranslations(space, storage->guest_tables)",
-               "VerifyResidentProbeTables(*storage, space, combined)",
+               "VerifyResidentProbeTables(*storage, space, address, combined)",
                "ExFreePoolWithTag(pool, kProbeReadbackTag)",
                "NTSTATUS DriverEntry", "RunResidentProbeSelftest()",
                "return knhv::KnHvInitializeControlDriver"}));
@@ -1159,7 +1164,9 @@ void CheckVmxCapabilityContract(const fs::path& root, TestState& state) {
     Check(state, "private probe preflight reports only selected capability prerequisites",
           Contains(cmake, "src/vmx/vmx_probe_preflight.cpp") &&
           ContainsInOrder(probe,
-              {"bool PublishNestedCapabilityObservation", "ClassifyVmxProbeCapabilityGaps(sample, timer, generation, index)",
+              {"CaptureProbeTimerCapability(*vcpu)", "CaptureVmxProbeAddressSample(sample.generation)",
+               "bool PublishNestedCapabilityObservation", "ClassifyVmxProbeCapabilityGaps(",
+               "sample, timer, vcpu.NestedProbeAddressSample, generation, index)",
                "nested probe prerequisites: eligible=", "BuildNestedRuntimeProfile(", "&matrix, false"}));
 }
 

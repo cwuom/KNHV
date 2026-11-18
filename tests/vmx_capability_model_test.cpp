@@ -203,14 +203,15 @@ void CheckProbeCapabilityGaps(TestState& state) {
     using namespace knhv;
     auto sample = MakeSample(3);
     VmxProbeTimerCapability timer{9, 3, 5};
-    const auto gaps = [&] { return ClassifyVmxProbeCapabilityGaps(sample, timer, 9, 3); };
+    VmxProbeAddressSample address{9, 3, 46, VmxProbeNxState::Supported};
+    const auto gaps = [&] { return ClassifyVmxProbeCapabilityGaps(sample, timer, address, 9, 3); };
     Check(state, "probe preflight accepts matching EPT, timer and mode capabilities",
           gaps() == 0);
     Check(state, "missing samples report unavailable instead of hardware feature loss",
-          ClassifyVmxProbeCapabilityGaps({}, timer, 9, 3) == kVmxProbeGapSampleUnavailable);
+          ClassifyVmxProbeCapabilityGaps({}, timer, address, 9, 3) == kVmxProbeGapSampleUnavailable);
     Check(state, "probe preflight requires the selected CPU and sampling generation",
-          ClassifyVmxProbeCapabilityGaps(sample, timer, 9, 4) == kVmxProbeGapSampleIdentity &&
-              ClassifyVmxProbeCapabilityGaps(sample, timer, 10, 3) == kVmxProbeGapSampleIdentity);
+          ClassifyVmxProbeCapabilityGaps(sample, timer, address, 9, 4) == kVmxProbeGapSampleIdentity &&
+              ClassifyVmxProbeCapabilityGaps(sample, timer, address, 10, 3) == kVmxProbeGapSampleIdentity);
 
     sample.feature_control &= ~kVmxFeatureControlVmxonOutsideSmx;
     Check(state, "probe preflight reports blocked firmware VMX control",
@@ -249,6 +250,20 @@ void CheckProbeCapabilityGaps(TestState& state) {
     sample.exit_controls.allowed_one &= ~(1U << 9);
     Check(state, "preflight also reports missing IA-32e host exit",
           gaps() == (kVmxProbeGapGuestIa32e | kVmxProbeGapHostIa32e));
+
+    sample = MakeSample(3);
+    address = {8, 3, 46, VmxProbeNxState::Supported};
+    Check(state, "a stale address observation cannot select a CPU for the private probe",
+          gaps() == kVmxProbeGapAddressObservation);
+    address = {9, 4, 46, VmxProbeNxState::Supported};
+    Check(state, "address width from another CPU does not qualify the selected CPU",
+          gaps() == kVmxProbeGapAddressObservation);
+    address = {9, 3, 0, VmxProbeNxState::Unknown};
+    Check(state, "missing NX and address width are recorded as independent gaps",
+          gaps() == (kVmxProbeGapNxObservation | kVmxProbeGapPhysicalWidth));
+    address = {9, 3, 46, VmxProbeNxState::Unsupported};
+    Check(state, "an enumerated absence of NX is distinct from a missing sample",
+          gaps() == kVmxProbeGapNxUnsupported);
 }
 
 void CheckSampleContract(TestState& state) {

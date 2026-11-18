@@ -130,6 +130,7 @@ void ResetNestedCapabilityObservation() {
 void CaptureNestedCapabilitySample(VcpuContext* vcpu) {
     if (vcpu == nullptr) return;
     vcpu->NestedProbeTimerCapability = {};
+    vcpu->NestedProbeAddressSample = {};
     InitializeSample(vcpu);
     auto& sample = vcpu->NestedCapabilitySample;
 
@@ -199,6 +200,7 @@ void CaptureNestedCapabilitySample(VcpuContext* vcpu) {
         return;
     }
     CaptureProbeTimerCapability(*vcpu);
+    vcpu->NestedProbeAddressSample = knhv::CaptureVmxProbeAddressSample(sample.generation);
 }
 
 bool PublishNestedCapabilityObservation() {
@@ -242,7 +244,8 @@ bool PublishNestedCapabilityObservation() {
         const auto& sample = vcpu.NestedCapabilitySample;
         samples[sample_count++] = sample;
         const auto& timer = vcpu.NestedProbeTimerCapability;
-        const u32 gaps = knhv::ClassifyVmxProbeCapabilityGaps(sample, timer, generation, index);
+        const u32 gaps = knhv::ClassifyVmxProbeCapabilityGaps(
+            sample, timer, vcpu.NestedProbeAddressSample, generation, index);
         capability_gaps |= gaps;
         if (gaps == 0) {
             if (first_eligible_cpu < 0) first_eligible_cpu = static_cast<int>(index);

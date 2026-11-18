@@ -4,6 +4,7 @@
 #include "knhv_ept12_walk.h"
 #include "knhv_vmx_probe_guest.h"
 #include "knhv_vmx_probe_payload.h"
+#include "knhv_vmx_probe_preflight.h"
 
 #include <memory>
 #include <string.h>
@@ -429,6 +430,38 @@ void CheckProbePayload(TestState& state) {
           !VerifyVmxProbePreparedPayload(ticket + 1U, code, result));
 }
 
+void CheckObservedAddressWidth(TestState& state) {
+    using namespace knhv;
+    constexpr u32 nx = 1U << 20;
+    const auto absent = DecodeVmxProbeAddressSample(0x80000000U, nx, 48, 17, 2);
+    Check(state, "missing CPUID leaves cannot return a fallback physical width or NX state",
+          absent.physical_bits == 0 && absent.nx == VmxProbeNxState::Unknown);
+    const auto nx_only = DecodeVmxProbeAddressSample(0x80000001U, nx, 48, 17, 2);
+    Check(state, "the NX observation survives when the address-size leaf is unavailable",
+          nx_only.nx == VmxProbeNxState::Supported && nx_only.physical_bits == 0);
+    const auto no_nx = DecodeVmxProbeAddressSample(0x80000008U, 0, 0x3028U, 17, 2);
+    Check(state, "physical width is the low CPUID byte and NX absence is explicit",
+          no_nx.physical_bits == 40 && no_nx.nx == VmxProbeNxState::Unsupported &&
+              no_nx.logical_index == 2 && no_nx.generation == 17);
+    const auto decode_width = [](u32 bits) {
+        return DecodeVmxProbeAddressSample(0x80000008U, 0, bits, 17, 2).physical_bits;
+    };
+    Check(state, "decoded widths must fit the private walker contract",
+          decode_width(31) == 0 && decode_width(32) == 32 &&
+              decode_width(52) == 52 && decode_width(53) == 0);
+
+    auto image = std::make_unique<VmxProbeEptImage>();
+    auto inventory = MakeImageInventory();
+    inventory.pages[0].backing_physical = (1ULL << 40) - kEptPageSize;
+    Check(state, "the last complete backing page in the observed width can be registered",
+          BuildVmxProbeEptImage(inventory, kIdentity, MakeEptp(), no_nx.physical_bits,
+                                kTableFrames, *image));
+    inventory.pages[0].backing_physical += kEptPageSize;
+    Check(state, "the first backing page beyond the observed width is rejected",
+          !BuildVmxProbeEptImage(inventory, kIdentity, MakeEptp(), no_nx.physical_bits,
+                                 kTableFrames, *image) && image->ept_pointer == 0);
+}
+
 }  // namespace
 
 void RunVmxProbeEptContract(TestState& state) {
@@ -441,6 +474,7 @@ void RunVmxProbeEptContract(TestState& state) {
     CheckGuestPageTables(state);
     CheckCombinedProbeTranslations(state);
     CheckProbePayload(state);
+    CheckObservedAddressWidth(state);
 }
 
 }  // namespace knhv_tests

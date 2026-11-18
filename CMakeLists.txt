@@ -206,6 +206,7 @@ set(SOURCES
         src/vmx/vmx_stop.cpp
         src/vmx/vmx_capability_model.cpp
         src/vmx/vmx_probe_preflight.cpp
+        src/vmx/vmx_probe_address_capture.cpp
         src/time/vmx_probe_timer.cpp
         src/vmx/nested_capability_probe.cpp
         src/vmx/nested_vmx_decoder.cpp
@@ -408,6 +409,8 @@ if(KNHV_BUILD_NESTED_DRIVERS)
     )
     set(KNHV_NESTED_TEST_SOURCES
             src/test_driver/nested_test_driver.cpp
+            src/vmx/vmx_probe_preflight.cpp
+            src/vmx/vmx_probe_address_capture.cpp
             src/ept/vmx_probe_ept.cpp
             src/nested/vmx_probe_guest.cpp
             src/nested/vmx_probe_payload.cpp

@@ -6,6 +6,7 @@
 #include "knhv_vmx_probe_ept.h"
 #include "knhv_vmx_probe_guest.h"
 #include "knhv_vmx_probe_payload.h"
+#include "knhv_vmx_probe_preflight.h"
 
 namespace {
 
@@ -37,6 +38,7 @@ struct ResidentProbeSelftestResult {
     NTSTATUS guest;
     NTSTATUS combined;
     NTSTATUS payload;
+    VmxProbeAddressSample address;
 };
 
 struct ResidentEptReadback {
@@ -67,9 +69,16 @@ bool ReadResidentProbeEntry(void* context, u64 physical, void* destination, u32 
 }
 
 NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
-                                  const GuestAddressSpace& space, NTSTATUS& combined) {
+                                  const GuestAddressSpace& space,
+                                  const VmxProbeAddressSample& address, NTSTATUS& combined) {
+    if (!IsVmxProbePhysicalWidthValid(address.physical_bits)) {
+        combined = STATUS_NOT_SUPPORTED;
+        return STATUS_NOT_SUPPORTED;
+    }
     VmxProbePageInventory inventory = {};
-    inventory.identity = kSelfCheckIdentity;
+    const VmxProbeEptIdentity identity{
+        kSelfCheckIdentity.session, address.generation, address.logical_index};
+    inventory.identity = identity;
     inventory.count = kResidentPageCount;
     VmxProbeEptTableFrames frames = {};
     // a virtually contiguous pool has to be inspected one page at a time
@@ -85,9 +94,9 @@ NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
         }
     }
     const EptpConfig eptp{sizeof(EptpConfig), kEptContractVersion, frames.physical[0],
-        kEptMemoryTypeWb, kEptMinWalkLength, 0, 0, kSelfCheckIdentity.generation};
-    if (!BuildVmxProbeEptImage(inventory, kSelfCheckIdentity, eptp,
-            kEptMaxPhysicalAddressBits, frames, storage.image)) {
+        kEptMemoryTypeWb, kEptMinWalkLength, 0, 0, identity.generation};
+    if (!BuildVmxProbeEptImage(inventory, identity, eptp,
+            address.physical_bits, frames, storage.image)) {
         return STATUS_INVALID_DEVICE_STATE;
     }
     for (u32 level = 0; level < kVmxProbeEptTableCount; ++level) {
@@ -96,8 +105,14 @@ NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
     ResidentEptReadback view{storage, frames};
     const Ept12Memory readback{&view, ReadResidentProbeEntry};
     if (!VerifyVmxProbeEptTableCopy(storage.image, readback)) return STATUS_DATA_ERROR;
-    combined = VerifyVmxProbeCombinedTranslations(space, storage.guest_tables,
-        inventory, eptp, kEptMaxPhysicalAddressBits, readback)
+    if (address.nx != VmxProbeNxState::Supported) {
+        combined = STATUS_NOT_SUPPORTED;
+        return STATUS_SUCCESS;
+    }
+    auto bound_space = space;
+    bound_space.max_physical_address_bits = address.physical_bits;
+    combined = VerifyVmxProbeCombinedTranslations(bound_space, storage.guest_tables,
+        inventory, eptp, address.physical_bits, readback)
                    ? STATUS_SUCCESS : STATUS_DATA_ERROR;
     return STATUS_SUCCESS;
 }
@@ -112,11 +127,12 @@ NTSTATUS PrepareResidentProbePayload(ProbeSelftestStorage& storage) {
 }
 
 ResidentProbeSelftestResult RunResidentProbeSelftest() {
+    const auto address = CaptureVmxProbeAddressSample(kSelfCheckIdentity.generation);
     void* pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ProbeSelftestStorage),
                                  kProbeReadbackTag);
     if (pool == nullptr) {
         return {STATUS_INSUFFICIENT_RESOURCES, STATUS_INSUFFICIENT_RESOURCES,
-                STATUS_INSUFFICIENT_RESOURCES, STATUS_INSUFFICIENT_RESOURCES};
+                STATUS_INSUFFICIENT_RESOURCES, STATUS_INSUFFICIENT_RESOURCES, address};
     }
     auto* storage = new (pool) ProbeSelftestStorage;
     const NTSTATUS payload = PrepareResidentProbePayload(*storage);
@@ -124,9 +140,9 @@ ResidentProbeSelftestResult RunResidentProbeSelftest() {
     const NTSTATUS guest = VerifyVmxProbeGuestTranslations(space, storage->guest_tables)
                                ? STATUS_SUCCESS : STATUS_DATA_ERROR;
     NTSTATUS combined = STATUS_INVALID_DEVICE_STATE;
-    const NTSTATUS ept = VerifyResidentProbeTables(*storage, space, combined);
+    const NTSTATUS ept = VerifyResidentProbeTables(*storage, space, address, combined);
     ExFreePoolWithTag(pool, kProbeReadbackTag);
-    return {ept, guest, combined, payload};
+    return {ept, guest, combined, payload, address};
 }
 
 }  // namespace
@@ -134,6 +150,9 @@ ResidentProbeSelftestResult RunResidentProbeSelftest() {
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver_object,
                                  PUNICODE_STRING registry_path) {
     const auto selftest = RunResidentProbeSelftest();
+    KNHV_PASSIVE_PRINT("[KNHV] probe address observation: cpu=%u width=%u nx=%u\n",
+                       selftest.address.logical_index, selftest.address.physical_bits,
+                       static_cast<u32>(selftest.address.nx));
     KNHV_PASSIVE_PRINT("[KNHV] probe EPT resident readback: status=0x%08lX tables=%u leaves=%u\n",
                        static_cast<ULONG>(selftest.ept),
                        NT_SUCCESS(selftest.ept) ? knhv::kVmxProbeEptTableCount : 0U,
