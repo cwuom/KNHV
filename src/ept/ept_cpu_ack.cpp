@@ -31,6 +31,14 @@ bool SameInvalidation(const EptInvalidationIdentity& left,
            left.topology_epoch == right.topology_epoch && left.scope == right.scope;
 }
 
+bool IsActiveGeneration(const EptGeneration& generation) {
+    return generation.version == kEptContractVersion &&
+           generation.size >= sizeof(generation) &&
+           generation.size <= kEptMaxStructSize && generation.reserved == 0 &&
+           generation.generation != 0 &&
+           generation.state == static_cast<u32>(EptGenerationState::Active);
+}
+
 }  // namespace
 
 bool InitializeEptCpuAckSet(u64 generation, const u32* logical_cpu_indices,
@@ -134,11 +142,71 @@ bool PublishEptGenerationWithCpuAcks(EptGeneration* pending,
     return true;
 }
 
+bool EptGenerationRundown::Acquire(EptGenerationReference& reference) {
+    if (state_ != State::Open || active_ == nullptr ||
+        active_->generation != generation_ || !IsActiveGeneration(*active_) ||
+        reference.issued_ || references_ == ~0ULL) {
+        return false;
+    }
+    reference.owner_ = this;
+    reference.issued_ = true;
+    ++references_;
+    return true;
+}
+
+bool EptGenerationRundown::Release(EptGenerationReference& reference) {
+    if (reference.owner_ != this || references_ == 0) return false;
+    reference.owner_ = nullptr;
+    --references_;
+    return true;
+}
+
+bool EptGenerationRundown::TryRetire(u64* retired_generation) {
+    if (retired_generation == nullptr || state_ != State::Published ||
+        references_ != 0) {
+        return false;
+    }
+    *retired_generation = generation_;
+    state_ = State::Retired;
+    return true;
+}
+
+bool EptInvalidationUpdate::TrackGeneration(
+    EptGeneration& current, EptGenerationRundown& rundown,
+    u64 owner_id, u64 binding_epoch) {
+    if (rundown_ != nullptr || rundown.state_ != EptGenerationRundown::State::Empty ||
+        owner_id == 0 || binding_epoch == 0 || !IsActiveGeneration(current) ||
+        (active_generation_ != nullptr && active_generation_ != &current) ||
+        pending_.state == static_cast<u32>(EptGenerationState::Pending)) {
+        return false;
+    }
+    if (pending_.state == static_cast<u32>(EptGenerationState::Active) &&
+        (current.generation != pending_.generation ||
+         owner_id != identity_.owner_id || binding_epoch != identity_.binding_epoch)) {
+        return false;
+    }
+    rundown.active_ = &current;
+    rundown.owner_id_ = owner_id;
+    rundown.binding_epoch_ = binding_epoch;
+    rundown.generation_ = current.generation;
+    rundown.state_ = EptGenerationRundown::State::Open;
+    rundown_ = &rundown;
+    rundown_required_ = true;
+    return true;
+}
+
 bool EptInvalidationUpdate::Begin(EptGeneration& current,
                                   const EptInvalidationIdentity& identity,
                                   const u32* logical_cpu_indices, u32 cpu_count) {
     if (!IsInvalidationIdentityValid(identity) ||
         pending_.state == static_cast<u32>(EptGenerationState::Pending)) {
+        return false;
+    }
+    if (rundown_required_ &&
+        (rundown_ == nullptr || rundown_->state_ != EptGenerationRundown::State::Open ||
+         rundown_->active_ != &current || rundown_->generation_ != current.generation ||
+         rundown_->owner_id_ != identity.owner_id ||
+         rundown_->binding_epoch_ != identity.binding_epoch)) {
         return false;
     }
     if (pending_.state == static_cast<u32>(EptGenerationState::Active) &&
@@ -158,6 +226,7 @@ bool EptInvalidationUpdate::Begin(EptGeneration& current,
     active_generation_ = &current;
     pending_ = staged;
     identity_ = identity;
+    if (rundown_ != nullptr) rundown_->state_ = EptGenerationRundown::State::Frozen;
     return true;
 }
 
@@ -181,6 +250,12 @@ bool EptInvalidationUpdate::Publish(const EptInvalidationIdentity& identity,
         return false;
     }
     *current = pending_;
+    if (rundown_ != nullptr) {
+        // the old generation keeps its own references across later updates
+        rundown_->active_ = nullptr;
+        rundown_->state_ = EptGenerationRundown::State::Published;
+        rundown_ = nullptr;
+    }
     return true;
 }
 

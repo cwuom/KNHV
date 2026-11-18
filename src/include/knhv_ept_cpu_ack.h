@@ -53,6 +53,45 @@ struct EptInvalidationReceipt {
     bool succeeded;
 };
 
+class EptGenerationRundown;
+
+// issue each object once so a delayed release cannot consume a later reference
+class EptGenerationReference {
+public:
+    EptGenerationReference() = default;
+    EptGenerationReference(const EptGenerationReference&) = delete;
+    EptGenerationReference& operator=(const EptGenerationReference&) = delete;
+
+private:
+    friend class EptGenerationRundown;
+    EptGenerationRundown* owner_ = nullptr;
+    bool issued_ = false;
+};
+
+// serialize the rundown with the associated update and keep it alive from
+// tracking through retirement, even when no references are outstanding
+class EptGenerationRundown {
+public:
+    EptGenerationRundown() = default;
+    EptGenerationRundown(const EptGenerationRundown&) = delete;
+    EptGenerationRundown& operator=(const EptGenerationRundown&) = delete;
+
+    bool Acquire(EptGenerationReference& reference);
+    bool Release(EptGenerationReference& reference);
+    bool TryRetire(u64* retired_generation);
+
+private:
+    friend class EptInvalidationUpdate;
+    enum class State { Empty, Open, Frozen, Published, Retired };
+
+    EptGeneration* active_ = nullptr;
+    u64 owner_id_ = 0;
+    u64 binding_epoch_ = 0;
+    u64 generation_ = 0;
+    u64 references_ = 0;
+    State state_ = State::Empty;
+};
+
 // keep one update per binding lifetime and advance non-reused operation IDs
 // serialize access and keep the CPU enrollment frozen until publication
 // keep the active generation object at a stable address for this binding
@@ -62,6 +101,8 @@ public:
     EptInvalidationUpdate(const EptInvalidationUpdate&) = delete;
     EptInvalidationUpdate& operator=(const EptInvalidationUpdate&) = delete;
 
+    bool TrackGeneration(EptGeneration& current, EptGenerationRundown& rundown,
+                         u64 owner_id, u64 binding_epoch);
     bool Begin(EptGeneration& current,
                const EptInvalidationIdentity& identity,
                const u32* logical_cpu_indices, u32 cpu_count);
@@ -70,6 +111,8 @@ public:
 
 private:
     EptGeneration* active_generation_ = nullptr;
+    EptGenerationRundown* rundown_ = nullptr;
+    bool rundown_required_ = false;
     EptInvalidationIdentity identity_ = {};
     EptGeneration pending_ = {};
     EptCpuAckSet acks_ = {};

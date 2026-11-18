@@ -325,6 +325,95 @@ void CheckBoundPublicationReuse(TestState& state) {
               update.Publish(next, &current) && current.generation == 9);
 }
 
+void CheckRundownPublicationGate(TestState& state) {
+    using knhv::EptInvalidationIdentity;
+    using knhv::EptInvalidationScope;
+    auto current = MakeActive();
+    const EptInvalidationIdentity identity{
+        31, 32, 33, 34, EptInvalidationScope::EptContext};
+    const knhv::u32 targets[] = {0, 65};
+    const knhv::u32 duplicates[] = {0, 0};
+    knhv::EptInvalidationUpdate update;
+    knhv::EptGenerationRundown rundown;
+    knhv::EptGenerationRundown duplicate_rundown;
+    knhv::EptGenerationReference reader;
+    knhv::u64 retired = ~0ULL;
+
+    Check(state, "EPT permits one rundown per active generation",
+          update.TrackGeneration(current, rundown, 31, 32) &&
+              !update.TrackGeneration(current, duplicate_rundown, 31, 32) &&
+              !duplicate_rundown.Acquire(reader));
+    knhv::EptGenerationReference released;
+    const bool originally_held =
+        rundown.Acquire(released) && rundown.Release(released);
+    const bool reissued = rundown.Acquire(released);
+    if (reissued) (void)rundown.Release(released);
+    Check(state, "EPT never reissues a released reference to a later reader",
+          originally_held && !reissued && !rundown.Release(released));
+    auto foreign = identity;
+    foreign.binding_epoch++;
+    Check(state, "failed EPT begin leaves the correct rundown open",
+          !update.Begin(current, foreign, targets, 2) &&
+              !update.Begin(current, identity, duplicates, 2) &&
+              rundown.Acquire(reader) && !rundown.Acquire(reader));
+    Check(state, "EPT freezes new references while allowing old references to drain",
+          update.Begin(current, identity, targets, 2) &&
+              rundown.Release(reader) && !rundown.Acquire(reader) &&
+              !rundown.Release(reader));
+    Check(state, "zero old EPT references cannot replace an invalidation receipt",
+          update.Acknowledge({identity, 8, 65, true}) &&
+              !update.Acknowledge({identity, 8, 0, false}) &&
+              !update.Publish(identity, &current) &&
+              !rundown.TryRetire(&retired) && retired == ~0ULL &&
+              current.generation == 7);
+    Check(state, "EPT retirement becomes available after the final CPU receipt",
+          update.Acknowledge({identity, 8, 0, true}) &&
+              update.Publish(identity, &current) && current.generation == 8 &&
+              !rundown.TryRetire(nullptr) && rundown.TryRetire(&retired) &&
+              retired == 7 && !rundown.TryRetire(&retired));
+}
+
+void CheckRundownAcrossUpdates(TestState& state) {
+    using knhv::EptInvalidationIdentity;
+    using knhv::EptInvalidationScope;
+    auto current = MakeActive();
+    const EptInvalidationIdentity first{
+        41, 42, 43, 44, EptInvalidationScope::EptAndVpidContext};
+    auto next = first;
+    next.operation_id++;
+    const knhv::u32 target = 65;
+    knhv::EptInvalidationUpdate update;
+    knhv::EptGenerationRundown old_rundown;
+    knhv::EptGenerationRundown new_rundown;
+    knhv::EptGenerationReference old_reader;
+    knhv::EptGenerationReference new_reader;
+    knhv::u64 retired = ~0ULL;
+    Check(state, "EPT publishes with an old reference without authorizing reclamation",
+          update.TrackGeneration(current, old_rundown, 41, 42) &&
+              old_rundown.Acquire(old_reader) &&
+              update.Begin(current, first, &target, 1) &&
+              update.Acknowledge({first, 8, target, true}) &&
+              update.Publish(first, &current) && current.generation == 8 &&
+              !old_rundown.TryRetire(&retired) && retired == ~0ULL);
+    Check(state, "EPT starts the next tracked generation while the old one drains",
+          !update.Begin(current, next, &target, 1) &&
+              !update.TrackGeneration(current, old_rundown, 41, 42) &&
+              update.TrackGeneration(current, new_rundown, 41, 42) &&
+              new_rundown.Acquire(new_reader) &&
+              update.Begin(current, next, &target, 1));
+    Check(state, "EPT releases only references issued by the exact rundown",
+          !old_rundown.Release(new_reader) && !new_rundown.Release(old_reader) &&
+              !old_rundown.TryRetire(&retired) && retired == ~0ULL &&
+              old_rundown.Release(old_reader) && !old_rundown.Release(old_reader) &&
+              old_rundown.TryRetire(&retired) && retired == 7);
+    Check(state, "EPT old retirement does not drain the next generation",
+          update.Acknowledge({next, 9, target, true}) &&
+              update.Publish(next, &current) && current.generation == 9 &&
+              !new_rundown.TryRetire(&retired) && retired == 7 &&
+              new_rundown.Release(new_reader) &&
+              new_rundown.TryRetire(&retired) && retired == 8);
+}
+
 void CheckFullCapacity(TestState& state) {
     std::array<knhv::u32, 4096> cpus = {};
     for (knhv::u32 index = 0; index < cpus.size(); ++index) {
@@ -352,6 +441,8 @@ void RunEptCpuAckContract(TestState& state) {
     CheckPublicationContract(state);
     CheckBoundPublication(state);
     CheckBoundPublicationReuse(state);
+    CheckRundownPublicationGate(state);
+    CheckRundownAcrossUpdates(state);
     CheckFullCapacity(state);
 }
 
