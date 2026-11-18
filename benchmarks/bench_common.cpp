@@ -452,6 +452,16 @@ bool HasToken(std::wstring_view csv, std::wstring_view token) {
     return false;
 }
 
+bool IsNativeLikeWorkload(std::string_view workload) {
+    for (;;) {
+        const std::size_t separator = workload.find(',');
+        const std::string_view token = workload.substr(0, separator);
+        if (token != "cpu" && token != "mem") return false;
+        if (separator == std::string_view::npos) return true;
+        workload.remove_prefix(separator + 1U);
+    }
+}
+
 std::string WorkloadSupport(const Options& options, BenchKind kind) {
     if (options.affinity != L"all-online") {
         return "only --affinity all-online is implemented by this host-only EXE";
@@ -463,6 +473,10 @@ std::string WorkloadSupport(const Options& options, BenchKind kind) {
         (HasToken(options.workload, L"storage") ||
          HasToken(options.workload, L"network"))) {
         return "storage/network require an explicit isolated workload adapter";
+    }
+    if (kind == BenchKind::NativeLike &&
+        !IsNativeLikeWorkload(Narrow(options.workload))) {
+        return "--workload requires comma-separated cpu or mem entries";
     }
     if (kind == BenchKind::TscQpc && options.suspend_resume) {
         return "suspend-resume requires a physical test harness";
@@ -863,14 +877,17 @@ int Compare(const Options& options, const wchar_t* name) {
         const std::string candidate_status = ExtractString(candidate, "verdict");
         const std::string baseline_mode = ExtractString(baseline, "mode");
         const std::string candidate_mode = ExtractString(candidate, "mode");
+        const std::string baseline_workload = ExtractString(baseline, "workload");
+        const bool workload_match = IsNativeLikeWorkload(baseline_workload) &&
+            baseline_workload == ExtractString(candidate, "workload");
         const auto ExtractComparable = [](const std::string& json,
                                           std::string_view key) {
             const std::string string_value = ExtractString(json, key);
             return string_value.empty() ? ExtractNumber(json, key)
                                         : string_value;
         };
-        const std::array<std::string_view, 11> metadata_keys = {
-            "workload", "events", "profile", "cpus", "device_profile",
+        const std::array<std::string_view, 10> metadata_keys = {
+            "events", "profile", "cpus", "device_profile",
             "affinity", "seed", "duration_ms", "repeat", "iterations",
             "pages"};
         bool metadata_match = true;
@@ -907,7 +924,7 @@ int Compare(const Options& options, const wchar_t* name) {
         };
         if (baseline_status != "pass" || candidate_status != "pass" ||
             baseline_mode != "baseline" || candidate_mode != "native-l0" ||
-            !metadata_match || !provenance_match || !source_clean ||
+            !workload_match || !metadata_match || !provenance_match || !source_clean ||
             !HasSamples(baseline) || !HasSamples(candidate)) {
             info.reason = "modes, provenance, cleanliness or workload metadata are not comparable";
         } else if (!CalculateRateDelta(baseline, candidate, info.comparison_delta_percent)) {

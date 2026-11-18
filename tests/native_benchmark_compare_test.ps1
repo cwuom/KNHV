@@ -11,7 +11,8 @@ $directory = Join-Path $FixtureDirectory ([Guid]::NewGuid().ToString('N'))
 $passed = 0
 $failed = 0
 
-function Write-Result([string]$Path, [string]$Mode, [string]$P50, [string]$Count, [int]$Repeat) {
+function Write-Result([string]$Path, [string]$Mode, [string]$P50,
+    [string]$Count, [int]$Repeat, [string]$Workload) {
     $record = [ordered]@{
         schema = 'knhv-bench-1'
         benchmark = 'KNHV_NativeLikeBench'
@@ -21,7 +22,7 @@ function Write-Result([string]$Path, [string]$Mode, [string]$P50, [string]$Count
         build = @{ git = 'a' * 40; configuration = 'Release'; source_dirty = 'false' }
         host = @{ os_build = '26100'; bios = 'fixture'; microcode = 'fixture' }
         cpu = @{ model = 'fixture'; topology_hash = 'fixture'; capability_hash = 'fixture' }
-        workload = 'cpu'
+        workload = $Workload
         events = 'cpuid,rdtsc,rdmsr,ept,vmx'
         profile = 'no-hook'
         cpus = 'all'
@@ -39,12 +40,14 @@ function Write-Result([string]$Path, [string]$Mode, [string]$P50, [string]$Count
         Set-Content -LiteralPath $Path -Encoding UTF8
 }
 
-function Invoke-Comparison([string]$Baseline, [string]$Candidate, [string]$Count, [int]$Repeat) {
+function Invoke-Comparison([string]$Baseline, [string]$Candidate,
+    [string]$Count, [int]$Repeat, [string]$BaselineWorkload,
+    [string]$CandidateWorkload) {
     $basePath = Join-Path $directory 'baseline.json'
     $candidatePath = Join-Path $directory 'candidate.json'
     $outputPath = Join-Path $directory ("comparison-" + [Guid]::NewGuid().ToString('N') + '.json')
-    Write-Result $basePath 'baseline' $Baseline $Repeat.ToString() $Repeat
-    Write-Result $candidatePath 'native-l0' $Candidate $Count $Repeat
+    Write-Result $basePath 'baseline' $Baseline $Repeat.ToString() $Repeat $BaselineWorkload
+    Write-Result $candidatePath 'native-l0' $Candidate $Count $Repeat $CandidateWorkload
     & $Executable --compare --baseline $basePath --candidate $candidatePath --out $outputPath
     $code = $LASTEXITCODE
     $report = Get-Content -LiteralPath $outputPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -64,11 +67,22 @@ $cases = @(
     @{ name = 'sample count must be an integer'; base = '100'; candidate = '110'; count = '1.5'; code = 12 }
     @{ name = 'sample count must match the recorded repeat count'; base = '100'; candidate = '110'; count = '4'; code = 12 }
     @{ name = 'sample count must stay within the benchmark repeat limit'; base = '100'; candidate = '110'; repeat = 1001; code = 12 }
+    @{ name = 'matching unknown workloads are not comparable'; base = '100'; candidate = '110'; workload = 'memm'; code = 12 }
+    @{ name = 'matching workloads with an empty entry are not comparable'; base = '100'; candidate = '110'; workload = 'cpu,mem,'; code = 12 }
+    @{ name = 'empty workload labels are not comparable'; base = '100'; candidate = '110'; workload = ''; code = 12 }
+    @{ name = 'matching CPU and memory workloads remain comparable'; base = '100'; candidate = '110'; workload = 'cpu,mem'; code = 0; delta = 10 }
+    @{ name = 'different valid workloads are not comparable'; base = '100'; candidate = '110'; workload = 'cpu'; candidateWorkload = 'mem'; code = 12 }
 )
 foreach ($case in $cases) {
     $repeat = if ($case.ContainsKey('repeat')) { $case.repeat } else { 3 }
     $count = if ($case.ContainsKey('count')) { $case.count } else { $repeat.ToString() }
-    $result = Invoke-Comparison $case.base $case.candidate $count $repeat
+    $workload = if ($case.ContainsKey('workload')) { $case.workload } else { 'cpu' }
+    $candidateWorkload = if ($case.ContainsKey('candidateWorkload')) {
+        $case.candidateWorkload
+    } else {
+        $workload
+    }
+    $result = Invoke-Comparison $case.base $case.candidate $count $repeat $workload $candidateWorkload
     $delta = $result.report.comparison.PSObject.Properties['delta_percent']
     $matches = $result.code -eq $case.code -and $result.report.release_ready -eq $false
     if ($case.code -eq 0) {
@@ -87,6 +101,45 @@ foreach ($case in $cases) {
         Write-Host "FAIL  $($case.name) (exit=$($result.code), verdict=$($result.report.verdict))"
     }
 }
-Write-Host "Native benchmark comparison tests: $passed passed, $failed failed"
+
+$workloadCases = @(
+    @{ workload = 'cpu'; code = 0 }
+    @{ workload = 'mem'; code = 0 }
+    @{ workload = 'cpu,mem'; code = 0 }
+    @{ workload = 'mem,cpu'; code = 0 }
+    @{ workload = 'cpu,cpu'; code = 0 }
+    @{ workload = 'memm'; code = 11 }
+    @{ workload = 'cpu,memm'; code = 11 }
+    @{ workload = ',cpu'; code = 11 }
+    @{ workload = 'cpu,,mem'; code = 11 }
+    @{ workload = 'cpu,'; code = 11 }
+    @{ workload = 'CPU'; code = 11 }
+    @{ workload = 'cpu, mem'; code = 11 }
+    @{ workload = 'cpu,storage'; code = 11 }
+)
+foreach ($case in $workloadCases) {
+    $json = & $Executable --mode baseline --workload $case.workload --iterations 1000 --repeat 1
+    $code = $LASTEXITCODE
+    $report = ($json -join "`n") | ConvertFrom-Json
+    $matches = $code -eq $case.code -and $report.workload -ceq $case.workload -and
+        $report.release_ready -eq $false
+    if ($case.code -eq 0) {
+        $matches = $matches -and $report.status -ceq 'pass' -and
+            $report.verdict -ceq 'pass' -and $report.samples.count -eq 1 -and
+            $report.samples_raw[0].operations -eq 1000
+    } else {
+        $matches = $matches -and $report.status -ceq 'unsupported' -and
+            $report.verdict -ceq 'not-run' -and $report.samples.count -eq 0 -and
+            $report.samples_raw.Length -eq 0
+    }
+    if ($matches) {
+        ++$passed
+        Write-Host "PASS  collection workload '$($case.workload)'"
+    } else {
+        ++$failed
+        Write-Host "FAIL  collection workload '$($case.workload)' (exit=$code, verdict=$($report.verdict))"
+    }
+}
+Write-Host "Native benchmark tests: $passed passed, $failed failed"
 if ($failed -ne 0) { exit 1 }
 exit 0

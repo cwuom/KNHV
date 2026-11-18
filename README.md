@@ -238,6 +238,11 @@ For a local baseline, write results to a directory owned by the caller:
   --out results\native_like.json
 ```
 
+`KNHV_NativeLikeBench` accepts comma-separated, lowercase `cpu` and `mem`
+entries. Unknown or empty entries return exit code 11 without collecting
+samples. Comparison mode also rejects recorded workload labels outside this
+set, including matching labels produced by older builds.
+
 `tools/Run-Benchmarks.ps1` runs the host-only suite and records commands,
 provenance, hashes, and result files in the output directory supplied by the
 caller. The `native-l0` and `nested-l1` modes are capability-gated and fail
