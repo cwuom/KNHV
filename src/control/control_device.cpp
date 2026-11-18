@@ -23,10 +23,6 @@ constexpr GUID kNestedDeviceClassGuid = {
     0x4fc7,
     {0xa1, 0x7e, 0x4e, 0x7d, 0x8b, 0x53, 0x0c, 0x92}};
 constexpr ULONG kRemoveLockTag = 0x4B687652U;
-constexpr u64 kSyntheticVmxonOperandLinear = 0U;
-constexpr u64 kSyntheticVmcsOperandLinear = sizeof(u64);
-constexpr u64 kSyntheticVmxonRegionGpa = kNestedPageSize;
-constexpr u64 kSyntheticVmcsRegionGpa = 2ULL * kNestedPageSize;
 constexpr u8 kKnownTestProviderGuid[16] = {
     0x4b, 0x4e, 0x48, 0x56, 0x2d, 0x4e, 0x54, 0x53,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01};
@@ -95,13 +91,6 @@ const KnHvClientSession* FindSession(const KnHvDeviceExtension* extension,
                        owner_file);
 }
 
-bool GuestTranslate(void* context, u64 linear, u64* guest_physical,
-                    u32 access);
-bool GuestRead(void* context, u64 guest_physical, void* destination,
-               u32 length);
-bool GuestWrite(void* context, u64 guest_physical, const void* source,
-                u32 length);
-
 KnHvClientSession* AllocateSession(KnHvDeviceExtension* extension,
                                     PFILE_OBJECT owner_file) {
     if (extension == nullptr || owner_file == nullptr ||
@@ -123,13 +112,11 @@ KnHvClientSession* AllocateSession(KnHvDeviceExtension* extension,
 
 bool InitializeNestedSession(KnHvClientSession* session) {
     if (session == nullptr) return false;
-    NestedMemory memory = {};
-    memory.context = session;
-    memory.translate = GuestTranslate;
-    memory.read = GuestRead;
-    memory.write = GuestWrite;
     NestedCapabilities capabilities = {};
     InitializeNestedCapabilities(&capabilities);
+    InitializeSyntheticGuestBacking(session->guest_memory,
+                                    capabilities.vmx_revision);
+    const NestedMemory memory = BindSyntheticGuestBacking(session->guest_memory);
     InitializeNestedVcpu(&session->nested_vcpu, &capabilities, &memory);
     // this auxiliary device is a laboratory model, never a hardware owner
     NestedAdmissionDecision admission = {};
@@ -138,15 +125,6 @@ bool InitializeNestedSession(KnHvClientSession* session) {
         return false;
     }
     session->nested_vcpu.vmxe_enabled = 1U;
-    const u32 revision = capabilities.vmx_revision;
-    RtlCopyMemory(session->guest_memory + kSyntheticVmxonOperandLinear,
-                  &kSyntheticVmxonRegionGpa, sizeof(kSyntheticVmxonRegionGpa));
-    RtlCopyMemory(session->guest_memory + kSyntheticVmcsOperandLinear,
-                  &kSyntheticVmcsRegionGpa, sizeof(kSyntheticVmcsRegionGpa));
-    RtlCopyMemory(session->guest_memory + kSyntheticVmxonRegionGpa, &revision,
-                  sizeof(revision));
-    RtlCopyMemory(session->guest_memory + kSyntheticVmcsRegionGpa, &revision,
-                  sizeof(revision));
     session->nested_ready = 1;
     return true;
 }
@@ -207,40 +185,6 @@ bool DetectOuterL0() {
     int registers[4] = {};
     __cpuidex(registers, 1, 0);
     return (static_cast<u32>(registers[2]) & (1U << 31)) != 0;
-}
-
-bool GuestTranslate(void* context, u64 linear, u64* guest_physical,
-                    u32 access) {
-    if (context == nullptr || guest_physical == nullptr ||
-        access == 0 || linear >= kNestedGuestMemoryBytes) {
-        return false;
-    }
-    *guest_physical = linear;
-    return true;
-}
-
-bool GuestRead(void* context, u64 guest_physical, void* destination,
-               u32 length) {
-    if (context == nullptr || destination == nullptr || length == 0 ||
-        guest_physical >= kNestedGuestMemoryBytes ||
-        length > kNestedGuestMemoryBytes - static_cast<u32>(guest_physical)) {
-        return false;
-    }
-    KnHvClientSession* session = static_cast<KnHvClientSession*>(context);
-    RtlCopyMemory(destination, session->guest_memory + guest_physical, length);
-    return true;
-}
-
-bool GuestWrite(void* context, u64 guest_physical, const void* source,
-                u32 length) {
-    if (context == nullptr || source == nullptr || length == 0 ||
-        guest_physical >= kNestedGuestMemoryBytes ||
-        length > kNestedGuestMemoryBytes - static_cast<u32>(guest_physical)) {
-        return false;
-    }
-    KnHvClientSession* session = static_cast<KnHvClientSession*>(context);
-    RtlCopyMemory(session->guest_memory + guest_physical, source, length);
-    return true;
 }
 
 HvProviderRequest MakeProviderRequest(

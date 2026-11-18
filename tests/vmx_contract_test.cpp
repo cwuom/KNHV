@@ -41,6 +41,7 @@ int wmain(int argc, wchar_t** argv) {
     RunInterruptModelContract(state);
     RunNestedAdmissionContract(state);
     RunGuestMemoryWalkContract(state);
+    RunSyntheticGuestBackingContract(state);
     RunVmxArchSemanticsContract(state);
     RunNativeSelectorSnapshotContract(state);
     RunNativeRestoreContract(state);

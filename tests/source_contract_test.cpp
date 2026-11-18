@@ -153,6 +153,9 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
     const std::string ioctl =
         Source(root, "src/include/knhv_control_ioctl.h", state);
     const std::string readme = Source(root, "README.md", state);
+    Check(state, "isolated nested session binds its own paging backing",
+          Contains(control, "BindSyntheticGuestBacking(") &&
+              !Contains(control, "*guest_physical = linear;"));
     Check(state, "nested ABI is versioned and size checked",
           Contains(abi, "kAbiVersion") &&
               Contains(abi, "IsVersionedBufferValid") &&

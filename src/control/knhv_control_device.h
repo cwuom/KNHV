@@ -3,11 +3,11 @@
 #include <ntddk.h>
 
 #include "knhv_control_ioctl.h"
+#include "synthetic_guest_backing.h"
 
 namespace knhv {
 
 constexpr u32 kMaxClientSessions = 4U;
-constexpr u32 kNestedGuestMemoryBytes = 64U * 1024U;
 
 struct KnHvClientSession {
     u8 active;
@@ -19,7 +19,7 @@ struct KnHvClientSession {
     u8 lease_active;
     u8 lease_reserved[7];
     NestedVcpu nested_vcpu;
-    u8 guest_memory[kNestedGuestMemoryBytes];
+    SyntheticGuestBacking guest_memory;
 };
 
 struct KnHvDeviceExtension {

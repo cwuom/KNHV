@@ -398,12 +398,14 @@ if(KNHV_BUILD_NESTED_DRIVERS)
     set(KNHV_CONTROL_SOURCES
             src/control/control_driver.cpp
             src/control/control_device.cpp
+            src/control/synthetic_guest_backing.cpp
             ${KNHV_NESTED_MODEL_SOURCES}
             src/control/knhv_control_device.h
     )
     set(KNHV_NESTED_TEST_SOURCES
             src/test_driver/nested_test_driver.cpp
             src/control/control_device.cpp
+            src/control/synthetic_guest_backing.cpp
             ${KNHV_NESTED_MODEL_SOURCES}
             src/control/knhv_control_device.h
     )
@@ -475,6 +477,7 @@ if(KNHV_BUILD_TESTS)
             tests/nested_model_test.cpp
             tests/vmx_decode_model_test.cpp
             tests/guest_memory_walk_test.cpp
+            tests/synthetic_guest_backing_test.cpp
             tests/vmx_arch_semantics_test.cpp
             tests/native_selector_snapshot_test.cpp
             tests/native_restore_test.cpp
@@ -545,6 +548,7 @@ if(KNHV_BUILD_TESTS)
             src/nested/vmx_arch_rules.cpp
             src/nested/nested_memory.cpp
             src/nested/guest_memory_walk.cpp
+            src/control/synthetic_guest_backing.cpp
             src/nested/nested_instructions.cpp
             src/nested/nested_execution.cpp
             src/nested/nested_exit.cpp
@@ -556,6 +560,7 @@ if(KNHV_BUILD_TESTS)
     endif()
     target_include_directories(KNHV_ContractTests PRIVATE
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/include"
+                               "${CMAKE_CURRENT_SOURCE_DIR}/src/control"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/nested"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/boot")
     if(_knhv_user_toolchain_libdirs)

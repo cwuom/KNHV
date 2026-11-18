@@ -48,6 +48,7 @@ void RunSourceContract(const fs::path& root, TestState& state);
 void RunNestedModelContract(const fs::path& root, TestState& state);
 void RunNestedAdmissionContract(TestState& state);
 void RunGuestMemoryWalkContract(TestState& state);
+void RunSyntheticGuestBackingContract(TestState& state);
 void RunVmxArchSemanticsContract(TestState& state);
 void RunNativeSelectorSnapshotContract(TestState& state);
 void RunNativeRestoreContract(TestState& state);
