@@ -3,6 +3,8 @@
 #include "knhv_ept.h"
 #include "knhv_time.h"
 
+#include <cstring>
+
 namespace knhv_tests {
 namespace {
 
@@ -479,6 +481,10 @@ void CheckEptGenerationContract(TestState& state) {
     current.version = knhv::kEptContractVersion;
     current.generation = 9;
     current.state = static_cast<std::uint32_t>(knhv::EptGenerationState::Active);
+    auto aliased = current;
+    Check(state, "EPT generation rejects an aliased destination without changing the parent",
+          !knhv::BeginEptGeneration(&aliased, &aliased) &&
+              std::memcmp(&aliased, &current, sizeof(current)) == 0);
     knhv::EptGeneration pending = {};
     Check(state, "EPT generation publish starts from an active parent",
           knhv::BeginEptGeneration(&current, &pending) &&

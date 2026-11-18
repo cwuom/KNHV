@@ -801,7 +801,7 @@ bool NextEptGeneration(u64 current_generation, u64* next_generation) {
 
 bool BeginEptGeneration(const EptGeneration* current,
                         EptGeneration* pending) {
-    if (current == nullptr || pending == nullptr ||
+    if (current == nullptr || pending == nullptr || current == pending ||
         !IsVersionedSizeValid(current->version, current->size,
                               sizeof(EptGeneration)) ||
         current->state != static_cast<u32>(EptGenerationState::Active) ||
