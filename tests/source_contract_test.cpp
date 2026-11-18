@@ -490,6 +490,19 @@ void CheckTeardownContract(const fs::path& root, TestState& state) {
           Contains(stop, "kTargetOperationTimeout100ns") &&
               Contains(stop, "kStopRetryLimit") &&
               Contains(stop, "WaitTargetOperation"));
+    Check(state, "stop recognizes confirmed completion only after joining the worker",
+          ContainsInOrder(stop, {"NTSTATUS WaitTargetOperation",
+              "if (cancelled || IsTargetWorkTerminal(state))",
+              "ZwWaitForSingleObject(threadHandle, FALSE, &grace)",
+              "STATUS_SUCCESS", "CloseCompletedTargetWork(work)",
+              "if (!cancelled && CanConfirmLateTargetStop(*work, result))",
+              "return STATUS_SUCCESS;", "return STATUS_IO_TIMEOUT;"}));
+    Check(state, "stop confirmation requires the exact stop worker and released VMCS",
+          ContainsInOrder(stop, {"bool CanConfirmLateTargetStop",
+              "work.Operation != TargetOperationStop", "result != STATUS_SUCCESS",
+              "TargetWorkSucceeded", "IsNativeStopCompletionConfirmed",
+              "VcpuStopped", "LaunchStageStopped", "TeardownQuiesced",
+              "TeardownRequest", "VmcsCurrentStateNone"}));
     Check(state, "unresolved work enters quarantine",
           ContainsInOrder(lifecycle, {"HasUnresolvedTargetWork()",
                                        "PinImageForParkedCpu()",

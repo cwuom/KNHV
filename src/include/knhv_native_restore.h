@@ -27,6 +27,19 @@ struct NativeDataSegmentCache {
     std::uint64_t AccessRights;
 };
 
+struct NativeStopCompletion {
+    bool ProcessorStopped;
+    bool StageStopped;
+    bool Quiesced;
+    bool RequestConsumed;
+    bool VmcsCleared;
+};
+
+constexpr bool IsNativeStopCompletionConfirmed(const NativeStopCompletion& completion) {
+    return completion.ProcessorStopped && completion.StageStopped &&
+           completion.Quiesced && completion.RequestConsumed && completion.VmcsCleared;
+}
+
 inline bool IsNativeDataSegmentRestorable(
     const NativeDataSegmentCache& cache, std::uint64_t descriptor,
     std::uint64_t gdtLimit, bool hasMsrBase, unsigned linearBits) {

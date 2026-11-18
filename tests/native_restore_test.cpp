@@ -2,8 +2,35 @@
 #include "knhv_native_restore.h"
 
 namespace knhv_tests {
+namespace {
+
+void CheckNativeStopCompletion(TestState& state) {
+    using knhv::NativeStopCompletion;
+    constexpr NativeStopCompletion completed{true, true, true, true, true};
+    Check(state, "native stop confirms completion after all release conditions hold",
+          knhv::IsNativeStopCompletionConfirmed(completed));
+    struct UnconfirmedStop {
+        const char* name;
+        bool NativeStopCompletion::*condition;
+    };
+    const UnconfirmedStop cases[] = {
+        {"native stop requires a stopped processor", &NativeStopCompletion::ProcessorStopped},
+        {"native stop requires the completed stage", &NativeStopCompletion::StageStopped},
+        {"native stop requires a quiescent handoff", &NativeStopCompletion::Quiesced},
+        {"native stop requires the request to be consumed", &NativeStopCompletion::RequestConsumed},
+        {"native stop requires cleared VMCS ownership", &NativeStopCompletion::VmcsCleared},
+    };
+    for (const auto& test : cases) {
+        auto incomplete = completed;
+        incomplete.*(test.condition) = false;
+        Check(state, test.name, !knhv::IsNativeStopCompletionConfirmed(incomplete));
+    }
+}
+
+}  // namespace
 
 void RunNativeRestoreContract(TestState& state) {
+    CheckNativeStopCompletion(state);
     constexpr std::uint64_t data = 0x00CFF3000000FFFFULL;
     const knhv::NativeDataSegmentCache baseline{0x2B, 0, 0xFFFFFFFF, 0xC0F3};
     const auto valid = [](const knhv::NativeDataSegmentCache& cache,

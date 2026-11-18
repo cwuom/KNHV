@@ -707,6 +707,23 @@ NTSTATUS CloseCompletedTargetWork(TargetCpuWork* work) {
     return result;
 }
 
+static bool CanConfirmLateTargetStop(TargetCpuWork& work, NTSTATUS result) {
+    if (work.Operation != TargetOperationStop || result != STATUS_SUCCESS ||
+        work.ThreadHandle != nullptr || !g_VcpuData ||
+        work.ProcessorIndex >= g_ProcessorCount ||
+        InterlockedCompareExchange(&work.State, 0, 0) != TargetWorkSucceeded) {
+        return false;
+    }
+    auto& vcpu = g_VcpuData[work.ProcessorIndex];
+    return knhv::IsNativeStopCompletionConfirmed({
+        InterlockedCompareExchange(&vcpu.State, 0, 0) == VcpuStopped,
+        InterlockedCompareExchange(&vcpu.LaunchStage, 0, 0) == LaunchStageStopped,
+        InterlockedCompareExchange(&vcpu.TeardownQuiesced, 0, 0) == 1,
+        InterlockedCompareExchange(&vcpu.TeardownRequest, 0, 0) == 0,
+        InterlockedCompareExchange(&vcpu.VmcsCurrent, 0, 0) == VmcsCurrentStateNone,
+    });
+}
+
 NTSTATUS WaitTargetOperation(u32 processorIndex,
                                     u64 deadline,
                                     bool* unresolved) {
@@ -743,7 +760,13 @@ NTSTATUS WaitTargetOperation(u32 processorIndex,
             grace.QuadPart = -kTargetCancelGrace100ns;
             if (ZwWaitForSingleObject(threadHandle, FALSE, &grace) ==
                 STATUS_SUCCESS) {
-                (void)CloseCompletedTargetWork(work);
+                const NTSTATUS result = CloseCompletedTargetWork(work);
+                if (!cancelled && CanConfirmLateTargetStop(*work, result)) {
+                    KNHV_PASSIVE_PRINT(
+                        "[KNHV] CPU %u late stop confirmed: generation=%ld\n",
+                        processorIndex, work->Generation);
+                    return STATUS_SUCCESS;
+                }
                 return STATUS_IO_TIMEOUT;
             }
         }
