@@ -347,6 +347,8 @@ Check 'strict comparison accepts multiple measured metrics in shared raw run rec
     $report.code -eq 0 -and $report.report.scope -ceq 'statistical-analysis-with-run-records' -and
     $report.report.comparisons.Count -eq 4)
 
+foreach ($metric in $plan.metrics) { $metric.pairs = @($metric.pairs[0]) }
+$records = @($records | Where-Object pair_id -CEQ 'pair-1')
 Write-RunEvidence $records $plan {
     param($record)
     if ($record.run_id -ceq 'run-N1-1') {
@@ -358,11 +360,11 @@ $report = Invoke-Case $plan $records -RequireRunEvidence
 Check 'a raw measurement ID must identify one metric as a string' (
     $report.code -eq 2 -and $report.report.reason -like '*raw measurement identity*')
 
-$plan = New-Plan
-$records = @(New-Observations 30 100 105 109)
+$plan = New-Plan 1
+$records = @(New-Observations 1 100 105 109)
 $report = Invoke-Case $plan $records -RequireRunEvidence
 Check 'strict comparison blocks an unstructured raw result even with a matching hash' (
-    $report.code -eq 2)
+    $report.code -eq 2 -and $report.report.reason -like '*raw run record must be a JSON object*')
 
 Write-RunEvidence $records $plan {
     param($record)
@@ -527,8 +529,8 @@ Check 'a failure in a clock-bound raw record remains attributable to the candida
     $report.code -eq 1 -and $report.report.verdict -eq 'fail' -and
     @($report.report.functional_failures).Count -eq 1)
 
-$duplicatePlan = New-Plan
-$duplicateRows = @(New-Observations 30 100 105 109)
+$duplicatePlan = New-Plan 2
+$duplicateRows = @(New-Observations 2 100 105 109)
 $report = Invoke-Case $duplicatePlan $duplicateRows -ChangePlanJson {
     param($json)
     $json.Insert(1, '"minimum_pairs":1,')
@@ -571,14 +573,14 @@ $report = Invoke-ClockCase -ChangeClockJson {
 Check 'an escaped key that decodes to a duplicate invalidates clock evidence' (
     $report.code -eq 2 -and $report.report.reason -like '*duplicate JSON*clock-evidence-boot-N1-0.json*')
 
-$report = Invoke-Case $duplicatePlan @(New-Observations 30 100 105 109) -ChangePlanJson {
+$report = Invoke-Case $duplicatePlan $duplicateRows -ChangePlanJson {
     param($json)
     $json.Insert(1, 'minimum_pairs:1,')
 }
 Check 'legacy unquoted keys cannot bypass the JSON field check' (
     $report.code -eq 2 -and $report.report.reason -like '*invalid JSON token*plan.json*')
 
-$report = Invoke-Case $duplicatePlan @(New-Observations 30 100 105 109) -ChangePlanJson {
+$report = Invoke-Case $duplicatePlan $duplicateRows -ChangePlanJson {
     param($json)
     $json.Insert(1, '"/Date(0)/":1,"\/Date(0)\/":2,')
 }
