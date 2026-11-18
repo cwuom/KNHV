@@ -79,6 +79,7 @@ void RunVpidModelContract(TestState& state);
 void RunWhpModelContract(TestState& state);
 void RunInterruptModelContract(TestState& state);
 void RunNestedExecutionContract(TestState& state);
+void RunSyntheticReflectionContract(TestState& state);
 void RunNestedExitPacketContract(TestState& state);
 void RunArtifactContract(const fs::path& root, const fs::path& driver,
                          TestState& state);

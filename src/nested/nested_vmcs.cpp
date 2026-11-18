@@ -164,6 +164,7 @@ constexpr FieldRule kFieldRules[] = {
 
 constexpr u32 kFieldRuleCount =
     static_cast<u32>(sizeof(kFieldRules) / sizeof(kFieldRules[0]));
+static_assert(kFieldRuleCount <= kNestedVmcsFields, "VMCS12 field storage exhausted");
 
 u64 FieldMask(u8 width) {
     if (width == 2) return 0xFFFFULL;
@@ -323,6 +324,19 @@ void SetVmcsReadOnly(NestedVmcs12* vmcs, u32 encoding, u64 value) {
     vmcs->fields[index] = (encoding & 1U) != 0
         ? (vmcs->fields[index] & 0xFFFFFFFFULL) | (value << 32)
         : value & FieldMask(rule->width);
+}
+
+void StoreVmcs12ExitFields(NestedVmcs12& vmcs, const Vmcs12ExitFields& fields) {
+    SetVmcsReadOnly(&vmcs, kVmcsFieldExitReason, fields.reason);
+    SetVmcsReadOnly(&vmcs, kVmcsFieldExitQualification, fields.qualification);
+    SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitInstructionLength, fields.instruction_length);
+    SetVmcsReadOnly(&vmcs, kVmcsFieldGuestLinearAddress, fields.guest_linear);
+    SetVmcsReadOnly(&vmcs, kVmcsFieldGuestPhysicalAddress, fields.guest_physical);
+    SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitInstructionInfo, fields.instruction_info);
+    SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitIntrInfo, fields.interruption_info);
+    SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitIntrErrorCode, fields.interruption_error_code);
+    SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitIdtVectoringInfo, fields.idt_vectoring_info);
+    SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitIdtVectoringErrorCode, fields.idt_vectoring_error_code);
 }
 
 bool ValidateControlValue(const NestedVcpu* vcpu, const FieldRule& rule,

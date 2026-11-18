@@ -1,0 +1,246 @@
+#include "test_support.h"
+#include "nested_test_fixture.h"
+
+#include "knhv_nested_execution.h"
+
+namespace knhv_tests {
+namespace {
+
+using knhv::NestedExecutionStatus;
+using knhv::u64;
+
+constexpr u64 kOwnerEpoch = 17;
+constexpr u64 kL0Generation = 7;
+constexpr u64 kVmcs02Id = 0x100;
+constexpr u64 kSequence = 19;
+
+bool Launch(NestedFixture& fixture, u64 owner_epoch) {
+    knhv::NestedAdmissionDecision admission = {};
+    return knhv::BuildSyntheticNestedAdmission(owner_epoch, &admission) &&
+           knhv::BindNestedAdmission(&fixture.cpu, &admission) && fixture.Start() &&
+           fixture.EntryState() && fixture.Run(knhv::VmxOpcode::Vmlaunch).action ==
+               knhv::NestedAction::EnterL2;
+}
+
+bool Prepare(const NestedFixture& fixture, knhv::NestedExecutionContext& context) {
+    const auto& cpu = fixture.cpu;
+    knhv::Vmcs12Model vmcs = {};
+    if (!knhv::ReadVmcs12Model(&cpu, &cpu.vmcs[0], &vmcs)) return false;
+
+    knhv::Vmcs02Policy policy = {};
+    policy.size = sizeof(policy);
+    policy.version = knhv::kVmcs02ModelVersion;
+    policy.generation = cpu.generation;
+    policy.host_cr3 = 0x9000;
+    policy.host_rsp = 0x300000;
+    policy.host_rip = 0x400000;
+    policy.ept_pointer = 0xA01E;
+    knhv::Vmcs02EptBinding ept = {};
+    ept.size = sizeof(ept);
+    ept.version = knhv::kVmcs02EptBindingContractVersion;
+    ept.generation = policy.generation;
+    ept.l1_ept_pointer = vmcs.ept_pointer;
+    ept.composed_ept_pointer = policy.ept_pointer;
+    ept.flags = knhv::kVmcs02EptBindingRequireMemoryTypeMatch;
+    knhv::Vmcs02Image image = {};
+    if (knhv::BuildVmcs02ModelWithEpt(&vmcs, &cpu.capabilities, &policy, &ept, &image) !=
+        knhv::Vmcs02BuildStatus::Success) return false;
+
+    knhv::NestedTimeState time = {};
+    knhv::InitializeNestedTimeState(policy.generation, &time);
+    knhv::InterruptState interrupt = {};
+    interrupt.size = sizeof(interrupt);
+    interrupt.version = knhv::kInterruptContractVersion;
+    interrupt.generation = policy.generation;
+    interrupt.next_sequence = 1;
+    return knhv::PrepareNestedExecution(&vmcs, &cpu.capabilities, &policy, &image,
+        &ept, nullptr, nullptr, &time, &interrupt, cpu.current_vmcs_gpa, kVmcs02Id,
+        &context) == NestedExecutionStatus::Success;
+}
+
+knhv::ExitPolicy ReflectionPolicy(const knhv::NestedExecutionContext& context) {
+    knhv::ExitPolicy policy = {};
+    policy.size = sizeof(policy);
+    policy.version = knhv::kExitContractVersion;
+    policy.level = 1;
+    policy.flags = knhv::kExitPolicyReflectEpt | knhv::kExitPolicyReflectVmx;
+    policy.allowed_classes = knhv::kExitClassMemory | knhv::kExitClassNestedVmx;
+    policy.max_instruction_length = knhv::kExitMaxInstructionLength;
+    policy.generation = context.generation;
+    return policy;
+}
+
+knhv::NestedExitPacketV2 MakePacket(const knhv::NestedExecutionContext& context,
+                                    knhv::ExitReason reason) {
+    knhv::NestedExitPacketV2 packet = {};
+    packet.size = sizeof(packet);
+    packet.version = knhv::kNestedExitPacketVersion;
+    packet.l0_generation = kL0Generation;
+    packet.l1_generation = context.generation;
+    packet.vcpu_id = kOwnerEpoch;
+    packet.vmcs12_id = context.vmcs12_id;
+    packet.vmcs02_id = context.vmcs02_id;
+    packet.basic_reason = static_cast<knhv::u32>(reason);
+    packet.guest_rip = 0x1000;
+    packet.guest_rsp = 0x2000;
+    packet.guest_rflags = 2;
+    return packet;
+}
+
+bool Readback(NestedFixture& fixture, knhv::u32 field, u64 expected) {
+    const auto result = fixture.ReadField(field);
+    return result.status == knhv::HvStatus::Success && result.value == expected;
+}
+
+void CheckBoundEptReflection(TestState& state) {
+    NestedFixture fixture;
+    NestedFixture other;
+    knhv::NestedExecutionContext prepared = {};
+    const bool ready = Launch(fixture, kOwnerEpoch) && Prepare(fixture, prepared) &&
+                       Launch(other, kOwnerEpoch);
+    Check(state, "synthetic reflection prepares a running owned VMCS12", ready);
+    knhv::NestedExecutionTracker tracker;
+    auto foreign = prepared;
+    foreign.vmcs12_id = NestedFixture::kVmcsB;
+    Check(state, "wrong VMCS12 identity leaves software binding reusable",
+          ready && !tracker.InitializeForSyntheticReflection(foreign, kL0Generation, fixture.cpu) &&
+              tracker.InitializeForSyntheticReflection(prepared, kL0Generation, fixture.cpu) &&
+              tracker.Begin() == NestedExecutionStatus::Success);
+
+    auto packet = MakePacket(prepared, knhv::ExitReason::EptViolation);
+    const auto policy = ReflectionPolicy(prepared);
+    packet.qualification = 0x181;
+    packet.flags = knhv::kNestedExitPacketFlagHasGuestPhysical;
+    Check(state, "EPT reflection rejects missing linear-address metadata before recording",
+          tracker.Record(packet, policy, kSequence) == NestedExecutionStatus::InvalidParameter &&
+              tracker.PendingPacket() == nullptr);
+    packet.flags = knhv::kNestedExitPacketFlagHasGuestLinear;
+    Check(state, "EPT reflection rejects a missing GPA even when address zero is possible",
+          tracker.Record(packet, policy, kSequence) == NestedExecutionStatus::InvalidParameter &&
+              tracker.PendingPacket() == nullptr);
+    packet.flags |= knhv::kNestedExitPacketFlagHasGuestPhysical |
+                    knhv::kNestedExitPacketFlagHasIdtVectoring;
+    packet.guest_linear = 0x4000;
+    packet.idt_vectoring_info = (1U << 31U) | (1U << 11U) | (3U << 8U) | 13U;
+    packet.idt_vectoring_error_code = 2U;
+    Check(state, "bound EPT exit records a present zero GPA",
+          tracker.Record(packet, policy, kSequence) == NestedExecutionStatus::Success);
+    Check(state, "bound reflection rejects bypass and a different sequence",
+          tracker.CompleteReflection(kSequence) == NestedExecutionStatus::StateConflict &&
+              tracker.CommitSyntheticReflection(fixture.cpu, kSequence + 1) ==
+                  NestedExecutionStatus::StateConflict &&
+              tracker.PendingPacket() != nullptr && fixture.cpu.l2_running != 0);
+    Check(state, "bound reflection rejects a different target even with equal numeric identities",
+          tracker.CommitSyntheticReflection(other.cpu, kSequence) ==
+              NestedExecutionStatus::GenerationMismatch &&
+              tracker.PendingPacket() != nullptr && other.cpu.l2_running != 0 &&
+              Readback(other, knhv::kVmcsFieldExitReason, 0));
+
+    Check(state, "matching reflection writes VMCS12 and retires both pending snapshots",
+          tracker.CommitSyntheticReflection(fixture.cpu, kSequence) == NestedExecutionStatus::Success &&
+              fixture.cpu.l2_running == 0 && fixture.cpu.generation == prepared.generation + 1 &&
+              tracker.PendingPacket() == nullptr && tracker.PendingDecision() == nullptr &&
+              tracker.Context().state == static_cast<knhv::u32>(knhv::NestedExecutionState::ReflectedToL1));
+    Check(state, "VMREAD returns the committed EPT and original-event fields",
+          Readback(fixture, knhv::kVmcsFieldExitReason, packet.basic_reason) &&
+              Readback(fixture, knhv::kVmcsFieldExitQualification, packet.qualification) &&
+              Readback(fixture, knhv::kVmcsFieldGuestLinearAddress, packet.guest_linear) &&
+              Readback(fixture, knhv::kVmcsFieldGuestPhysicalAddress, 0) &&
+              Readback(fixture, knhv::kVmcsFieldVmExitIdtVectoringInfo, packet.idt_vectoring_info) &&
+              Readback(fixture, knhv::kVmcsFieldVmExitIdtVectoringErrorCode, packet.idt_vectoring_error_code));
+    Check(state, "a second entry cannot replay the previous completed reflection",
+          fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::EnterL2 &&
+              tracker.CommitSyntheticReflection(fixture.cpu, kSequence) == NestedExecutionStatus::StateConflict &&
+              fixture.Exit() && Readback(fixture, knhv::kVmcsFieldVmExitIdtVectoringInfo, 0) &&
+              Readback(fixture, knhv::kVmcsFieldVmExitIdtVectoringErrorCode, 0));
+}
+
+void CheckReusedSyntheticTarget(TestState& state) {
+    NestedFixture fixture;
+    knhv::NestedExecutionContext prepared = {};
+    knhv::NestedExecutionTracker tracker;
+    const bool ready = Launch(fixture, kOwnerEpoch) && Prepare(fixture, prepared) &&
+        tracker.InitializeForSyntheticReflection(prepared, kL0Generation, fixture.cpu) &&
+        tracker.Begin() == NestedExecutionStatus::Success;
+    const auto packet = MakePacket(prepared, knhv::ExitReason::Vmcall);
+    const bool pending = tracker.Record(packet, ReflectionPolicy(prepared), kSequence) ==
+        NestedExecutionStatus::Success;
+    const auto memory = fixture.cpu.memory;
+    knhv::InitializeNestedVcpu(&fixture.cpu, nullptr, &memory);
+    fixture.cpu.vmxe_enabled = 1;
+    const bool relaunched = Launch(fixture, kOwnerEpoch + 1);
+    Check(state, "a new owner at the same vCPU and VMCS12 addresses cannot receive an old exit",
+          ready && pending && relaunched && fixture.cpu.generation == prepared.generation &&
+              fixture.cpu.current_vmcs_gpa == prepared.vmcs12_id &&
+              tracker.CommitSyntheticReflection(fixture.cpu, kSequence) ==
+                  NestedExecutionStatus::GenerationMismatch &&
+              tracker.PendingPacket() != nullptr && fixture.cpu.l2_running != 0 &&
+              Readback(fixture, knhv::kVmcsFieldExitReason, 0));
+}
+
+void CheckReflectedInstructionInformation(TestState& state) {
+    NestedFixture fixture;
+    knhv::NestedExecutionContext prepared = {};
+    knhv::NestedExecutionTracker tracker;
+    const bool running = Launch(fixture, kOwnerEpoch) && Prepare(fixture, prepared) &&
+        tracker.InitializeForSyntheticReflection(prepared, kL0Generation, fixture.cpu) &&
+        tracker.Begin() == NestedExecutionStatus::Success;
+    auto packet = MakePacket(prepared, knhv::ExitReason::Vmwrite);
+    packet.instruction_length = 3U;
+    packet.vmx_instruction_info = (1U << 10U) | (2U << 3U) | (3U << 28U);
+    const auto policy = ReflectionPolicy(prepared);
+    auto foreign_address = packet;
+    foreign_address.flags = knhv::kNestedExitPacketFlagHasGuestPhysical;
+    foreign_address.guest_physical = 0x5000;
+    Check(state, "a VMX-instruction exit cannot publish an undefined GPA",
+          running && tracker.Record(foreign_address, policy, kSequence) ==
+              NestedExecutionStatus::InvalidParameter && tracker.PendingPacket() == nullptr);
+    foreign_address.flags = knhv::kNestedExitPacketFlagHasGuestLinear;
+    foreign_address.guest_physical = 0;
+    foreign_address.guest_linear = 0x7000;
+    Check(state, "a VMX-instruction exit cannot publish an undefined GLA",
+          tracker.Record(foreign_address, policy, kSequence) ==
+              NestedExecutionStatus::InvalidParameter && tracker.PendingPacket() == nullptr);
+    Check(state, "VMREAD returns the committed VMX instruction information and length",
+          running && tracker.Record(packet, policy, kSequence) ==
+                         NestedExecutionStatus::Success &&
+              tracker.CommitSyntheticReflection(fixture.cpu, kSequence) ==
+                  NestedExecutionStatus::Success &&
+              Readback(fixture, knhv::kVmcsFieldVmExitInstructionInfo, packet.vmx_instruction_info) &&
+              Readback(fixture, knhv::kVmcsFieldVmExitInstructionLength, packet.instruction_length));
+}
+
+void CheckReflectedStringIoAddress(TestState& state) {
+    NestedFixture fixture;
+    knhv::NestedExecutionContext prepared = {};
+    knhv::NestedExecutionTracker tracker;
+    const bool running = Launch(fixture, kOwnerEpoch) && Prepare(fixture, prepared) &&
+        tracker.InitializeForSyntheticReflection(prepared, kL0Generation, fixture.cpu) &&
+        tracker.Begin() == NestedExecutionStatus::Success;
+    auto packet = MakePacket(prepared, knhv::ExitReason::IoInstruction);
+    auto policy = ReflectionPolicy(prepared);
+    policy.allowed_classes |= knhv::kExitClassIo;
+    packet.flags = knhv::kNestedExitPacketFlagHasGuestLinear;
+    packet.guest_linear = 0x7000;
+    Check(state, "a scalar port I/O exit cannot publish a GLA",
+          running && tracker.Record(packet, policy, kSequence) ==
+              NestedExecutionStatus::InvalidParameter && tracker.PendingPacket() == nullptr);
+    packet.qualification = 1U << 4U;
+    Check(state, "a string port I/O exit can reflect its valid GLA",
+          tracker.Record(packet, policy, kSequence) == NestedExecutionStatus::Success &&
+              tracker.CommitSyntheticReflection(fixture.cpu, kSequence) ==
+                  NestedExecutionStatus::Success &&
+              Readback(fixture, knhv::kVmcsFieldGuestLinearAddress, packet.guest_linear) &&
+              Readback(fixture, knhv::kVmcsFieldGuestPhysicalAddress, 0));
+}
+
+}  // namespace
+
+void RunSyntheticReflectionContract(TestState& state) {
+    CheckBoundEptReflection(state);
+    CheckReusedSyntheticTarget(state);
+    CheckReflectedInstructionInformation(state);
+    CheckReflectedStringIoAddress(state);
+}
+
+}  // namespace knhv_tests

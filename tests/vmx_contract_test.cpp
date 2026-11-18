@@ -47,6 +47,7 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeRestoreContract(state);
     RunLaunchRejectionContract(state);
     RunNestedExecutionContract(state);
+    RunSyntheticReflectionContract(state);
     RunNestedExitPacketContract(state);
     if (options.hardware) RunHardwareContract(state);
     if (options.signature || options.runtime || options.driver_explicit) {

@@ -1,4 +1,5 @@
 #include "knhv_nested_execution.h"
+#include "nested_internal.h"
 
 namespace knhv {
 namespace {
@@ -9,6 +10,36 @@ bool IsFailedEntryReason(u32 reason) {
     return reason == static_cast<u32>(ExitReason::InvalidGuestState) ||
            reason == static_cast<u32>(ExitReason::MsrLoading) ||
            reason == static_cast<u32>(ExitReason::MachineCheck);
+}
+
+NestedVmcs12* CurrentSyntheticReflectionTarget(NestedVcpu& vcpu) {
+    constexpr u32 profile_mask = kNestedAdmissionDecisionSynthetic |
+                                 kNestedAdmissionDecisionManagementOnly;
+    if (vcpu.version != kNestedModelVersion || vcpu.size < sizeof(NestedVcpu) ||
+        vcpu.vmxon_active == 0 || vcpu.l2_running == 0 || vcpu.generation == 0 ||
+        (vcpu.admission.flags & profile_mask) != kNestedAdmissionDecisionSynthetic ||
+        !IsNestedAdmissionActive(&vcpu)) {
+        return nullptr;
+    }
+    auto* vmcs = nested_internal::CurrentVmcs(&vcpu);
+    return vmcs != nullptr && vmcs->active != 0 && vmcs->state == Vmcs12State::Launched &&
+           vmcs->revision == (vcpu.capabilities.vmx_revision & kNestedVmxRevisionMask)
+               ? vmcs : nullptr;
+}
+
+bool IsSyntheticReflectionAddressMetadataValid(const NestedExitPacketV2& packet,
+                                               const NestedExecutionContext& context) {
+    constexpr u64 gla_valid = 1ULL << 7U;
+    constexpr u64 string_io = 1ULL << 4U;
+    const auto reason = static_cast<ExitReason>(packet.basic_reason);
+    const bool has_gla = (packet.flags & kNestedExitPacketFlagHasGuestLinear) != 0;
+    const bool has_gpa = (packet.flags & kNestedExitPacketFlagHasGuestPhysical) != 0;
+    if (reason == ExitReason::EptViolation) {
+        return (context.flags & kNestedExecutionFlagEptBound) != 0 && has_gpa &&
+               has_gla == ((packet.qualification & gla_valid) != 0);
+    }
+    return !has_gpa && (!has_gla || (reason == ExitReason::IoInstruction &&
+                                    (packet.qualification & string_io) != 0));
 }
 
 bool IsVersionedSizeValid(u32 version, u32 size, u32 required) {
@@ -296,6 +327,22 @@ bool NestedExecutionTracker::Initialize(
     return true;
 }
 
+bool NestedExecutionTracker::InitializeForSyntheticReflection(
+    const NestedExecutionContext& prepared, u64 l0_generation, NestedVcpu& vcpu) {
+    const auto* vmcs = CurrentSyntheticReflectionTarget(vcpu);
+    if (vmcs == nullptr || prepared.vmcs12_id != vmcs->region_gpa ||
+        prepared.generation != vcpu.generation ||
+        vcpu.generation == ~static_cast<u32>(0) ||
+        !Initialize(prepared, l0_generation, vcpu.admission.generation,
+                    vcpu.capabilities.max_physical_address_bits,
+                    vcpu.capabilities.linear_address_bits)) {
+        return false;
+    }
+    synthetic_vcpu_ = &vcpu;
+    synthetic_vmcs12_ = vmcs;
+    return true;
+}
+
 NestedExecutionStatus NestedExecutionTracker::Begin() {
     return BeginNestedExecution(&context_, context_.generation);
 }
@@ -342,6 +389,10 @@ NestedExecutionStatus NestedExecutionTracker::Record(
         last_sequence_ = sequence;
         return NestedExecutionStatus::QuarantineRequired;
     }
+    if (synthetic_vcpu_ != nullptr && action == ExitAction::ReflectToL1 &&
+        !IsSyntheticReflectionAddressMetadataValid(packet, context_)) {
+        return NestedExecutionStatus::InvalidParameter;
+    }
 
     const auto status = RecordNestedExecutionExit(&context_, context_.generation,
         packet.basic_reason, sequence, packet.qualification);
@@ -359,11 +410,43 @@ NestedExecutionStatus NestedExecutionTracker::Resume(u64 sequence) {
 }
 
 NestedExecutionStatus NestedExecutionTracker::CompleteReflection(u64 sequence) {
+    if (synthetic_vcpu_ != nullptr) return NestedExecutionStatus::StateConflict;
     return ConsumePendingExit(sequence, ExitAction::ReflectToL1);
 }
 
-NestedExecutionStatus NestedExecutionTracker::ConsumePendingExit(u64 sequence,
-                                                                ExitAction action) {
+NestedExecutionStatus NestedExecutionTracker::CommitSyntheticReflection(
+    NestedVcpu& vcpu, u64 sequence) {
+    NestedExecutionContext next = {};
+    const auto status = StagePendingExit(sequence, ExitAction::ReflectToL1, next);
+    if (status != NestedExecutionStatus::Success) return status;
+    if (synthetic_vcpu_ == nullptr) return NestedExecutionStatus::StateConflict;
+    if (&vcpu != synthetic_vcpu_ || vcpu.admission.generation != vcpu_id_ ||
+        vcpu.generation != context_.generation ||
+        vcpu.capabilities.max_physical_address_bits != physical_bits_ ||
+        vcpu.capabilities.linear_address_bits != linear_bits_) {
+        return NestedExecutionStatus::GenerationMismatch;
+    }
+    auto* vmcs = CurrentSyntheticReflectionTarget(vcpu);
+    if (vmcs == nullptr || vmcs != synthetic_vmcs12_ ||
+        vmcs->region_gpa != context_.vmcs12_id ||
+        !nested_internal::AdvanceNestedGeneration(&vcpu)) {
+        return NestedExecutionStatus::GenerationMismatch;
+    }
+
+    const auto& packet = pending_packet_;
+    nested_internal::StoreVmcs12ExitFields(*vmcs, {
+        packet.basic_reason, packet.instruction_length, packet.qualification,
+        packet.guest_linear, packet.guest_physical, packet.vmx_instruction_info,
+        packet.interruption_info, packet.interruption_error_code,
+        packet.idt_vectoring_info, packet.idt_vectoring_error_code,
+    });
+    vcpu.l2_running = 0;
+    PublishExitConsumption(next);
+    return NestedExecutionStatus::Success;
+}
+
+NestedExecutionStatus NestedExecutionTracker::StagePendingExit(
+    u64 sequence, ExitAction action, NestedExecutionContext& next) const {
     if (context_.state == static_cast<u32>(NestedExecutionState::ExitPending) &&
         (sequence != context_.pending_exit_sequence ||
          pending_decision_.action != static_cast<u32>(action))) {
@@ -372,11 +455,21 @@ NestedExecutionStatus NestedExecutionTracker::ConsumePendingExit(u64 sequence,
     const auto next_state = action == ExitAction::ReflectToL1
                                 ? NestedExecutionState::ReflectedToL1
                                 : NestedExecutionState::Running;
-    const auto status = FinishPendingExit(&context_, context_.generation, next_state);
-    if (status == NestedExecutionStatus::Success) {
-        pending_packet_ = {};
-        pending_decision_ = {};
-    }
+    next = context_;
+    return FinishPendingExit(&next, context_.generation, next_state);
+}
+
+void NestedExecutionTracker::PublishExitConsumption(const NestedExecutionContext& next) {
+    context_ = next;
+    pending_packet_ = {};
+    pending_decision_ = {};
+}
+
+NestedExecutionStatus NestedExecutionTracker::ConsumePendingExit(u64 sequence,
+                                                                ExitAction action) {
+    NestedExecutionContext next = {};
+    const auto status = StagePendingExit(sequence, action, next);
+    if (status == NestedExecutionStatus::Success) PublishExitConsumption(next);
     return status;
 }
 

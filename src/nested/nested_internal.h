@@ -82,6 +82,21 @@ EntryValidationStatus ValidateEntryState(const NestedVcpu* vcpu,
 EntryValidationStatus EvaluateEntryState(const NestedVcpu* vcpu,
                                           const NestedVmcs12& vmcs);
 void SetVmcsReadOnly(NestedVmcs12* vmcs, u32 encoding, u64 value);
+
+struct Vmcs12ExitFields {
+    u32 reason;
+    u32 instruction_length;
+    u64 qualification;
+    u64 guest_linear;
+    u64 guest_physical;
+    u32 instruction_info;
+    u32 interruption_info;
+    u32 interruption_error_code;
+    u32 idt_vectoring_info;
+    u32 idt_vectoring_error_code;
+};
+
+void StoreVmcs12ExitFields(NestedVmcs12& vmcs, const Vmcs12ExitFields& fields);
 bool WriteNestedVmcsFieldRaw(NestedVcpu* vcpu, u32 encoding, u64 value);
 
 }  // namespace nested_internal

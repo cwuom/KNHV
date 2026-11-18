@@ -718,16 +718,10 @@ NestedResult ReflectNestedExit(NestedVcpu* vcpu,
             HvStatus::InvalidParameter, NestedAction::QuarantineSession, 0U,
             0U, 0, 0);
     }
-    nested_internal::SetVmcsReadOnly(vmcs, kVmcsFieldExitReason,
-                                     exit_record->reason);
-    nested_internal::SetVmcsReadOnly(vmcs, kVmcsFieldExitQualification,
-                                     exit_record->qualification);
-    nested_internal::SetVmcsReadOnly(vmcs, kVmcsFieldVmExitInstructionLength,
-                                     exit_record->instruction_length);
-    nested_internal::SetVmcsReadOnly(vmcs, kVmcsFieldGuestLinearAddress,
-                                    addresses.linear);
-    nested_internal::SetVmcsReadOnly(vmcs, kVmcsFieldGuestPhysicalAddress,
-                                    addresses.physical);
+    nested_internal::StoreVmcs12ExitFields(*vmcs, {
+        exit_record->reason, exit_record->instruction_length, exit_record->qualification,
+        addresses.linear, addresses.physical, 0, 0, 0, 0, 0,
+    });
     vcpu->l2_running = 0;
     if (!nested_internal::AdvanceNestedGeneration(vcpu)) {
         return nested_internal::GenerationExhausted(

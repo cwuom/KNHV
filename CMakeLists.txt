@@ -508,6 +508,7 @@ if(KNHV_BUILD_TESTS)
             tests/whp_model_test.cpp
             tests/interrupt_model_test.cpp
             tests/nested_execution_test.cpp
+            tests/nested_reflection_test.cpp
             tests/nested_exit_test.cpp
             src/provider/provider_selection.cpp
             src/provider/provider_v2.cpp

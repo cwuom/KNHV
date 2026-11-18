@@ -98,12 +98,17 @@ public:
 
     bool Initialize(const NestedExecutionContext& prepared, u64 l0_generation,
                     u64 vcpu_id, u32 physical_bits, u32 linear_bits);
+    // the synthetic owner supplies a fresh admission generation for each lifetime
+    // the VMCS12 identity for this path is the current VMCS12 region GPA
+    bool InitializeForSyntheticReflection(const NestedExecutionContext& prepared,
+                                          u64 l0_generation, NestedVcpu& vcpu);
     NestedExecutionStatus Begin();
     NestedExecutionStatus Record(const NestedExitPacketV2& packet,
                                   const ExitPolicy& policy, u64 sequence);
     NestedExecutionStatus Resume(u64 sequence);
     // acknowledge a committed L1 reflection and retire the prepared lifetime
     NestedExecutionStatus CompleteReflection(u64 sequence);
+    NestedExecutionStatus CommitSyntheticReflection(NestedVcpu& vcpu, u64 sequence);
     const NestedExecutionContext& Context() const { return context_; }
     // the snapshot is valid only while the current exit is pending
     const NestedExitPacketV2* PendingPacket() const {
@@ -116,11 +121,16 @@ public:
 
 private:
     NestedExecutionStatus ConsumePendingExit(u64 sequence, ExitAction action);
+    NestedExecutionStatus StagePendingExit(u64 sequence, ExitAction action,
+                                           NestedExecutionContext& next) const;
+    void PublishExitConsumption(const NestedExecutionContext& next);
 
     NestedExecutionContext context_ = {};
     NestedExitPacketV2 pending_packet_ = {};
     ExitDecision pending_decision_ = {};
     NestedExecutionEntryFailure entry_failure_ = {};
+    const NestedVcpu* synthetic_vcpu_ = nullptr;
+    const NestedVmcs12* synthetic_vmcs12_ = nullptr;
     u64 l0_generation_ = 0;
     u64 vcpu_id_ = 0;
     u64 last_sequence_ = 0;
