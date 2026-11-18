@@ -243,6 +243,10 @@ entries. Unknown or empty entries return exit code 11 without collecting
 samples. Comparison mode also rejects recorded workload labels outside this
 set, including matching labels produced by older builds.
 
+Each benchmark build refreshes its Git commit and worktree state, including
+incremental builds. Builds from exported sources or with unavailable Git
+metadata report unknown provenance and are ineligible for comparison.
+
 `tools/Run-Benchmarks.ps1` runs the host-only suite and records commands,
 provenance, hashes, and result files in the output directory supplied by the
 caller. The `native-l0` and `nested-l1` modes are capability-gated and fail

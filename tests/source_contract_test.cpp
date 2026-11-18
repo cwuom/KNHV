@@ -891,12 +891,14 @@ void CheckBenchmarkContract(const fs::path& root, TestState& state) {
         Source(root, "tools/Run-Benchmarks.ps1", state);
     const std::string readme = Source(root, "README.md", state);
     const std::string common = Source(root, "benchmarks/bench_common.cpp", state);
+    const std::string provenance =
+        Source(root, "cmake/WriteBenchmarkProvenance.cmake", state);
     const std::array<std::string_view, 5> names = {
         "KNHV_NativeLikeBench", "KNHV_VmxExitBench", "KNHV_TscQpcBench",
         "KNHV_EptHookBench", "KNHV_DeviceIoBench"};
     bool targets_present = Contains(cmake, "KNHV_BUILD_BENCHMARKS") &&
                            Contains(cmake, "bcrypt") &&
-                           Contains(cmake, "KNHV_BENCH_GIT");
+                           Contains(cmake, "knhv_set_artifact_layout(${target} program)");
     bool artifacts_documented = true;
     for (const std::string_view name : names) {
         targets_present = targets_present && Contains(cmake, name);
@@ -906,6 +908,12 @@ void CheckBenchmarkContract(const fs::path& root, TestState& state) {
     }
     Check(state, "benchmark targets and artifact layout are explicit",
           targets_present && artifacts_documented);
+    Check(state, "benchmarks compile the build-time Git provenance",
+          Contains(cmake, "add_dependencies(${target} KNHV_BenchmarkProvenance)") &&
+              Contains(cmake, "BYPRODUCTS \"${_knhv_bench_provenance}\"") &&
+              Contains(common, "#include \"knhv_benchmark_provenance.h\"") &&
+              Contains(provenance, "#define KNHV_BENCH_GIT") &&
+              Contains(provenance, "#define KNHV_BENCH_SOURCE_DIRTY"));
     Check(state, "benchmark sources are present and user-mode only",
           fs::exists(root / "benchmarks/bench_common.h") &&
               fs::exists(root / "benchmarks/bench_common.cpp") &&

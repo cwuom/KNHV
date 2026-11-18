@@ -138,28 +138,6 @@ set(KNHV_SIGN_CERT "" CACHE FILEPATH "PFX containing the signing private key (re
 set(KNHV_SIGN_PASSWORD "" CACHE STRING "PFX password (optional; avoid storing secrets in CMake cache)")
 set(KNHV_SIGN_TIMESTAMP_URL "" CACHE STRING "RFC3161 timestamp URL (optional for test certificates)")
 
-# Embed provenance in benchmark output. A dirty or unknown source state is
-# reported by the executable and cannot be promoted to a release verdict.
-execute_process(
-        COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse HEAD
-        OUTPUT_VARIABLE KNHV_BENCH_GIT
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET)
-if(NOT KNHV_BENCH_GIT)
-    set(KNHV_BENCH_GIT "unknown")
-endif()
-execute_process(
-        COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" status --porcelain
-                           --untracked-files=all
-        OUTPUT_VARIABLE _knhv_git_status
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET)
-if(_knhv_git_status)
-    set(KNHV_BENCH_SOURCE_DIRTY "true")
-else()
-    set(KNHV_BENCH_SOURCE_DIRTY "false")
-endif()
-
 # keep generated images separate from CMake's internal files so a build tree
 # can be copied to a test target without collecting intermediate objects
 set(KNHV_ARTIFACT_ROOT "" CACHE PATH
@@ -796,11 +774,28 @@ endif()
 # query the versioned control device before a candidate run; they never issue
 # VMX instructions or touch a physical device directly.
 if(KNHV_BUILD_BENCHMARKS)
+    find_package(Git QUIET)
+    set(_knhv_bench_generated "${CMAKE_CURRENT_BINARY_DIR}/benchmark-generated")
+    set(_knhv_bench_provenance
+        "${_knhv_bench_generated}/knhv_benchmark_provenance.h")
+    set(_knhv_bench_provenance_script
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WriteBenchmarkProvenance.cmake")
+    # a normal incremental build must refresh provenance without reconfiguring
+    add_custom_target(KNHV_BenchmarkProvenance
+        COMMAND "${CMAKE_COMMAND}"
+            "-DKNHV_REPO=${CMAKE_CURRENT_SOURCE_DIR}"
+            "-DKNHV_HEADER=${_knhv_bench_provenance}"
+            "-DKNHV_GIT=${GIT_EXECUTABLE}"
+            -P "${_knhv_bench_provenance_script}"
+        BYPRODUCTS "${_knhv_bench_provenance}"
+        VERBATIM)
+
     function(knhv_add_benchmark target source_file)
         add_executable(${target}
                 benchmarks/${source_file}
                 benchmarks/bench_common.cpp
                 benchmarks/bench_common.h)
+        add_dependencies(${target} KNHV_BenchmarkProvenance)
         knhv_set_artifact_layout(${target} program)
         if(_knhv_toolchain_includes)
             target_include_directories(${target} SYSTEM BEFORE PRIVATE
@@ -808,15 +803,14 @@ if(KNHV_BUILD_BENCHMARKS)
         endif()
         target_include_directories(${target} PRIVATE
                                    "${CMAKE_CURRENT_SOURCE_DIR}/src/include"
-                                   "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks")
+                                   "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks"
+                                   "${_knhv_bench_generated}")
         if(_knhv_user_toolchain_libdirs)
             target_link_directories(${target} PRIVATE
                                     ${_knhv_user_toolchain_libdirs})
         endif()
         target_compile_definitions(${target} PRIVATE
-                KNHV_BENCH_GIT="${KNHV_BENCH_GIT}"
-                KNHV_BENCH_CONFIGURATION="$<CONFIG>"
-                KNHV_BENCH_SOURCE_DIRTY="${KNHV_BENCH_SOURCE_DIRTY}")
+                KNHV_BENCH_CONFIGURATION="$<CONFIG>")
         target_compile_options(${target} PRIVATE
                 /W4 /WX /EHsc /GR /GS /permissive- /std:c++17)
         if(MSVC)
@@ -849,6 +843,16 @@ if(KNHV_BUILD_BENCHMARKS)
                 -Executable "$<TARGET_FILE:KNHV_NativeLikeBench>"
                 -FixtureDirectory "${CMAKE_CURRENT_BINARY_DIR}/native-benchmark-fixtures")
         set_tests_properties(KNHV_NativeBenchmarkCompareTests PROPERTIES TIMEOUT 60)
+        if(GIT_FOUND)
+            add_test(NAME KNHV_BenchmarkProvenanceTests
+                COMMAND "${KNHV_WINDOWS_POWERSHELL}" -NoProfile -NonInteractive
+                    -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark_provenance_test.ps1"
+                    -CMakeExecutable "${CMAKE_COMMAND}"
+                    -GitExecutable "${GIT_EXECUTABLE}"
+                    -GeneratorScript "${_knhv_bench_provenance_script}"
+                    -FixtureDirectory "${CMAKE_CURRENT_BINARY_DIR}/benchmark-provenance-fixtures")
+            set_tests_properties(KNHV_BenchmarkProvenanceTests PROPERTIES TIMEOUT 60)
+        endif()
     endif()
 endif()
 

@@ -25,22 +25,15 @@
 #include <vector>
 
 #include "knhv_control_ioctl.h"
+#include "knhv_benchmark_provenance.h"
 
 namespace knhv_bench {
 namespace {
 
 namespace fs = std::filesystem;
 
-#ifndef KNHV_BENCH_GIT
-#define KNHV_BENCH_GIT "unknown"
-#endif
-
 #ifndef KNHV_BENCH_CONFIGURATION
 #define KNHV_BENCH_CONFIGURATION "unknown"
-#endif
-
-#ifndef KNHV_BENCH_SOURCE_DIRTY
-#define KNHV_BENCH_SOURCE_DIRTY "unknown"
 #endif
 
 constexpr int kExitOk = 0;
