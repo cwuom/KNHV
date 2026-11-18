@@ -38,6 +38,8 @@ function Read-CaptureArtifact([string]$Directory, [string]$Name) {
 $shaPattern = '\A[0-9a-fA-F]{64}\z'
 $kdPrefix = '^[ \t]*(?:[0-9]+:[ \t]*kd>[ \t]*(?:g[ \t]+)?)?\[KNHV\][ \t]+'
 $kdPrompt = '^[ \t]*(?:[0-9]+:[ \t]*)?kd>[ \t]*'
+$kdStartupFailure = '(?:Failed to start:|Start failure quarantined|Start timed out;)'
+$kdFailureReason = 'WinDbg records a driver failure or quarantine'
 $roundFiles = [ordered]@{
     start = 'start-{0}.txt'; probe = 'probe-{0}.txt'; stop = 'stop-{0}.txt'
     service = 'stopped-{0}.txt'; kd = 'windbg-{0}.txt'
@@ -171,11 +173,12 @@ function Read-ProbeCounters([string]$Text) {
     return $processors
 }
 
-function Find-KdRecord([string[]]$Lines, [string]$Marker, [string]$Suffix) {
+function Find-KdRecord([string[]]$Lines, [string]$Marker, [string]$Suffix, [switch]$AllowMissing) {
     $pattern = $kdPrefix + [regex]::Escape($Marker)
     $indices = @(for ($i = 0; $i -lt $Lines.Count; ++$i) {
         if ($Lines[$i] -cmatch ($pattern + '(?=[ \t]|$)')) { $i }
     })
+    if ($indices.Count -eq 0 -and $AllowMissing) { return $null }
     if ($indices.Count -ne 1 -or $Lines[$indices[0]] -cnotmatch ($pattern + $Suffix + '[ \t]*$')) {
         throw "expected one valid WinDbg record: $Marker"
     }
@@ -321,23 +324,34 @@ function Read-KdStopCoverage([string[]]$Lines, [int]$Start, [int]$End,
     return $observedGrace
 }
 
+function Read-KdRuntime([string[]]$Lines) {
+    $fullCount = "$ExpectedProcessorCount/$ExpectedProcessorCount"
+    $entry = Find-KdRecord $Lines 'Driver Entry.' ' contract=\S+'
+    $runtime = Find-KdRecord $Lines 'all-core runtime contract passed:' (
+        " launched=$fullCount first_exit=$fullCount total_vmexits=[0-9]+ total_resumes=[0-9]+")
+    if ($entry -ge $runtime) { throw 'WinDbg entry and startup records are out of order' }
+    return $runtime
+}
+
+function Assert-KdImageEvidence([string[]]$Lines, [int]$Start, [int]$End,
+                                 [string]$ImagePath, [hashtable]$ExpectedPe) {
+    $mapping = Read-KdLoadedModule $Lines $Start $End $ImagePath
+    if ($null -ne $ExpectedPe) {
+        $fields = Read-KdPeFields $Lines ($mapping.first_query + 1) $End
+        Assert-KdPeIdentity $fields $mapping $ExpectedPe
+    }
+}
+
 function Read-KdEvidence([string]$Text, [string]$ImagePath, [hashtable]$ProbeCounters,
                          [hashtable]$ExpectedPe) {
     $lines = $Text -split '\r?\n'
-    $fullCount = "$ExpectedProcessorCount/$ExpectedProcessorCount"
-    $entry = Find-KdRecord $lines 'Driver Entry.' ' contract=\S+'
-    $runtime = Find-KdRecord $lines 'all-core runtime contract passed:' (
-        " launched=$fullCount first_exit=$fullCount total_vmexits=[0-9]+ total_resumes=[0-9]+")
+    $runtime = Read-KdRuntime $lines
     $unload = Find-KdRecord $lines 'Unloading...' ''
     $stopped = Find-KdRecord $lines 'Stopped.' ''
-    if ($entry -ge $runtime -or $runtime -ge $unload -or $unload -ge $stopped) {
+    if ($runtime -ge $unload -or $unload -ge $stopped) {
         throw 'WinDbg startup and shutdown records are out of order'
     }
-    $mapping = Read-KdLoadedModule $lines ($runtime + 1) $unload $ImagePath
-    if ($null -ne $ExpectedPe) {
-        $fields = Read-KdPeFields $lines ($mapping.first_query + 1) $unload
-        Assert-KdPeIdentity $fields $mapping $ExpectedPe
-    }
+    Assert-KdImageEvidence $lines ($runtime + 1) $unload $ImagePath $ExpectedPe
     return Read-KdStopCoverage $lines ($unload + 1) $stopped $ProbeCounters
 }
 
@@ -367,30 +381,72 @@ function Find-RoundFailure($Round, [hashtable]$Logs) {
             if ($Logs.ContainsKey($role) -and $null -ne $property -and
                 ($property.Value -is [int] -or $property.Value -is [long]) -and
                 $property.Value -ne 0) {
-                return "$role command failed (exit $($property.Value))"
+                return @{ phase = $role; reason = "$role command failed (exit $($property.Value))" }
             }
         }
     }
     foreach ($role in @('start', 'stop')) {
         if ($Logs.ContainsKey($role) -and $Logs[$role] -imatch '(?m)^[ \t]*\[SC\][ \t]+[^\r\n]+ FAILED\b') {
-            return "SCM $role command reported failure"
+            return @{ phase = $role; reason = "SCM $role command reported failure" }
         }
     }
     if ($Logs.ContainsKey('probe') -and
         $Logs.probe -cmatch '(?m)^[ \t]*(?:CPU [0-9]+ \(group [0-9]+:[0-9]+\): FAIL\b|VERDICT: full-core VMX probe failed\.)') {
-        return 'native probe reported failure'
+        return @{ phase = 'probe'; reason = 'native probe reported failure' }
     }
-    $kdFailure = $kdPrefix + '(?:Failed to start:|Start failure quarantined|Start timed out;|parked CPU quarantined|CPU [0-9]+ stop callback exception;)'
-    if ($Logs.ContainsKey('kd') -and $Logs.kd -cmatch ('(?m)' + $kdFailure)) {
-        return 'WinDbg records a driver failure or quarantine'
+    if ($Logs.ContainsKey('kd')) {
+        $pattern = '(?m)' + $kdPrefix +
+            '(?:' + $kdStartupFailure +
+            '|parked CPU quarantined|CPU [0-9]+ stop callback exception;)'
+        $match = [regex]::Match($Logs.kd, $pattern)
+        if ($match.Success) {
+            return @{ phase = 'kd'; offset = $match.Index; reason = $kdFailureReason }
+        }
     }
     if ($Logs.ContainsKey('service')) {
         Assert-ScmIdentity $Logs.service
         $win32 = Read-ScmExitCode $Logs.service 'WIN32_EXIT_CODE'
         $service = Read-ScmExitCode $Logs.service 'SERVICE_EXIT_CODE'
-        if ($win32 -ne 0 -or $service -ne 0) { return 'SCM reports a nonzero service exit field' }
+        if ($win32 -ne 0 -or $service -ne 0) {
+            return @{ phase = 'service'; reason = 'SCM reports a nonzero service exit field' }
+        }
     }
-    return ''
+    return $null
+}
+
+function Confirm-FailedRoundIdentity([hashtable]$Logs, [hashtable]$Failure,
+                                     [string]$ImagePath, [hashtable]$ExpectedPe) {
+    $text = $Logs['kd']
+    $hasRuntime = $text -cmatch ('(?m)' + $kdPrefix + 'all-core runtime contract passed:')
+    if (!$hasRuntime -and $Failure.phase -ceq 'start') { return $Failure.reason }
+    if (!$text) { throw 'WinDbg log is required to bind the post-start failure' }
+    $lines = $text -split '\r?\n'
+    $end = $lines.Count
+    # a failed round may end before either shutdown marker exists
+    foreach ($marker in @('Unloading...', 'Stopped.')) {
+        $index = Find-KdRecord $lines $marker '' -AllowMissing
+        if ($null -ne $index -and $index -lt $end) { $end = $index }
+    }
+    if (!$hasRuntime) {
+        $startup = [regex]::Match($text, '(?m)' + $kdPrefix + $kdStartupFailure)
+        if ($startup.Success) {
+            $failureLine = ($text.Substring(0, $startup.Index) -split '\r?\n').Count - 1
+            $entry = Find-KdRecord $lines 'Driver Entry.' ' contract=\S+'
+            if ($entry -ge $failureLine) { throw 'WinDbg startup failure precedes Driver Entry' }
+            if ($failureLine -ge $end) { throw 'WinDbg startup failure follows the shutdown boundary' }
+            return $kdFailureReason
+        }
+    }
+
+    $runtime = Read-KdRuntime $lines
+    if ($runtime -ge $end) { throw 'WinDbg startup and shutdown records are out of order' }
+    if ($Failure.ContainsKey('offset')) {
+        $failureLine = ($text.Substring(0, $Failure.offset) -split '\r?\n').Count - 1
+        if ($failureLine -le $runtime) { throw 'WinDbg failure precedes the confirmed startup record' }
+        $end = [Math]::Min($end, $failureLine)
+    }
+    Assert-KdImageEvidence $lines ($runtime + 1) $end $ImagePath $ExpectedPe
+    return $Failure.reason
 }
 
 function Assert-RoundServiceStates([hashtable]$Logs) {
@@ -426,8 +482,13 @@ function Test-SmokeRound($Round, [string]$ImagePath, [Collections.Generic.HashSe
         }
         $failure = Find-RoundFailure $Round $logs
         if ($failure) {
+            $reason = $failure.reason
+            if ($null -ne $ExpectedPe) {
+                try { $reason = Confirm-FailedRoundIdentity $logs $failure $ImagePath $ExpectedPe }
+                catch { throw "$($failure.reason). Candidate identity unconfirmed. $($_.Exception.Message)" }
+            }
             $result.verdict = 'fail'
-            throw $failure
+            throw $reason
         }
         if ($data.error) { throw $data.error }
         if ($Round.exit_codes -isnot [pscustomobject]) { throw 'invalid round command exit codes' }

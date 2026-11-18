@@ -418,6 +418,95 @@ Invoke-Case 'a recorded startup failure stays visible without a loaded image' 1 
     $f.rounds = @(@{ id = '01'; exit_codes = @{ start = 5 };
                      logs = @{ start = '[SC] StartService FAILED 5:' } })
 } -VerifyLoadedImage -ExpectedReason '*start command failed*'
+Invoke-Case 'probe failure in a different loaded image is unbound' 2 {
+    param($f)
+    $f.rounds[1].exit_codes.probe = 1
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        'Time Stamp: 638f9f4e', 'Time Stamp: 638f9f4f')
+} -VerifyLoadedImage -ExpectedReason '*probe command failed*Time Stamp*'
+Invoke-Case 'stop failure without loaded PE fields cannot be attributed' 2 {
+    param($f)
+    $f.rounds[1].exit_codes.stop = 5
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace($lmiOutput + $nl, '')
+} -VerifyLoadedImage -ExpectedReason '*stop command failed*one !lmi KNHV query*'
+Invoke-Case 'a matching loaded image attests a probe failure before shutdown' 1 {
+    param($f)
+    $round = $f.rounds[1]
+    $round.exit_codes.probe = 1
+    $round.logs.kd = $round.logs.kd.Substring(0, $round.logs.kd.IndexOf('[KNHV] Unloading...'))
+    $round.logs.Remove('stop')
+    $round.logs.Remove('service')
+} -VerifyLoadedImage -ExpectedReason '*probe command failed*'
+Invoke-Case 'a probe failure with a changed KD log cannot attest this candidate' 2 {
+    param($f)
+    $f.rounds[1].exit_codes.probe = 1
+    $f.tamper = 'windbg-02.txt'
+} -VerifyLoadedImage -ExpectedReason '*probe command failed*WinDbg log*'
+Invoke-Case 'a KD startup failure bound to Driver Entry needs no loaded header' 1 {
+    param($f)
+    $f.rounds = @(@{ id = '01'; exit_codes = @{}; logs = @{ kd = @(
+        '10: kd> g [KNHV] Driver Entry. contract=KNHV-FIXTURE'
+        '[KNHV] Failed to start: status=0xC0000001'
+    ) -join $nl } })
+} -VerifyLoadedImage -ExpectedReason '*WinDbg records a driver failure*'
+Invoke-Case 'a KD startup failure preceding Driver Entry is unbound' 2 {
+    param($f)
+    $f.rounds = @(@{ id = '01'; exit_codes = @{}; logs = @{ kd = @(
+        '[KNHV] Failed to start: status=0xC0000001'
+        '10: kd> g [KNHV] Driver Entry. contract=KNHV-FIXTURE'
+    ) -join $nl } })
+} -VerifyLoadedImage -ExpectedReason '*WinDbg records a driver failure*Driver Entry*'
+Invoke-Case 'a start error alongside a running image still needs its PE evidence' 2 {
+    param($f)
+    $f.rounds[1].exit_codes.start = 1056
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        'CheckSum: 123456', 'CheckSum: 123457')
+} -VerifyLoadedImage -ExpectedReason '*start command failed*CheckSum*'
+Invoke-Case 'a terminal marker excludes queries recorded after shutdown' 2 {
+    param($f)
+    $f.rounds[1].exit_codes.probe = 1
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace('[KNHV] Stopped.', '').
+        Replace('[KNHV] Unloading...', '').
+        Replace('10: kd> lmof m KNHV', '[KNHV] Stopped.' + $nl + '10: kd> lmof m KNHV')
+} -VerifyLoadedImage -ExpectedReason '*probe command failed*missing WinDbg loaded-module*'
+Invoke-Case 'an earlier debugger failure cannot be paired with later startup evidence' 2 {
+    param($f)
+    $round = $f.rounds[1]
+    $round.logs.kd = '[KNHV] CPU 7 stop callback exception; abandoned' + $nl + $round.logs.kd
+} -VerifyLoadedImage -ExpectedReason '*WinDbg records a driver failure*precedes*startup*'
+Invoke-Case 'a bound stop exception stays a failure without a Stopped record' 1 {
+    param($f)
+    $round = $f.rounds[1]
+    $round.logs.kd = $round.logs.kd.Replace(
+        '[KNHV] Stopped.', '[KNHV] CPU 7 stop callback exception; abandoned')
+} -VerifyLoadedImage -ExpectedReason '*WinDbg records a driver failure*'
+Invoke-Case 'a later probe exit does not hide the bound startup failure' 1 {
+    param($f)
+    $f.rounds = @(@{ id = '01'; exit_codes = @{ start = 0; probe = 1 }; logs = @{
+        start = $started
+        probe = 'VERDICT: full-core VMX probe failed.'
+        kd = @(
+            '[KNHV] Driver Entry. contract=KNHV-FIXTURE'
+            '[KNHV] Start failure quarantined; driver image pinned'
+        ) -join $nl
+    } })
+} -VerifyLoadedImage -ExpectedReason '*WinDbg records a driver failure*'
+Invoke-Case 'a generic quarantine warning does not hide a later explicit startup failure' 1 {
+    param($f)
+    $f.rounds = @(@{ id = '01'; exit_codes = @{}; logs = @{ kd = @(
+        '[KNHV] Driver Entry. contract=KNHV-FIXTURE'
+        '[KNHV] parked CPU quarantined; driver image pinned'
+        '[KNHV] Failed to start: 0xC0000001'
+    ) -join $nl } })
+} -VerifyLoadedImage -ExpectedReason '*WinDbg records a driver failure*'
+Invoke-Case 'a startup error after the terminal record cannot bind to the old entry' 2 {
+    param($f)
+    $f.rounds = @(@{ id = '01'; exit_codes = @{}; logs = @{ kd = @(
+        '[KNHV] Driver Entry. contract=KNHV-FIXTURE'
+        '[KNHV] Stopped.'
+        '[KNHV] Failed to start: 0xC0000001'
+    ) -join $nl } })
+} -VerifyLoadedImage -ExpectedReason '*WinDbg records a driver failure*shutdown boundary*'
 
 Write-Host "Native smoke evidence tests: $pass passed, $fail failed"
 if ($fail) { exit 1 }
