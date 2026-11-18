@@ -485,6 +485,59 @@ void CheckReleaseAndOwnerPath(TestState& state) {
                                                SignatureUntrusted));
 }
 
+void CheckOwnerEvidenceAgreement(TestState& state) {
+    const std::array<knhv::CpuMatrixSample, 2> cpu_samples = {
+        MakeCpuSample(0U), MakeCpuSample(1U)};
+    const std::array<knhv::VmxCapabilitySample, 2> vmx_samples = {
+        MakeVmxSample(0U, 19U), MakeVmxSample(1U, 19U)};
+    using Status = knhv::TargetEvidenceSnapshotStatus;
+
+    const auto native_release = MakeNativeRelease(cpu_samples, vmx_samples);
+    auto snapshot = native_release;
+    snapshot.owner_observation.boot_handoff =
+        static_cast<std::uint32_t>(knhv::OwnerEvidenceState::Clear);
+    knhv::TargetEvidenceSnapshotResult result{};
+    Check(state, "a gate claiming ownership cannot replace a missing boot handoff",
+          !knhv::BuildTargetEvidenceManifestFromSnapshot(
+              &snapshot, cpu_samples.data(), 2U, vmx_samples.data(), 2U,
+              &result) &&
+              result.status == static_cast<std::uint32_t>(Status::OwnerEvidenceInvalid));
+
+    snapshot = native_release;
+    snapshot.owner_observation.vbs =
+        static_cast<std::uint32_t>(knhv::OwnerEvidenceState::Present);
+    Check(state, "native evidence rejects an owner gate that contradicts observed VBS",
+          knhv::ValidateTargetEvidenceSnapshot(
+              &snapshot, cpu_samples.data(), 2U, vmx_samples.data(), 2U) ==
+              Status::OwnerEvidenceInvalid);
+
+    snapshot.verdict =
+        static_cast<std::uint32_t>(knhv::TargetEvidenceVerdict::Blocked);
+    const bool evaluated = knhv::EvaluateOwnerGate(&snapshot.owner_observation,
+                                                    &snapshot.owner_gate);
+    Check(state, "matching blocked evidence keeps the recorded ownership conflict",
+          evaluated &&
+              knhv::BuildTargetEvidenceManifestFromSnapshot(
+                  &snapshot, cpu_samples.data(), 2U, vmx_samples.data(), 2U,
+                  &result) &&
+              result.status == static_cast<std::uint32_t>(Status::Success) &&
+              (result.manifest.flags & knhv::kTargetEvidenceFlagOwnerVerified) == 0U);
+
+    snapshot.owner_gate.reason =
+        static_cast<std::uint32_t>(knhv::OwnerGateReason::HvciActive);
+    Check(state, "blocked evidence must describe the same ownership conflict",
+          knhv::ValidateTargetEvidenceSnapshot(
+              &snapshot, cpu_samples.data(), 2U, vmx_samples.data(), 2U) ==
+              Status::OwnerEvidenceInvalid);
+
+    snapshot = native_release;
+    ++snapshot.owner_gate.generation;
+    Check(state, "stale owner gate still reports a generation mismatch",
+          knhv::ValidateTargetEvidenceSnapshot(
+              &snapshot, cpu_samples.data(), 2U, vmx_samples.data(), 2U) ==
+              Status::GenerationMismatch);
+}
+
 void CheckMalformedSnapshot(TestState& state) {
     auto snapshot = MakeSyntheticRelease();
     auto bad_flags = snapshot;
@@ -552,6 +605,7 @@ void RunTargetEvidenceSnapshotContract(TestState& state) {
     CheckMatrixPath(state);
     CheckCrossMatrixCoverage(state);
     CheckReleaseAndOwnerPath(state);
+    CheckOwnerEvidenceAgreement(state);
     CheckMalformedSnapshot(state);
     CheckInventoryPath(state);
 }

@@ -375,20 +375,24 @@ TargetEvidenceSnapshotStatus ValidateTargetEvidenceSnapshot(
         return TargetEvidenceSnapshotStatus::OwnerEvidenceInvalid;
     }
     if (owner_observation) {
-        if (!IsOwnerObservationValid(&snapshot->owner_observation) ||
-            !IsOwnerGateResultValid(&snapshot->owner_gate) ||
-            snapshot->owner_observation.provider_owner !=
-                snapshot->owner_gate.owner) {
+        const auto& recorded = snapshot->owner_gate;
+        OwnerGateResult rebuilt{};
+        if (!EvaluateOwnerGate(&snapshot->owner_observation, &rebuilt) ||
+            !IsOwnerGateResultValid(&recorded) || rebuilt.owner != recorded.owner) {
             return TargetEvidenceSnapshotStatus::OwnerEvidenceInvalid;
         }
-        if (snapshot->owner_observation.generation != snapshot->generation ||
-            snapshot->owner_gate.generation != snapshot->generation) {
+        if (rebuilt.generation != snapshot->generation ||
+            recorded.generation != snapshot->generation) {
             return TargetEvidenceSnapshotStatus::GenerationMismatch;
+        }
+        if (rebuilt.action != recorded.action || rebuilt.reason != recorded.reason ||
+            rebuilt.status != recorded.status || rebuilt.flags != recorded.flags) {
+            return TargetEvidenceSnapshotStatus::OwnerEvidenceInvalid;
         }
         if (snapshot->verdict == static_cast<u32>(TargetEvidenceVerdict::Pass) &&
             static_cast<u32>(stage) >=
                 static_cast<u32>(TargetEvidenceStage::Boot) &&
-            !IsOwnerActionForProfile(profile, snapshot->owner_gate)) {
+            !IsOwnerActionForProfile(profile, rebuilt)) {
             return TargetEvidenceSnapshotStatus::ProfileMismatch;
         }
     } else if (!IsZeroBytes(&snapshot->owner_observation,
