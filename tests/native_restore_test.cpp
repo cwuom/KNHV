@@ -27,10 +27,32 @@ void CheckNativeStopCompletion(TestState& state) {
     }
 }
 
+void CheckLaunchDpcTimeout(TestState& state) {
+    using knhv::LaunchDpcTimeoutDisposition;
+    int rechecks = 0;
+    const auto cancelled = knhv::ResolveLaunchDpcTimeout(
+        [] { return true; }, [&] { ++rechecks; return false; });
+    Check(state, "a queued launch DPC can be cancelled without a second wait",
+          cancelled == LaunchDpcTimeoutDisposition::Cancelled && rechecks == 0);
+
+    bool published = false;
+    const auto completed = knhv::ResolveLaunchDpcTimeout(
+        [&] { published = true; return false; },
+        [&] { ++rechecks; return published; });
+    Check(state, "a launch DPC completed during cancellation is ready to drain",
+          completed == LaunchDpcTimeoutDisposition::Completed && rechecks == 1);
+
+    const auto unresolved = knhv::ResolveLaunchDpcTimeout(
+        [] { return false; }, [&] { ++rechecks; return false; });
+    Check(state, "a launch DPC without observed completion remains unresolved",
+          unresolved == LaunchDpcTimeoutDisposition::Unresolved && rechecks == 2);
+}
+
 }  // namespace
 
 void RunNativeRestoreContract(TestState& state) {
     CheckNativeStopCompletion(state);
+    CheckLaunchDpcTimeout(state);
     constexpr std::uint64_t data = 0x00CFF3000000FFFFULL;
     const knhv::NativeDataSegmentCache baseline{0x2B, 0, 0xFFFFFFFF, 0xC0F3};
     const auto valid = [](const knhv::NativeDataSegmentCache& cache,

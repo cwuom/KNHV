@@ -40,6 +40,16 @@ constexpr bool IsNativeStopCompletionConfirmed(const NativeStopCompletion& compl
            completion.Quiesced && completion.RequestConsumed && completion.VmcsCleared;
 }
 
+enum class LaunchDpcTimeoutDisposition { Cancelled, Completed, Unresolved };
+
+template <typename CancelQueued, typename WaitForCompletion>
+LaunchDpcTimeoutDisposition ResolveLaunchDpcTimeout(CancelQueued&& cancelQueued,
+                                                    WaitForCompletion&& waitForCompletion) {
+    if (cancelQueued()) return LaunchDpcTimeoutDisposition::Cancelled;
+    return waitForCompletion() ? LaunchDpcTimeoutDisposition::Completed
+                               : LaunchDpcTimeoutDisposition::Unresolved;
+}
+
 inline bool IsNativeDataSegmentRestorable(
     const NativeDataSegmentCache& cache, std::uint64_t descriptor,
     std::uint64_t gdtLimit, bool hasMsrBase, unsigned linearBits) {

@@ -346,6 +346,16 @@ extern "C" void MarkCurrentVcpuRunning() {
     }
 }
 
+bool IsNativeProcessorStopConfirmed(VcpuContext& vcpu) {
+    return knhv::IsNativeStopCompletionConfirmed({
+        InterlockedCompareExchange(&vcpu.State, 0, 0) == VcpuStopped,
+        InterlockedCompareExchange(&vcpu.LaunchStage, 0, 0) == LaunchStageStopped,
+        InterlockedCompareExchange(&vcpu.TeardownQuiesced, 0, 0) == 1,
+        InterlockedCompareExchange(&vcpu.TeardownRequest, 0, 0) == 0,
+        InterlockedCompareExchange(&vcpu.VmcsCurrent, 0, 0) == VmcsCurrentStateNone,
+    });
+}
+
 // Called from VMX-root fatal paths immediately before VMXOFF.  A parked CPU
 // still executes the HLT loop in this image and may be interrupted by an IPI,
 // so it cannot be reclaimed like a failed VMLAUNCH.

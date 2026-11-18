@@ -978,18 +978,22 @@ bool HasLiveVcpu() {
 bool HasUnresolvedVcpu() {
     if (!g_VcpuData) return false;
     for (u32 i = 0; i < g_ProcessorCount; ++i) {
+        auto& vcpu = g_VcpuData[i];
         const long state =
-            InterlockedCompareExchange(&g_VcpuData[i].State, 0, 0);
+            InterlockedCompareExchange(&vcpu.State, 0, 0);
+        if (state == VcpuStopped) {
+            if (!IsNativeProcessorStopConfirmed(vcpu)) return true;
+            continue;
+        }
         const long stage =
-            InterlockedCompareExchange(&g_VcpuData[i].LaunchStage, 0, 0);
+            InterlockedCompareExchange(&vcpu.LaunchStage, 0, 0);
         if (state == VcpuFailed && stage >= LaunchStageReady &&
             stage < LaunchStageAbort) {
             // A failed marker before AbortHvLaunch can still be reached while
             // the processor remains in VMX non-root operation.
             return true;
         }
-        if (state != VcpuStopped && state != VcpuFailed &&
-            state != VcpuUninitialized) {
+        if (state != VcpuFailed && state != VcpuUninitialized) {
             return true;
         }
     }

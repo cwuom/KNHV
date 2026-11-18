@@ -604,6 +604,12 @@ NTSTATUS QueueTargetLaunchDpc(u32 processorIndex) {
     return STATUS_SUCCESS;
 }
 
+static void DrainTargetLaunchDpc(TargetLaunchDpcWork& work) {
+    // the completion event is published before the DPC epilogue returns
+    (void)KeRemoveQueueDpcEx(&work.Dpc, TRUE);
+    InterlockedExchange(&work.DpcQueued, 0);
+}
+
 NTSTATUS WaitTargetLaunchDpc(u32 processorIndex,
                                     u64 deadline,
                                     bool* unresolved) {
@@ -624,20 +630,34 @@ NTSTATUS WaitTargetLaunchDpc(u32 processorIndex,
                                                 FALSE,
                                                 &timeout);
     if (waitStatus == STATUS_SUCCESS) {
-        // The completion event is set just before the DPC returns. Drain the
-        // active callback before allowing its bookkeeping to be reused.
-        (void)KeRemoveQueueDpcEx(&work->Dpc, TRUE);
-        InterlockedExchange(&work->DpcQueued, 0);
+        DrainTargetLaunchDpc(*work);
         return work->Result;
     }
 
-    if (waitStatus == STATUS_TIMEOUT && KeRemoveQueueDpc(&work->Dpc)) {
-        InterlockedExchange(&work->State, TargetWorkCancelled);
-        InterlockedExchange(&work->DpcCompleted, 1);
-        InterlockedExchange(&work->DpcQueued, 0);
-        work->Result = STATUS_IO_TIMEOUT;
-        KeSetEvent(&work->Done, IO_NO_INCREMENT, FALSE);
-        return STATUS_IO_TIMEOUT;
+    if (waitStatus == STATUS_TIMEOUT) {
+        const auto disposition = knhv::ResolveLaunchDpcTimeout(
+            [&] { return KeRemoveQueueDpc(&work->Dpc); },
+            [&] {
+                LARGE_INTEGER grace{};
+                grace.QuadPart = -kTargetCancelGrace100ns;
+                return KeWaitForSingleObject(&work->Done, Executive, KernelMode,
+                                             FALSE, &grace) == STATUS_SUCCESS;
+            });
+        if (disposition == knhv::LaunchDpcTimeoutDisposition::Cancelled) {
+            InterlockedExchange(&work->State, TargetWorkCancelled);
+            InterlockedExchange(&work->DpcCompleted, 1);
+            work->Result = STATUS_IO_TIMEOUT;
+            KeSetEvent(&work->Done, IO_NO_INCREMENT, FALSE);
+            InterlockedExchange(&work->DpcQueued, 0);
+            return STATUS_IO_TIMEOUT;
+        }
+        if (disposition == knhv::LaunchDpcTimeoutDisposition::Completed) {
+            DrainTargetLaunchDpc(*work);
+            KNHV_PASSIVE_PRINT(
+                "[KNHV] CPU %u launch DPC drained after deadline: generation=%ld\n",
+                processorIndex, work->Generation);
+            return STATUS_IO_TIMEOUT;
+        }
     }
 
     InterlockedExchange(&work->TimedOut, 1);
@@ -714,14 +734,7 @@ static bool CanConfirmLateTargetStop(TargetCpuWork& work, NTSTATUS result) {
         InterlockedCompareExchange(&work.State, 0, 0) != TargetWorkSucceeded) {
         return false;
     }
-    auto& vcpu = g_VcpuData[work.ProcessorIndex];
-    return knhv::IsNativeStopCompletionConfirmed({
-        InterlockedCompareExchange(&vcpu.State, 0, 0) == VcpuStopped,
-        InterlockedCompareExchange(&vcpu.LaunchStage, 0, 0) == LaunchStageStopped,
-        InterlockedCompareExchange(&vcpu.TeardownQuiesced, 0, 0) == 1,
-        InterlockedCompareExchange(&vcpu.TeardownRequest, 0, 0) == 0,
-        InterlockedCompareExchange(&vcpu.VmcsCurrent, 0, 0) == VmcsCurrentStateNone,
-    });
+    return IsNativeProcessorStopConfirmed(g_VcpuData[work.ProcessorIndex]);
 }
 
 NTSTATUS WaitTargetOperation(u32 processorIndex,

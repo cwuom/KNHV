@@ -633,6 +633,7 @@ bool BindCoordinatorToProcessor(u32 processor_index,
 void ReleaseCoordinatorAffinity(GROUP_AFFINITY* previous_affinity, bool* bound);
 bool IsTargetWorkTerminal(LONG state);
 bool IsVcpuStopTerminal(long state);
+bool IsNativeProcessorStopConfirmed(VcpuContext& vcpu);
 bool HasParkedVcpu();
 bool HasLiveVcpu();
 bool HasUnresolvedVcpu();

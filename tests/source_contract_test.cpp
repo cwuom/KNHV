@@ -519,9 +519,24 @@ void CheckTeardownContract(const fs::path& root, TestState& state) {
     Check(state, "stop confirmation requires the exact stop worker and released VMCS",
           ContainsInOrder(stop, {"bool CanConfirmLateTargetStop",
               "work.Operation != TargetOperationStop", "result != STATUS_SUCCESS",
-              "TargetWorkSucceeded", "IsNativeStopCompletionConfirmed",
+              "TargetWorkSucceeded", "IsNativeProcessorStopConfirmed"}) &&
+          ContainsInOrder(teardown, {"bool IsNativeProcessorStopConfirmed",
+              "IsNativeStopCompletionConfirmed",
               "VcpuStopped", "LaunchStageStopped", "TeardownQuiesced",
               "TeardownRequest", "VmcsCurrentStateNone"}));
+    Check(state, "a late launch DPC is drained before rollback keeps the timeout",
+          ContainsInOrder(stop, {"void DrainTargetLaunchDpc",
+              "KeRemoveQueueDpcEx(&work.Dpc, TRUE)", "&work.DpcQueued, 0",
+              "NTSTATUS WaitTargetLaunchDpc", "waitStatus == STATUS_TIMEOUT",
+              "ResolveLaunchDpcTimeout", "KeRemoveQueueDpc(&work->Dpc)",
+              "kTargetCancelGrace100ns", "&grace", "LaunchDpcTimeoutDisposition::Completed",
+              "DrainTargetLaunchDpc(*work)", "return STATUS_IO_TIMEOUT;",
+              "*unresolved = true;"}));
+    Check(state, "resource reclamation requires native stop completion proof",
+          ContainsInOrder(lifecycle, {"bool HasUnresolvedVcpu()",
+              "state == VcpuStopped", "!IsNativeProcessorStopConfirmed(vcpu)",
+              "return true;", "void StopHypervisorInternal",
+              "HasUnresolvedVcpu()", "MmFreeContiguousMemory"}));
     Check(state, "unresolved work enters quarantine",
           ContainsInOrder(lifecycle, {"HasUnresolvedTargetWork()",
                                        "PinImageForParkedCpu()",
