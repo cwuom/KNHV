@@ -802,11 +802,15 @@ void CheckTeardownContract(const fs::path& root, TestState& state) {
               "if (!unresolved && !stopFailed && !HasUnresolvedTargetWork()",
               "i != reservedProcessor", "IsNativeProcessorReleased(g_VcpuData[i])",
               "BindCoordinatorToProcessor(nativeProcessor", "StopTargetProcessorWithRetries(reservedProcessor"}));
-    Check(state, "resource reclamation requires native release evidence for every CPU",
+    Check(state, "native release proof gates coordinator binding and resource reclamation",
           ContainsInOrder(lifecycle, {"bool HasUnresolvedVcpu()",
-              "!IsNativeProcessorReleased(g_VcpuData[i])",
-              "return true;", "void StopHypervisorInternal",
-              "HasUnresolvedVcpu()", "HasUnresolvedTargetWork()", "MmFreeContiguousMemory"}));
+              "!IsNativeProcessorReleased(g_VcpuData[i])", "return true;",
+              "static bool StopUnreleasedProcessors()",
+              "BindCoordinatorToProcessor(reservedProcessor", "void StopHypervisorInternal",
+              "if (!StopRuntimeWatchdog())", "if (HasUnresolvedTargetWork())",
+              "HasUnresolvedVcpu() && !StopUnreleasedProcessors()",
+              "if (rendezvousFailed || HasUnresolvedVcpu() ||",
+              "HasUnresolvedTargetWork()", "MmFreeContiguousMemory"}));
     Check(state, "unresolved work enters quarantine",
           ContainsInOrder(lifecycle, {"HasUnresolvedTargetWork()",
                                        "PinImageForParkedCpu()",

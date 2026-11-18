@@ -977,6 +977,54 @@ void PinImageForParkedCpu() {
     KNHV_VERBOSE_PRINT("[KNHV] parked CPU quarantined; driver image pinned\n");
 }
 
+static bool StopUnreleasedProcessors() {
+    u32 reservedProcessor = CurrentProcessorIndex();
+    if (reservedProcessor >= g_ProcessorCount) reservedProcessor = 0;
+    GROUP_AFFINITY coordinatorAffinity{};
+    if (!BindCoordinatorToProcessor(reservedProcessor, &coordinatorAffinity)) {
+        return false;
+    }
+
+    bool unresolved = false;
+    bool stopFailed = false;
+    // each successful stop leaves another native CPU for the next rendezvous
+    for (u32 i = 0; i < g_ProcessorCount; ++i) {
+        if (i == reservedProcessor) continue;
+        const long state =
+            InterlockedCompareExchange(&g_VcpuData[i].State, 0, 0);
+        if (state != VcpuLaunched && state != VcpuVmxOn) continue;
+
+        const NTSTATUS status = StopTargetProcessorWithRetries(i, &unresolved);
+        if (!NT_SUCCESS(status)) {
+            stopFailed = true;
+            break;
+        }
+    }
+    KeRevertToUserGroupAffinityThread(&coordinatorAffinity);
+
+    const long reservedState = InterlockedCompareExchange(
+        &g_VcpuData[reservedProcessor].State, 0, 0);
+    if (!unresolved && !stopFailed && !HasUnresolvedTargetWork() &&
+        (reservedState == VcpuLaunched || reservedState == VcpuVmxOn)) {
+        u32 nativeProcessor = MAXULONG;
+        for (u32 i = 0; i < g_ProcessorCount; ++i) {
+            if (i != reservedProcessor && IsNativeProcessorReleased(g_VcpuData[i])) {
+                nativeProcessor = i;
+                break;
+            }
+        }
+        GROUP_AFFINITY finalAffinity{};
+        if (nativeProcessor == MAXULONG ||
+            !BindCoordinatorToProcessor(nativeProcessor, &finalAffinity)) {
+            return false;
+        }
+        const NTSTATUS status = StopTargetProcessorWithRetries(reservedProcessor, &unresolved);
+        KeRevertToUserGroupAffinityThread(&finalAffinity);
+        stopFailed = !NT_SUCCESS(status);
+    }
+    return !unresolved && !stopFailed;
+}
+
 void StopHypervisorInternal(bool startRollback) {
     const LONG expected = startRollback ? kHvLifecycleStarting
                                         : kHvLifecycleRunning;
@@ -1017,67 +1065,8 @@ void StopHypervisorInternal(bool startRollback) {
         return;
     }
 
-    u32 reservedProcessor = CurrentProcessorIndex();
-    if (reservedProcessor >= g_ProcessorCount) reservedProcessor = 0;
-    GROUP_AFFINITY coordinatorAffinity{};
-    bool coordinatorBound =
-        BindCoordinatorToProcessor(reservedProcessor, &coordinatorAffinity);
-    bool unresolved = false;
-    bool stopFailed = !coordinatorBound;
-
-    if (coordinatorBound) {
-        // Stop one logical processor at a time. Each successful VMXOFF creates
-        // another native processor before the next rendezvous begins, while a
-        // transient teardown rejection is resumed and retried instead of
-        // parking many processors concurrently.
-        for (u32 i = 0; i < g_ProcessorCount; ++i) {
-            if (i == reservedProcessor) continue;
-            const long state =
-                InterlockedCompareExchange(&g_VcpuData[i].State, 0, 0);
-            if (state != VcpuLaunched && state != VcpuVmxOn) continue;
-
-            const NTSTATUS status =
-                StopTargetProcessorWithRetries(i, &unresolved);
-            if (!NT_SUCCESS(status)) {
-                stopFailed = true;
-                break;
-            }
-        }
-        KeRevertToUserGroupAffinityThread(&coordinatorAffinity);
-        coordinatorBound = false;
-    }
-
-    const long reservedState = InterlockedCompareExchange(
-        &g_VcpuData[reservedProcessor].State, 0, 0);
-    if (!unresolved && !stopFailed && !HasUnresolvedTargetWork() &&
-        (reservedState == VcpuLaunched || reservedState == VcpuVmxOn)) {
-        u32 nativeProcessor = MAXULONG;
-        for (u32 i = 0; i < g_ProcessorCount; ++i) {
-            if (i != reservedProcessor &&
-                IsNativeProcessorReleased(g_VcpuData[i])) {
-                nativeProcessor = i;
-                break;
-            }
-        }
-        GROUP_AFFINITY finalAffinity{};
-        if (nativeProcessor == MAXULONG ||
-            !BindCoordinatorToProcessor(nativeProcessor, &finalAffinity)) {
-            stopFailed = true;
-        } else {
-            coordinatorBound = true;
-            const NTSTATUS status =
-                StopTargetProcessorWithRetries(reservedProcessor, &unresolved);
-            if (!NT_SUCCESS(status)) stopFailed = true;
-            KeRevertToUserGroupAffinityThread(&finalAffinity);
-            coordinatorBound = false;
-        }
-    }
-
-    if (coordinatorBound) {
-        KeRevertToUserGroupAffinityThread(&coordinatorAffinity);
-    }
-
-    if (unresolved || stopFailed || HasUnresolvedVcpu() ||
+    const bool rendezvousFailed = HasUnresolvedVcpu() && !StopUnreleasedProcessors();
+    if (rendezvousFailed || HasUnresolvedVcpu() ||
         HasUnresolvedTargetWork()) {
         PinImageForParkedCpu();
         InterlockedExchange(&g_HvLifecycle, kHvLifecycleQuarantined);
