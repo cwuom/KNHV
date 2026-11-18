@@ -2,6 +2,7 @@
 #include "guest_operand_probe.h"
 #include "synthetic_guest_backing.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <memory>
@@ -15,16 +16,22 @@ constexpr auto kWrite = static_cast<knhv::u32>(knhv::NestedMemoryAccess::Write);
 void CheckOwnedStorage(TestState& state) {
     auto first = std::make_unique<knhv::SyntheticGuestBacking>();
     auto second = std::make_unique<knhv::SyntheticGuestBacking>();
+    auto first_pages = std::make_unique<knhv::SyntheticGuestPages>();
+    auto second_pages = std::make_unique<knhv::SyntheticGuestPages>();
     Check(state, "uninitialized synthetic backing cannot expose callbacks",
           knhv::BindSyntheticGuestBacking(*first).read == nullptr);
-    knhv::InitializeSyntheticGuestBacking(*first, 7U);
-    knhv::InitializeSyntheticGuestBacking(*second, 9U);
+    const bool initialized =
+        knhv::InitializeSyntheticGuestBacking(*first, *first_pages, 7U) &&
+        knhv::InitializeSyntheticGuestBacking(*second, *second_pages, 9U);
     const auto memory = knhv::BindSyntheticGuestBacking(*first);
     const auto other = knhv::BindSyntheticGuestBacking(*second);
-    const bool bound = memory.translate && memory.read && memory.write &&
+    const bool bound = initialized && memory.translate && memory.read && memory.write &&
                        other.read;
     Check(state, "initialized synthetic sessions each bind owned storage", bound);
     if (!bound) return;
+    Check(state, "a live guest backing binding cannot be replaced",
+          !knhv::InitializeSyntheticGuestBacking(*first, *second_pages, 15U) &&
+              first->pages == first_pages.get() && second->pages == second_pages.get());
 
     knhv::u64 gpa = ~0ULL;
     const bool translated = memory.translate(memory.context, 8U, &gpa, kRead);
@@ -59,17 +66,22 @@ void CheckOwnedStorage(TestState& state) {
               !memory.read(memory.context, 0, &value, 0) &&
               !memory.translate(memory.context, 0, &gpa, 0));
 
-    // the control device clears the session only after serializing access
-    std::memset(first.get(), 0, sizeof(*first));
+    knhv::ResetSyntheticGuestBacking(*first);
     Check(state, "cleared synthetic backing denies further memory access",
           !memory.read(memory.context, 0, &value, 1) &&
               !memory.write(memory.context, 0, source.data(), 1) &&
               !memory.translate(memory.context, 0, &gpa, kRead));
-
-    knhv::InitializeSyntheticGuestBacking(*first, 11U);
+    const auto* cleared = reinterpret_cast<const knhv::u8*>(first_pages.get());
+    Check(state, "retiring a session scrubs both its data and its paging pages",
+          std::all_of(cleared, cleared + sizeof(*first_pages),
+                      [](knhv::u8 value) { return value == 0; }) &&
+              other.read(other.context, knhv::kNestedPageSize, &revision,
+                         sizeof(revision)) && revision == 9U);
+    knhv::ResetSyntheticGuestBacking(*first);
+    const bool rebound = knhv::InitializeSyntheticGuestBacking(*first, *first_pages, 11U);
     const auto recycled = knhv::BindSyntheticGuestBacking(*first);
     Check(state, "recycled synthetic storage starts with fresh data",
-          recycled.read && recycled.read(recycled.context, last, &value, 1) &&
+          rebound && recycled.read && recycled.read(recycled.context, last, &value, 1) &&
               value == 0 &&
               recycled.read(recycled.context, knhv::kNestedPageSize, &revision,
                             sizeof(revision)) && revision == 11U);
@@ -77,8 +89,11 @@ void CheckOwnedStorage(TestState& state) {
 
 void CheckOperandFault(TestState& state) {
     auto backing = std::make_unique<knhv::SyntheticGuestBacking>();
+    auto pages = std::make_unique<knhv::SyntheticGuestPages>();
     knhv::GuestLinearTranslation translation{};
-    knhv::InitializeSyntheticGuestBacking(*backing, 1U);
+    const bool initialized = knhv::InitializeSyntheticGuestBacking(*backing, *pages, 1U);
+    Check(state, "the operand checks bind a complete guest page slot", initialized);
+    if (!initialized) return;
     auto result = knhv::WalkSyntheticGuestOperand(
         *backing, knhv::kSyntheticGuestDataBytes, knhv::GuestAccess::Read,
         &translation);
@@ -95,7 +110,7 @@ void CheckOperandFault(TestState& state) {
               result.fault.error_code == 17U && translation.page_size == 0);
 
     // exercise the paging checks with read-only data and private table targets
-    auto& leaf = backing->tables[knhv::kSyntheticPagingLevels - 1U][0];
+    auto& leaf = pages->tables[knhv::kSyntheticPagingLevels - 1U][0];
     leaf &= ~2ULL;
     result = knhv::WalkSyntheticGuestOperand(
         *backing, 0, knhv::GuestAccess::Write, &translation);
@@ -119,7 +134,7 @@ void CheckSplitWrites(TestState& state, knhv::SyntheticGuestBacking& backing,
     const knhv::u32 high_marker = 0x5A5A5A5AU;
     const auto current_vmcs = vcpu.current_vmcs_gpa;
     const auto instruction_error = vcpu.instruction_error;
-    auto& leaf = backing.tables[knhv::kSyntheticPagingLevels - 1U][1];
+    auto& leaf = backing.pages->tables[knhv::kSyntheticPagingLevels - 1U][1];
     const auto writable_leaf = leaf;
     knhv::VmxInstruction instruction = {};
     instruction.version = knhv::kNestedModelVersion;
@@ -189,7 +204,7 @@ void CheckFailureObservation(TestState& state, knhv::SyntheticGuestBacking& back
     instruction.opcode = knhv::VmxOpcode::Vmptrst;
     instruction.destination = knhv::kNestedPageSize - sizeof(knhv::u32);
 
-    auto& leaf = backing.tables[knhv::kSyntheticPagingLevels - 1U][1];
+    auto& leaf = backing.pages->tables[knhv::kSyntheticPagingLevels - 1U][1];
     const auto saved_leaf = leaf;
     leaf = 0;
     auto result = knhv::DispatchSyntheticInstruction(backing, vcpu, instruction, 41U);
@@ -282,14 +297,16 @@ void CheckTargetProbe(TestState& state, knhv::SyntheticGuestBacking& backing,
 
 void CheckLegacyDispatch(TestState& state) {
     auto backing = std::make_unique<knhv::SyntheticGuestBacking>();
+    auto pages = std::make_unique<knhv::SyntheticGuestPages>();
     auto vcpu = std::make_unique<knhv::NestedVcpu>();
     knhv::NestedCapabilities capabilities = {};
     knhv::InitializeNestedCapabilities(&capabilities);
-    knhv::InitializeSyntheticGuestBacking(*backing, capabilities.vmx_revision);
+    const bool initialized = knhv::InitializeSyntheticGuestBacking(
+        *backing, *pages, capabilities.vmx_revision);
     const auto memory = knhv::BindSyntheticGuestBacking(*backing);
     knhv::InitializeNestedVcpu(vcpu.get(), &capabilities, &memory);
     knhv::NestedAdmissionDecision admission = {};
-    const bool admitted = knhv::BuildSyntheticNestedAdmission(1U, &admission) &&
+    const bool admitted = initialized && knhv::BuildSyntheticNestedAdmission(1U, &admission) &&
                           knhv::BindNestedAdmission(vcpu.get(), &admission);
     Check(state, "synthetic backing remains usable under laboratory admission", admitted);
     if (!admitted) return;
@@ -322,7 +339,7 @@ void CheckLegacyDispatch(TestState& state) {
     const knhv::u32 region_low = 2U * knhv::kNestedPageSize;
     const knhv::u32 region_high = 0;
     const knhv::u64 second_page = 3ULL * knhv::kNestedPageSize;
-    backing->tables[knhv::kSyntheticPagingLevels - 1U][1] |=
+    pages->tables[knhv::kSyntheticPagingLevels - 1U][1] |=
         2ULL * knhv::kNestedPageSize;
     Check(state, "synthetic VMPTRLD translates both halves of a split operand",
           memory.write(memory.context, split_operand, &region_low,

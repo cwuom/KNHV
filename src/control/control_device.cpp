@@ -23,6 +23,19 @@ constexpr GUID kNestedDeviceClassGuid = {
     0x4fc7,
     {0xa1, 0x7e, 0x4e, 0x7d, 0x8b, 0x53, 0x0c, 0x92}};
 constexpr ULONG kRemoveLockTag = 0x4B687652U;
+constexpr ULONG kSyntheticGuestPageTag = 0x4756484BU;
+static_assert(kNestedPageSize == PAGE_SIZE);
+static_assert(sizeof(SyntheticGuestPages) % PAGE_SIZE == 0);
+struct SyntheticGuestPagePool {
+    // construction stays in the existing pool allocation
+    static void* operator new(SIZE_T, void* storage) noexcept { return storage; }
+    static void operator delete(void*, void*) noexcept {}
+
+    SyntheticGuestPages slots[kMaxClientSessions];
+};
+static_assert(sizeof(SyntheticGuestPagePool) ==
+              sizeof(SyntheticGuestPages) * kMaxClientSessions);
+
 constexpr u8 kKnownTestProviderGuid[16] = {
     0x4b, 0x4e, 0x48, 0x56, 0x2d, 0x4e, 0x54, 0x53,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01};
@@ -114,12 +127,13 @@ KnHvClientSession* AllocateSession(KnHvDeviceExtension* extension,
     return nullptr;
 }
 
-bool InitializeNestedSession(KnHvClientSession* session) {
-    if (session == nullptr) return false;
+bool InitializeNestedSession(KnHvDeviceExtension& extension, KnHvClientSession* session) {
+    if (session == nullptr || extension.synthetic_guest_pages == nullptr) return false;
+    const auto slot = session - extension.sessions;
     NestedCapabilities capabilities = {};
     InitializeNestedCapabilities(&capabilities);
-    InitializeSyntheticGuestBacking(session->guest_memory,
-                                    capabilities.vmx_revision);
+    if (!InitializeSyntheticGuestBacking(session->guest_memory,
+            extension.synthetic_guest_pages[slot], capabilities.vmx_revision)) return false;
     const NestedMemory memory = BindSyntheticGuestBacking(session->guest_memory);
     InitializeNestedVcpu(&session->nested_vcpu, &capabilities, &memory);
     // this auxiliary device is a laboratory model, never a hardware owner
@@ -133,11 +147,20 @@ bool InitializeNestedSession(KnHvClientSession* session) {
     return true;
 }
 
+void ResetClientSession(KnHvClientSession* session) {
+    ResetSyntheticGuestBacking(session->guest_memory);
+    RtlZeroMemory(session, sizeof(*session));
+}
+
+void ReleaseClientSession(KnHvDeviceExtension& extension, KnHvClientSession* session) {
+    ResetClientSession(session);
+    if (extension.active_sessions != 0) --extension.active_sessions;
+}
+
 void ReleaseAllSessions(KnHvDeviceExtension* extension) {
     if (extension == nullptr) return;
     for (u32 index = 0; index < kMaxClientSessions; ++index) {
-        KnHvClientSession* session = &extension->sessions[index];
-        RtlZeroMemory(session, sizeof(*session));
+        ResetClientSession(&extension->sessions[index]);
     }
     extension->active_sessions = 0;
 }
@@ -148,10 +171,15 @@ void ReleaseSessionsForFile(KnHvDeviceExtension* extension,
     for (u32 index = 0; index < kMaxClientSessions; ++index) {
         KnHvClientSession* session = &extension->sessions[index];
         if (session->active != 0 && session->owner_file == owner_file) {
-            RtlZeroMemory(session, sizeof(*session));
-            if (extension->active_sessions != 0) --extension->active_sessions;
+            ReleaseClientSession(*extension, session);
         }
     }
+}
+
+void FreeSyntheticGuestPages(KnHvDeviceExtension& extension) {
+    auto* pages = extension.synthetic_guest_pages;
+    extension.synthetic_guest_pages = nullptr;
+    if (pages != nullptr) ExFreePoolWithTag(pages, kSyntheticGuestPageTag);
 }
 
 bool IsKnownTestProvider(const HvProviderRegistration& registration) {
@@ -521,22 +549,17 @@ NTSTATUS HandleRegisterClient(KnHvDeviceExtension* extension,
                  kFlagSyntheticSnapshot) != 0;
             FillSession(session, client_id, generation, response.status,
                         response.provider, synthetic_model);
-            if (extension->nested_test_driver != 0 &&
-                response.status == HvStatus::Success) {
-                if (!InitializeNestedSession(session)) {
-                    RtlZeroMemory(session, sizeof(*session));
-                    if (extension->active_sessions != 0) {
-                        --extension->active_sessions;
-                    }
-                    response.status = HvStatus::NestedUnavailable;
-                    response.provider = HvProviderKind::None;
-                }
+            if (extension->nested_test_driver != 0 && response.status == HvStatus::Success &&
+                !InitializeNestedSession(*extension, session)) {
+                ReleaseClientSession(*extension, session);
+                response.status = HvStatus::NestedUnavailable;
+                response.provider = HvProviderKind::None;
+            } else {
+                response.registration_ready = session->status.registration_ready;
+                response.virtualization_ready = session->status.virtualization_ready;
+                response.client_id = client_id;
+                response.generation = generation;
             }
-            response.registration_ready = session->status.registration_ready;
-            response.virtualization_ready =
-                session->status.virtualization_ready;
-            response.client_id = client_id;
-            response.generation = generation;
         }
     }
     KeReleaseSpinLock(&extension->state_lock, old_irql);
@@ -597,8 +620,7 @@ NTSTATUS HandleReleaseSession(KnHvDeviceExtension* extension,
         KeReleaseSpinLock(&extension->state_lock, old_irql);
         return SetIrpResult(irp, STATUS_INVALID_HANDLE, 0);
     }
-    RtlZeroMemory(session, sizeof(*session));
-    if (extension->active_sessions != 0) --extension->active_sessions;
+    ReleaseClientSession(*extension, session);
     KeReleaseSpinLock(&extension->state_lock, old_irql);
     return SetIrpResult(irp, STATUS_SUCCESS, 0);
 }
@@ -747,7 +769,6 @@ extern "C" NTSTATUS KnHvInitializeControlDriver(
     IoInitializeRemoveLock(&extension->remove_lock, kRemoveLockTag, 0, 0);
     extension->device = device;
     extension->nested_test_driver = nested_test_driver ? 1U : 0U;
-    extension->initialized = 1U;
     extension->dos_name = dos_name;
     extension->capabilities =
         // WHP is a user-mode API and is not probed from this kernel image
@@ -757,6 +778,14 @@ extern "C" NTSTATUS KnHvInitializeControlDriver(
     // auxiliary images never collect a physical VMX matrix
     InitializeNestedRuntimeProfile(&extension->nested_runtime);
     if (nested_test_driver != FALSE) {
+        // full-page slots keep guest pages separate from control metadata
+        void* storage = ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(SyntheticGuestPagePool), kSyntheticGuestPageTag);
+        if (storage == nullptr) {
+            IoDeleteDevice(device);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        extension->synthetic_guest_pages = (new (storage) SyntheticGuestPagePool)->slots;
         extension->capabilities.feature_bits |=
             kCapEpt | kCapVpid | kCapNestedVmx | kCapVirtualTlbFlush;
         extension->capabilities.status_flags |=
@@ -776,12 +805,19 @@ extern "C" NTSTATUS KnHvInitializeControlDriver(
     driver_object->DriverUnload = KnHvUnloadControlDriver;
     status = IoCreateSymbolicLink(&dos_name, &device_name);
     if (!NT_SUCCESS(status)) {
+        FreeSyntheticGuestPages(*extension);
         IoDeleteDevice(device);
         return status;
     }
+    extension->initialized = 1U;
     device->Flags &= ~DO_DEVICE_INITIALIZING;
     KNHV_PASSIVE_PRINT("[KNHV] control device ready: nested=%u\n",
                        nested_test_driver != FALSE ? 1U : 0U);
+    if (nested_test_driver != FALSE) {
+        constexpr u32 pages_per_slot = sizeof(SyntheticGuestPages) / PAGE_SIZE;
+        KNHV_PASSIVE_PRINT("[KNHV] isolated guest backing: slots=%u pages_per_slot=%u\n",
+                           kMaxClientSessions, pages_per_slot);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -794,11 +830,11 @@ extern "C" void KnHvUnloadControlDriver(PDRIVER_OBJECT driver_object) {
     if (extension != nullptr) {
         const NTSTATUS lock_status =
             IoAcquireRemoveLock(&extension->remove_lock, driver_object);
-        if (NT_SUCCESS(lock_status)) {
-            IoReleaseRemoveLockAndWait(&extension->remove_lock, driver_object);
-        }
+        if (!NT_SUCCESS(lock_status)) return;
+        IoReleaseRemoveLockAndWait(&extension->remove_lock, driver_object);
         extension->initialized = 0;
         ReleaseAllSessions(extension);
+        FreeSyntheticGuestPages(*extension);
     }
     if (extension != nullptr && extension->dos_name.Buffer != nullptr) {
         IoDeleteSymbolicLink(&extension->dos_name);

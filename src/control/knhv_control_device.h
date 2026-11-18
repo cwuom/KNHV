@@ -37,6 +37,7 @@ struct KnHvDeviceExtension {
     u32 reserved2;
     HvCapabilitySnapshot capabilities;
     NestedRuntimeProfile nested_runtime;
+    SyntheticGuestPages* synthetic_guest_pages;
     KnHvClientSession sessions[kMaxClientSessions];
 };
 

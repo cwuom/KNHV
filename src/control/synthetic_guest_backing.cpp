@@ -42,42 +42,43 @@ void RecordOperandFailure(SyntheticGuestBacking& backing,
 }
 
 bool ReadTableEntry(void* context, u64 physical, void* destination, u32 length) {
-    const auto& backing = *static_cast<SyntheticGuestBacking*>(context);
-    if (destination == nullptr || physical < kTableStart ||
+    const auto* backing = static_cast<const SyntheticGuestBacking*>(context);
+    if (backing == nullptr || backing->pages == nullptr ||
+        destination == nullptr || physical < kTableStart ||
         (physical % sizeof(u64)) != 0 || length != sizeof(u64)) {
         return false;
     }
     const u64 offset = physical - kTableStart;
-    if (offset >= sizeof(backing.tables)) return false;
+    if (offset >= sizeof(backing->pages->tables)) return false;
     const u64 table = offset / kNestedPageSize;
     const u64 index = (offset % kNestedPageSize) / sizeof(u64);
-    memcpy(destination, &backing.tables[table][index], length);
+    memcpy(destination, &backing->pages->tables[table][index], length);
     return true;
 }
 
 bool ReadData(void* context, u64 physical, void* destination, u32 length) {
     auto* backing = static_cast<SyntheticGuestBacking*>(context);
     if (backing == nullptr) return false;
-    if (!backing->initialized || destination == nullptr ||
+    if (backing->pages == nullptr || destination == nullptr ||
         !IsDataRange(physical, length)) {
         RecordOperandFailure(*backing, SyntheticFailureStage::PhysicalAccess,
                              NestedMemoryAccess::Read, physical, kBackingFailure);
         return false;
     }
-    memcpy(destination, backing->data + physical, length);
+    memcpy(destination, backing->pages->data + physical, length);
     return true;
 }
 
 bool WriteData(void* context, u64 physical, const void* source, u32 length) {
     auto* backing = static_cast<SyntheticGuestBacking*>(context);
     if (backing == nullptr) return false;
-    if (!backing->initialized || source == nullptr ||
+    if (backing->pages == nullptr || source == nullptr ||
         !IsDataRange(physical, length)) {
         RecordOperandFailure(*backing, SyntheticFailureStage::PhysicalAccess,
                              NestedMemoryAccess::Write, physical, kBackingFailure);
         return false;
     }
-    memcpy(backing->data + physical, source, length);
+    memcpy(backing->pages->data + physical, source, length);
     return true;
 }
 
@@ -109,33 +110,38 @@ bool TranslateOperand(void* context, u64 linear, u64* physical, u32 access) {
 
 }  // namespace
 
-void InitializeSyntheticGuestBacking(SyntheticGuestBacking& backing,
-                                     u32 revision) {
-    backing.initialized = false;
-    backing.observing_instruction = false;
-    backing.last_instruction_failure = {};
-    memset(backing.data, 0, sizeof(backing.data));
-    memset(backing.tables, 0, sizeof(backing.tables));
+bool InitializeSyntheticGuestBacking(SyntheticGuestBacking& backing,
+                                     SyntheticGuestPages& pages, u32 revision) {
+    if (backing.pages != nullptr) return false;
+    backing = {};
+    memset(&pages, 0, sizeof(pages));
     for (u32 level = 1; level < kSyntheticPagingLevels; ++level) {
         const u64 table_address = kTableStart + level * kNestedPageSize;
-        backing.tables[level - 1U][0] = table_address | kPresentWritable;
+        pages.tables[level - 1U][0] = table_address | kPresentWritable;
     }
     for (u32 page = 0; page < kDataPages; ++page) {
-        backing.tables[kSyntheticPagingLevels - 1U][page] =
+        pages.tables[kSyntheticPagingLevels - 1U][page] =
             (static_cast<u64>(page) * kNestedPageSize) |
             kPresentWritable | kNoExecute;
     }
     // the laboratory IOCTL probe uses the existing operand and region layout
-    memcpy(backing.data, &kVmxonRegion, sizeof(kVmxonRegion));
-    memcpy(backing.data + sizeof(kVmxonRegion), &kVmcsRegion,
+    memcpy(pages.data, &kVmxonRegion, sizeof(kVmxonRegion));
+    memcpy(pages.data + sizeof(kVmxonRegion), &kVmcsRegion,
            sizeof(kVmcsRegion));
-    memcpy(backing.data + kVmxonRegion, &revision, sizeof(revision));
-    memcpy(backing.data + kVmcsRegion, &revision, sizeof(revision));
-    backing.initialized = true;
+    memcpy(pages.data + kVmxonRegion, &revision, sizeof(revision));
+    memcpy(pages.data + kVmcsRegion, &revision, sizeof(revision));
+    backing.pages = &pages;
+    return true;
+}
+
+void ResetSyntheticGuestBacking(SyntheticGuestBacking& backing) {
+    auto* pages = backing.pages;
+    backing = {};
+    if (pages != nullptr) memset(pages, 0, sizeof(*pages));
 }
 
 NestedMemory BindSyntheticGuestBacking(SyntheticGuestBacking& backing) {
-    if (!backing.initialized) return {};
+    if (backing.pages == nullptr) return {};
     return {&backing, TranslateOperand, ReadData, WriteData};
 }
 
@@ -155,7 +161,7 @@ NestedResult DispatchSyntheticInstruction(SyntheticGuestBacking& backing,
 GuestMemoryResult WalkSyntheticGuestOperand(
     SyntheticGuestBacking& backing, u64 linear, GuestAccess access,
     GuestLinearTranslation* translation) {
-    if (!backing.initialized) return BackingFailure(translation);
+    if (backing.pages == nullptr) return BackingFailure(translation);
     GuestAddressSpace space = {};
     space.cr0 = kCr0PagingWriteProtect;
     space.cr3 = kTableStart;

@@ -2,6 +2,8 @@
 
 #include "knhv_guest_memory.h"
 
+#include <cstddef>
+
 namespace knhv {
 
 constexpr u32 kSyntheticGuestDataBytes = 64U * 1024U;
@@ -18,17 +20,25 @@ struct SyntheticOperandFailure {
     NestedMemoryAccess access;
 };
 
-// the session owns this storage and serializes all use and revocation
-struct SyntheticGuestBacking {
+// the allocator gives each session an integral number of complete pages
+struct SyntheticGuestPages {
     u8 data[kSyntheticGuestDataBytes];
     u64 tables[kSyntheticPagingLevels][kSyntheticEntriesPerTable];
+};
+static_assert(offsetof(SyntheticGuestPages, tables) == kSyntheticGuestDataBytes);
+static_assert(sizeof(SyntheticGuestPages) ==
+              kSyntheticGuestDataBytes + kSyntheticPagingLevels * kNestedPageSize);
+
+// the session lock serializes every use and revocation of this binding
+struct SyntheticGuestBacking {
+    SyntheticGuestPages* pages;
     SyntheticOperandFailure last_instruction_failure;
-    bool initialized;
     bool observing_instruction;
 };
 
-void InitializeSyntheticGuestBacking(SyntheticGuestBacking& backing,
-                                     u32 revision);
+bool InitializeSyntheticGuestBacking(SyntheticGuestBacking& backing,
+                                     SyntheticGuestPages& pages, u32 revision);
+void ResetSyntheticGuestBacking(SyntheticGuestBacking& backing);
 NestedMemory BindSyntheticGuestBacking(SyntheticGuestBacking& backing);
 // the caller must serialize dispatch with all uses of the session backing
 NestedResult DispatchSyntheticInstruction(SyntheticGuestBacking& backing,

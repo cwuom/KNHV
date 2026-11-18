@@ -156,6 +156,32 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
     Check(state, "isolated nested session binds its own paging backing",
           Contains(control, "BindSyntheticGuestBacking(") &&
               !Contains(control, "*guest_physical = linear;"));
+    Check(state, "isolated backing is allocated in complete pages before device publication",
+          ContainsInOrder(control,
+              {"NTSTATUS KnHvInitializeControlDriver", "if (nested_test_driver != FALSE)",
+               "ExAllocatePool2(", "POOL_FLAG_NON_PAGED",
+               "sizeof(SyntheticGuestPagePool)", "STATUS_INSUFFICIENT_RESOURCES",
+               "SyntheticGuestPagePool)->slots",
+               "IoCreateSymbolicLink", "FreeSyntheticGuestPages(*extension)",
+               "IoDeleteDevice(device)", "~DO_DEVICE_INITIALIZING"}) &&
+          ContainsInOrder(control,
+              {"bool InitializeNestedSession", "session - extension.sessions",
+               "InitializeSyntheticGuestBacking(session->guest_memory",
+               "extension.synthetic_guest_pages[slot]", "BindSyntheticGuestBacking"}));
+    Check(state, "isolated backing is reset at session retirement before freeing its pool",
+          ContainsInOrder(control,
+              {"void ResetClientSession", "ResetSyntheticGuestBacking(session->guest_memory)",
+               "RtlZeroMemory(session, sizeof(*session))"}) &&
+          ContainsInOrder(control,
+              {"void KnHvUnloadControlDriver", "IoReleaseRemoveLockAndWait",
+               "ReleaseAllSessions(extension)", "FreeSyntheticGuestPages(*extension)",
+               "IoDeleteDevice(device)"}));
+    Check(state, "failed isolated registration returns the slot without publishing its key",
+          ContainsInOrder(control,
+              {"NTSTATUS HandleRegisterClient", "HvRegisterClientOut response = {}",
+               "!InitializeNestedSession(*extension, session)", "ReleaseClientSession(",
+               "response.status = HvStatus::NestedUnavailable", "} else {",
+               "response.client_id = client_id", "response.generation = generation"}));
     Check(state, "isolated IOCTL observes operand failures inside its session lock",
           ContainsInOrder(control,
               {"const VmxInstruction instruction = input->instruction;",
