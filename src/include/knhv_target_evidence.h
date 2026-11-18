@@ -117,8 +117,10 @@ struct TargetEvidenceGateRequest {
     u32 version;
     u32 profile;
     u32 minimum_stage;
+    // these checks are added to the profile and stage requirements
     u32 required_flags;
     u32 reserved;
+    // a non-synthetic release pass requires an independently selected generation
     u64 expected_generation;
 };
 

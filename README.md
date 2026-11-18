@@ -582,9 +582,11 @@ for future hardware collection and release gates. It binds the chosen profile,
 stage, owner state, CPU coverage, artifact and PDB hashes, generation, signature
 state, time/telemetry status, recovery readiness, and device or performance proof.
 A gate accepts a manifest only when its requested profile, stage, generation,
-verdict, and required evidence flags all match. The current model validates
-supplied evidence only; it does not collect privileged state or claim that a
-Native L0 hardware validation has completed.
+verdict, and required evidence flags all match. Caller-supplied flags add to
+the profile and stage requirements. A non-synthetic release pass requires
+`--expected-generation` from an independent capture record. The current model
+validates supplied evidence only; it does not collect privileged state or claim
+that a Native L0 hardware validation has completed.
 
 The manifest writer is the host-only boundary that turns an already collected
 snapshot into the fixed manifest. It checks the snapshot's version, profile,

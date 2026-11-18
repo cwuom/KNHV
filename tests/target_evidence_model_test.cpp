@@ -191,6 +191,75 @@ void CheckFallbackProfiles(TestState& state) {
     }
 }
 
+void CheckAdditionalGateRequirements(TestState& state) {
+    auto manifest = MakeManifest(knhv::TargetEvidenceProfile::WhpManaged);
+    auto request = MakeRequest(knhv::TargetEvidenceProfile::WhpManaged);
+    knhv::TargetEvidenceGateResult result{};
+    request.required_flags = knhv::kTargetEvidenceFlagKdConnected;
+    Check(state, "a release caller can require extra debugger evidence",
+          knhv::EvaluateTargetEvidenceGate(&manifest, &request, &result) &&
+              result.status == knhv::HvStatus::CapabilityMismatch &&
+              result.missing_flags == knhv::kTargetEvidenceFlagKdConnected);
+
+    manifest.flags &= ~knhv::kTargetEvidenceFlagSignatureVerified;
+    Check(state, "the release gate reports missing mandatory and extra evidence together",
+          knhv::EvaluateTargetEvidenceGate(&manifest, &request, &result) &&
+              result.status == knhv::HvStatus::CapabilityMismatch &&
+              result.missing_flags == (knhv::kTargetEvidenceFlagSignatureVerified |
+                                       knhv::kTargetEvidenceFlagKdConnected));
+
+    manifest.flags |= knhv::kTargetEvidenceFlagKdConnected;
+    Check(state, "extra evidence cannot replace the mandatory release signature",
+          knhv::EvaluateTargetEvidenceGate(&manifest, &request, &result) &&
+              result.status == knhv::HvStatus::CapabilityMismatch &&
+              result.reason == static_cast<knhv::u32>(
+                  knhv::TargetEvidenceReason::SignatureUnverified) &&
+              result.missing_flags == knhv::kTargetEvidenceFlagSignatureVerified);
+
+    manifest.flags |= knhv::kTargetEvidenceFlagSignatureVerified;
+    Check(state, "the release gate accepts the mandatory and extra evidence together",
+          knhv::EvaluateTargetEvidenceGate(&manifest, &request, &result) &&
+              result.status == knhv::HvStatus::Success);
+}
+
+void CheckReleaseGenerationBinding(TestState& state) {
+    using Profile = knhv::TargetEvidenceProfile;
+    using Stage = knhv::TargetEvidenceStage;
+    knhv::TargetEvidenceGateResult result{};
+    for (const auto profile : {Profile::NativeIntelL0, Profile::WhpManaged,
+                               Profile::ExternalL0}) {
+        const auto manifest = MakeManifest(profile);
+        auto request = MakeRequest(profile);
+        request.expected_generation = 0U;
+        Check(state, "a non-synthetic release requires an expected generation",
+              knhv::EvaluateTargetEvidenceGate(&manifest, &request, &result) &&
+                  result.status == knhv::HvStatus::BootHandoffFailed &&
+                  result.reason == static_cast<knhv::u32>(
+                      knhv::TargetEvidenceReason::GenerationMismatch) &&
+                  result.generation == manifest.generation);
+
+        request.expected_generation = manifest.generation;
+        Check(state, "a complete release accepts the matching expected generation",
+              knhv::EvaluateTargetEvidenceGate(&manifest, &request, &result) &&
+                  result.status == knhv::HvStatus::Success);
+    }
+
+    const auto capability = MakeManifest(Profile::NativeIntelL0, Stage::Capability);
+    auto request = MakeRequest(Profile::NativeIntelL0, Stage::Capability);
+    request.expected_generation = 0U;
+    Check(state, "a capability gate can still inspect an unpinned generation",
+          knhv::EvaluateTargetEvidenceGate(&capability, &request, &result) &&
+              result.status == knhv::HvStatus::Success);
+
+    const auto incomplete = MakeManifest(Profile::NativeIntelL0, Stage::Release,
+        knhv::TargetEvidenceVerdict::NotComparable);
+    request.minimum_stage = static_cast<knhv::u32>(Stage::Release);
+    Check(state, "a release retains its recorded failure when generation was omitted",
+          knhv::EvaluateTargetEvidenceGate(&incomplete, &request, &result) &&
+              result.reason == static_cast<knhv::u32>(
+                  knhv::TargetEvidenceReason::PerformanceNotComparable));
+}
+
 void CheckMalformedInputs(TestState& state) {
     auto manifest = MakeManifest();
     auto request = MakeRequest();
@@ -228,6 +297,8 @@ void RunTargetEvidenceModelContract(TestState& state) {
     CheckManifestValidation(state);
     CheckGateDecisions(state);
     CheckFallbackProfiles(state);
+    CheckAdditionalGateRequirements(state);
+    CheckReleaseGenerationBinding(state);
     CheckMalformedInputs(state);
 }
 

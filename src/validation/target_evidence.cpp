@@ -354,6 +354,8 @@ bool EvaluateTargetEvidenceGate(const TargetEvidenceManifest* manifest,
         static_cast<TargetEvidenceStage>(manifest->stage);
     const auto manifest_verdict =
         static_cast<TargetEvidenceVerdict>(manifest->verdict);
+    const auto minimum_stage =
+        static_cast<TargetEvidenceStage>(request->minimum_stage);
     result->observed_flags = manifest->flags;
     result->generation = manifest->generation;
     if (manifest_profile != requested_profile) {
@@ -362,15 +364,19 @@ bool EvaluateTargetEvidenceGate(const TargetEvidenceManifest* manifest,
                   manifest->generation);
         return true;
     }
-    if (manifest_stage <
-        static_cast<TargetEvidenceStage>(request->minimum_stage)) {
+    if (manifest_stage < minimum_stage) {
         SetResult(result, HvStatus::CapabilityMismatch,
                   TargetEvidenceReason::StageIncomplete, 0U, manifest->flags,
                   manifest->generation);
         return true;
     }
-    if (request->expected_generation != 0U &&
-        request->expected_generation != manifest->generation) {
+    const bool release_generation_missing = request->expected_generation == 0U &&
+        minimum_stage == TargetEvidenceStage::Release &&
+        requested_profile != TargetEvidenceProfile::SyntheticLab &&
+        manifest_verdict == TargetEvidenceVerdict::Pass;
+    if (release_generation_missing ||
+        (request->expected_generation != 0U &&
+         request->expected_generation != manifest->generation)) {
         SetResult(result, HvStatus::BootHandoffFailed,
                   TargetEvidenceReason::GenerationMismatch, 0U,
                   manifest->flags, manifest->generation);
@@ -387,11 +393,8 @@ bool EvaluateTargetEvidenceGate(const TargetEvidenceManifest* manifest,
     }
 
     const u32 required_flags =
-        request->required_flags != 0U
-            ? request->required_flags
-            : RequiredTargetEvidenceFlags(requested_profile,
-                                           static_cast<TargetEvidenceStage>(
-                                               request->minimum_stage));
+        RequiredTargetEvidenceFlags(requested_profile, minimum_stage) |
+        request->required_flags;
     const u32 missing_flags = required_flags & ~manifest->flags;
     if (missing_flags != 0U) {
         SetResult(result, HvStatus::CapabilityMismatch,

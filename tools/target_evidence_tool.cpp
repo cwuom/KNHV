@@ -77,6 +77,7 @@ void PrintUsage() {
            " synthetic-lab\n"
         << "  stages: inventory, preflight, capability, boot, nested,"
            " device, performance, reliability, release\n"
+        << "  non-synthetic release gates require --expected-generation\n"
         << "  emit-synthetic creates laboratory evidence only; it never"
            " asserts hardware ownership\n"
         << "  snapshot commands only encode or verify supplied evidence; they"
