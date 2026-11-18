@@ -95,14 +95,21 @@ bool VmxProbeRoundTrip::Begin(const VmxProbeRoundRequest& request,
     const auto& identity = request.identity;
     if (phase_ != Phase::Empty || request.launch_sequence == 0 ||
         request.launch_sequence == ~u64{0} || identity.generation == 0 ||
+        request.start_tsc >= request.deadline_tsc ||
         identity.session.client_id == 0 || identity.session.generation == 0 ||
         identity.session.reserved != 0 || identity.logical_index >= kVmxCapabilityMaxProcessors ||
         !VerifyVmxProbePreparedPayload(request.ticket, code, result)) return false;
 
     request_ = request;
+    last_observed_tsc_ = request.start_tsc;
     result_ = &result;
     phase_ = Phase::Launch;
     return true;
+}
+
+void VmxProbeRoundTrip::Abort() noexcept {
+    phase_ = Phase::Terminal;
+    result_ = nullptr;
 }
 
 VmxProbeRoundDecision VmxProbeRoundTrip::Observe(const VmxProbeRoundExit& observation) {
@@ -110,13 +117,14 @@ VmxProbeRoundDecision VmxProbeRoundTrip::Observe(const VmxProbeRoundExit& observ
     const bool resuming = phase_ == Phase::Resume;
     const auto* result = result_;
     // any unexpected observation consumes the active trial and leaves no continuation
-    phase_ = Phase::Terminal;
-    result_ = nullptr;
+    Abort();
 
     const u64 entry_sequence = request_.launch_sequence + (resuming ? 1U : 0U);
     const u64 entry_rip = kVmxProbeCodeGpa + (resuming ? kRoundBytes : 0U);
     const auto entry = resuming ? VmxProbeRoundEntry::Resume : VmxProbeRoundEntry::Launch;
     if (result == nullptr || !MatchesProbeIdentity(observation.identity, request_.identity) ||
+        observation.observed_tsc < last_observed_tsc_ ||
+        observation.observed_tsc >= request_.deadline_tsc ||
         observation.entry != entry || observation.entry_sequence != entry_sequence ||
         observation.entry_rip != entry_rip || observation.guest_rip != entry_rip + kStoreBytes ||
         observation.raw_reason != static_cast<u32>(ExitReason::Cpuid) ||
@@ -124,6 +132,7 @@ VmxProbeRoundDecision VmxProbeRoundTrip::Observe(const VmxProbeRoundExit& observ
         !MatchesResultPage(*result, request_.ticket, resuming ? ~request_.ticket : 0U)) return {};
 
     if (resuming) return {VmxProbeRoundAction::Complete, 0};
+    last_observed_tsc_ = observation.observed_tsc;
     result_ = result;
     phase_ = Phase::Resume;
     return {VmxProbeRoundAction::Resume, entry_rip + kRoundBytes};

@@ -23,6 +23,9 @@ struct VmxProbeRoundRequest {
     VmxProbeEptIdentity identity;
     u64 launch_sequence;
     u32 ticket;
+    // one physical TSC window covers both entries of the trial
+    u64 start_tsc;
+    u64 deadline_tsc;
 };
 
 struct VmxProbeRoundExit {
@@ -33,6 +36,8 @@ struct VmxProbeRoundExit {
     VmxProbeRoundEntry entry;
     u32 raw_reason;
     u32 instruction_bytes;
+    // the owner samples physical TSC on the same CPU after the guest stops
+    u64 observed_tsc;
 };
 
 struct VmxProbeRoundDecision {
@@ -40,9 +45,8 @@ struct VmxProbeRoundDecision {
     u64 next_rip;
 };
 
-// a single owner serializes observations and retains the private pages
-// through terminal exit and recovery. Successful validation does not attest
-// to the source of the supplied observations
+// one owner serializes Begin, Observe and Abort and keeps the pages through
+// hardware exit and recovery. The caller supplies trusted observations
 class VmxProbeRoundTrip {
 public:
     VmxProbeRoundTrip() = default;
@@ -53,10 +57,15 @@ public:
                const VmxProbePayloadPage& result);
     VmxProbeRoundDecision Observe(const VmxProbeRoundExit& observation);
 
+    // retire this instance even without an exit observation
+    // the owner still retains the pages until hardware recovery completes
+    void Abort() noexcept;
+
 private:
     enum class Phase : u32 { Empty, Launch, Resume, Terminal };
     Phase phase_ = Phase::Empty;
     VmxProbeRoundRequest request_ = {};
+    u64 last_observed_tsc_ = 0;
     const VmxProbePayloadPage* result_ = nullptr;
 };
 

@@ -15,7 +15,7 @@ using namespace knhv;
 constexpr ULONG kProbeReadbackTag = 0x5250454BU;
 constexpr u32 kResidentPageCount = kVmxProbeGuestPageCount + kVmxProbeEptTableCount;
 constexpr VmxProbeEptIdentity kSelfCheckIdentity{{1, 1, 0}, 1, 0};
-constexpr VmxProbeRoundRequest kSelfCheckPayloadRequest{kSelfCheckIdentity, 1, 1};
+constexpr VmxProbeRoundRequest kSelfCheckPayloadRequest{kSelfCheckIdentity, 1, 1, 0, 1};
 constexpr auto kCodePageIndex = kVmxProbeCodeGpa / kEptPageSize - 1U;
 constexpr auto kResultPageIndex = kVmxProbeResultGpa / kEptPageSize - 1U;
 

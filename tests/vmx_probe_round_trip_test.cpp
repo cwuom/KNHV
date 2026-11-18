@@ -2,6 +2,7 @@
 
 #include "knhv_vmx_probe_payload.h"
 
+#include <memory>
 #include <string.h>
 
 namespace knhv_tests {
@@ -9,11 +10,11 @@ namespace {
 
 using namespace knhv;
 
-constexpr VmxProbeRoundRequest kRun{{{123, 5, 0}, 91, 2}, 17, 0xA123B456U};
+constexpr VmxProbeRoundRequest kRun{{{123, 5, 0}, 91, 2}, 17, 0xA123B456U, 100, 200};
 constexpr VmxProbeRoundExit kLaunchExit{
-    kRun.identity, 17, 0x1000, 0x100A, VmxProbeRoundEntry::Launch, 10, 2};
+    kRun.identity, 17, 0x1000, 0x100A, VmxProbeRoundEntry::Launch, 10, 2, 130};
 constexpr VmxProbeRoundExit kResumeExit{
-    kRun.identity, 18, 0x100C, 0x1016, VmxProbeRoundEntry::Resume, 10, 2};
+    kRun.identity, 18, 0x100C, 0x1016, VmxProbeRoundEntry::Resume, 10, 2, 160};
 
 struct ProbeRun {
     VmxProbePayloadPage code = {};
@@ -68,6 +69,10 @@ void CheckBeginRejections(TestState& state) {
     request.identity.session.generation = 0;
     Check(state, "the round trip requires a valid session generation",
           !run.trip.Begin(request, run.code, run.result));
+    request = kRun;
+    request.deadline_tsc = request.start_tsc;
+    Check(state, "an empty probe time window cannot start a round trip",
+          !run.trip.Begin(request, run.code, run.result));
 }
 
 void CheckLaunchRejections(TestState& state) {
@@ -104,6 +109,13 @@ void CheckLaunchRejections(TestState& state) {
               rejects(kLaunchExit, kRun.ticket, ~kRun.ticket));
     Check(state, "the second observation cannot substitute for the first",
           rejects(kResumeExit, kRun.ticket, ~kRun.ticket));
+    bad = kLaunchExit;
+    bad.observed_tsc = kRun.deadline_tsc;
+    Check(state, "a first exit at the deadline cannot authorize probe resume",
+          rejects(bad, kRun.ticket, 0));
+    bad.observed_tsc = kRun.start_tsc - 1U;
+    Check(state, "an exit observation before the trial started is rejected",
+          rejects(bad, kRun.ticket, 0));
 }
 
 void CheckResumeRejections(TestState& state) {
@@ -131,6 +143,40 @@ void CheckResumeRejections(TestState& state) {
           rejects(kResumeExit, 0, ~kRun.ticket) && rejects(kResumeExit, kRun.ticket, 0));
     Check(state, "replaying the launch cannot authorize another continuation",
           rejects(kLaunchExit, kRun.ticket, 0));
+    bad = kResumeExit;
+    bad.observed_tsc = kRun.deadline_tsc + 1U;
+    Check(state, "a late resumed exit cannot complete within a new time window",
+          rejects(bad, kRun.ticket, ~kRun.ticket));
+    bad.observed_tsc = kLaunchExit.observed_tsc - 1U;
+    Check(state, "a resumed exit timestamp must not precede the first exit observation",
+          rejects(bad, kRun.ticket, ~kRun.ticket));
+}
+
+void CheckRoundTripAbort(TestState& state) {
+    auto run = std::make_unique<ProbeRun>();
+    run->trip.Abort();
+    Check(state, "cancelling a scheduled probe consumes its unstarted instance",
+          run->Prepare() && !run->trip.Begin(kRun, run->code, run->result));
+
+    run = std::make_unique<ProbeRun>();
+    const bool launch_armed = run->Prepare() && run->trip.Begin(kRun, run->code, run->result);
+    run->trip.Abort();
+    run->trip.Abort();
+    run->WriteSlots(kRun.ticket, 0);
+    Check(state, "aborting before the first exit rejects a matching delayed observation",
+          launch_armed && Rejected(run->trip.Observe(kLaunchExit)));
+    Check(state, "aborting a launch prevents rearming its retired instance",
+          run->Prepare() && !run->trip.Begin(kRun, run->code, run->result));
+
+    run = std::make_unique<ProbeRun>();
+    const bool resume_armed = run->Prepare() && run->trip.Begin(kRun, run->code, run->result);
+    run->WriteSlots(kRun.ticket, 0);
+    const auto launch_exit = run->trip.Observe(kLaunchExit);
+    run->trip.Abort();
+    run->WriteSlots(kRun.ticket, ~kRun.ticket);
+    Check(state, "aborting between entries rejects a matching delayed resume observation",
+          resume_armed && launch_exit.action == VmxProbeRoundAction::Resume &&
+              Rejected(run->trip.Observe(kResumeExit)));
 }
 
 }  // namespace
@@ -140,6 +186,7 @@ void RunVmxProbeRoundTripContract(TestState& state) {
     CheckBeginRejections(state);
     CheckLaunchRejections(state);
     CheckResumeRejections(state);
+    CheckRoundTripAbort(state);
 }
 
 }  // namespace knhv_tests
