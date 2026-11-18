@@ -83,7 +83,8 @@ EntryValidationStatus EvaluateEntryState(const NestedVcpu* vcpu,
     if (!CheckStateFields(vcpu, true)) return EntryValidationStatus::InvalidHost;
     u64 rflags = 0;
     if (!CheckStateFields(vcpu, false) ||
-        !Field(vcpu, kVmcsFieldGuestRflags, &rflags) || (rflags & 2ULL) == 0) {
+        !Field(vcpu, kVmcsFieldGuestRflags, &rflags) ||
+        !IsVmcsGuestRflagsEncodingValid(rflags)) {
         return EntryValidationStatus::InvalidGuest;
     }
     return EntryValidationStatus::Valid;

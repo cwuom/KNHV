@@ -19,6 +19,13 @@ constexpr u64 kRflagsCarry = 1ULL;
 constexpr u64 kRflagsZero = 1ULL << 6;
 constexpr u64 kVmxStatusFlags = 0x8D5ULL;
 
+constexpr bool IsVmcsGuestRflagsEncodingValid(u64 rflags) {
+    // the guest RFLAGS field requires bit 1 and clears the reserved bits
+    constexpr u64 defined_bits = 0x3F7FD7ULL;
+    constexpr u64 required_one = 1ULL << 1U;
+    return (rflags & ~defined_bits) == 0 && (rflags & required_one) != 0;
+}
+
 constexpr u64 MergeVmxStatusFlags(u64 previous, u64 completion) {
     return (previous & ~kVmxStatusFlags) |
            (completion & (kRflagsCarry | kRflagsZero));

@@ -392,6 +392,12 @@ void CheckVmcs02ImagePolicy(TestState& state) {
     image.guest_rflags = 0;
     Check(state, "VMCS02 validator rejects a cleared required guest RFLAGS bit",
           !knhv::IsVmcs02ImageValid(&image, &capabilities, &policy));
+    image.guest_rflags = 2ULL | (1ULL << 63U);
+    auto bad_guest = vmcs12;
+    bad_guest.guest_rflags = image.guest_rflags;
+    Check(state, "VMCS02 preparation and validation reject reserved guest RFLAGS bits",
+          !knhv::IsVmcs02ImageValid(&image, &capabilities, &policy) &&
+              !knhv::IsVmcs12ModelValid(&bad_guest, &capabilities));
 }
 
 }  // namespace

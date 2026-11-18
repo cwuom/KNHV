@@ -98,6 +98,7 @@ struct Vmcs12ExitFields {
 };
 
 void StoreVmcs12ExitFields(NestedVmcs12& vmcs, const Vmcs12ExitFields& fields);
+bool StoreVmcs12GuestExecutionState(NestedVmcs12& vmcs, u64 rip, u64 rsp, u64 rflags);
 bool WriteNestedVmcsFieldRaw(NestedVcpu* vcpu, u32 encoding, u64 value);
 
 }  // namespace nested_internal

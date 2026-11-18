@@ -186,6 +186,14 @@ void CheckErrorCodeVectors(TestState& state) {
           knhv::IsNestedExitPacketV2Valid(&packet, 52, 48));
 }
 
+void CheckGuestExecutionStateFlag(TestState& state) {
+    const auto record = MakeRecord(knhv::ExitReason::EptViolation, 4);
+    knhv::NestedExitPacketV2 packet = {};
+    Check(state, "partial exit records cannot advertise a complete V2 guest snapshot",
+          !knhv::InitializeNestedExitPacketV2(&record, 3, 2, 0x21, 0x22,
+              knhv::kNestedExitPacketFlagHasGuestExecutionState, &packet));
+}
+
 }  // namespace
 
 void RunNestedExitPacketContract(TestState& state) {
@@ -194,6 +202,7 @@ void RunNestedExitPacketContract(TestState& state) {
     CheckOptionalFields(state);
     CheckEventEncoding(state);
     CheckErrorCodeVectors(state);
+    CheckGuestExecutionStateFlag(state);
 }
 
 }  // namespace knhv_tests

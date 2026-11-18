@@ -189,7 +189,14 @@ void CheckReflectedInstructionInformation(TestState& state) {
     auto packet = MakePacket(prepared, knhv::ExitReason::Vmwrite);
     packet.instruction_length = 3U;
     packet.vmx_instruction_info = (1U << 10U) | (2U << 3U) | (3U << 28U);
+    packet.flags = knhv::kNestedExitPacketFlagHasGuestExecutionState;
+    packet.guest_rip = 0x1230;
     const auto policy = ReflectionPolicy(prepared);
+    auto invalid_flags = packet;
+    invalid_flags.guest_rflags |= 1ULL << 63U;
+    Check(state, "invalid snapshot flags leave the tracker sequence reusable",
+          running && tracker.Record(invalid_flags, policy, kSequence) ==
+              NestedExecutionStatus::InvalidParameter && tracker.PendingPacket() == nullptr);
     auto foreign_address = packet;
     foreign_address.flags = knhv::kNestedExitPacketFlagHasGuestPhysical;
     foreign_address.guest_physical = 0x5000;
@@ -209,6 +216,8 @@ void CheckReflectedInstructionInformation(TestState& state) {
                   NestedExecutionStatus::Success &&
               Readback(fixture, knhv::kVmcsFieldVmExitInstructionInfo, packet.vmx_instruction_info) &&
               Readback(fixture, knhv::kVmcsFieldVmExitInstructionLength, packet.instruction_length));
+    Check(state, "reflection preserves the VM-exit RIP without advancing by instruction length",
+          Readback(fixture, knhv::kVmcsFieldGuestRip, packet.guest_rip));
 }
 
 void CheckReflectedStringIoAddress(TestState& state) {
@@ -291,6 +300,10 @@ void CheckDeviceExitLifecycle(TestState& state) {
           response.status == NestedExecutionStatus::Success && last_sequence == 2 &&
               response.last_sequence == 2 && fixture.cpu.l2_running == 0 &&
               Readback(fixture, knhv::kVmcsFieldGuestPhysicalAddress, 0x5000));
+    Check(state, "old V2 requests preserve the guest state when the snapshot flag is absent",
+          Readback(fixture, knhv::kVmcsFieldGuestRip, 0x1000) &&
+              Readback(fixture, knhv::kVmcsFieldGuestRsp, 0x2000) &&
+              Readback(fixture, knhv::kVmcsFieldGuestRflags, 2));
 
     const bool resumed = fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::EnterL2;
     request.sequence = 3;
@@ -374,6 +387,46 @@ void CheckDeviceRejectsUnboundVpid(TestState& state) {
               Readback(fixture, knhv::kVmcsFieldVpid, 1));
 }
 
+void CheckDeviceGuestExecutionState(TestState& state) {
+    NestedFixture fixture;
+    const bool started = Launch(fixture, kOwnerEpoch);
+    const auto generation = fixture.cpu.generation;
+    auto request = DeviceEptRequest(generation, 1);
+    request.packet.flags |= knhv::kNestedExitPacketFlagHasGuestExecutionState;
+    request.packet.guest_rip = 0x1200;
+    request.packet.guest_rsp = 0;
+    request.packet.guest_rflags = 0x20AU;
+    knhv::InterruptState interrupt = {};
+    knhv::HvSyntheticExitV2Out response = {};
+    u64 last_sequence = 0;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                 interrupt, request, response);
+    Check(state, "an invalid guest execution snapshot leaves VMCS12 and the device watermark intact",
+          started && response.status == NestedExecutionStatus::InvalidParameter &&
+              fixture.cpu.generation == generation && fixture.cpu.l2_running != 0 &&
+              last_sequence == 0 && Readback(fixture, knhv::kVmcsFieldGuestRip, 0x1000) &&
+              Readback(fixture, knhv::kVmcsFieldGuestRsp, 0x2000) &&
+              Readback(fixture, knhv::kVmcsFieldGuestRflags, 2));
+    request.packet.guest_rflags = 0x202U;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                 interrupt, request, response);
+    Check(state, "the corrected request writes all guest fields including an explicit zero RSP",
+          response.status == NestedExecutionStatus::Success && last_sequence == 1 &&
+              fixture.cpu.generation == generation + 1 && fixture.cpu.l2_running == 0 &&
+              Readback(fixture, knhv::kVmcsFieldGuestRip, request.packet.guest_rip) &&
+              Readback(fixture, knhv::kVmcsFieldGuestRsp, request.packet.guest_rsp) &&
+              Readback(fixture, knhv::kVmcsFieldGuestRflags, request.packet.guest_rflags));
+
+    knhv::Vmcs12Model next_guest = {};
+    Check(state, "the next modeled VMRESUME uses the saved VMCS12 guest fields",
+          knhv::ReadVmcs12Model(&fixture.cpu, &fixture.cpu.vmcs[0], &next_guest) &&
+              next_guest.guest_rip == request.packet.guest_rip &&
+              next_guest.guest_rsp == request.packet.guest_rsp &&
+              next_guest.guest_rflags == request.packet.guest_rflags &&
+              fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::EnterL2 &&
+              fixture.Exit() && Readback(fixture, knhv::kVmcsFieldGuestRsp, 0));
+}
+
 }  // namespace
 
 void RunSyntheticReflectionContract(TestState& state) {
@@ -385,6 +438,7 @@ void RunSyntheticReflectionContract(TestState& state) {
     CheckDeviceExitIsolation(state);
     CheckDeviceCurrentSlotAndSequenceExhaustion(state);
     CheckDeviceRejectsUnboundVpid(state);
+    CheckDeviceGuestExecutionState(state);
 }
 
 }  // namespace knhv_tests

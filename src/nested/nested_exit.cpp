@@ -137,7 +137,7 @@ bool IsNestedExitPacketV2Valid(const NestedExitPacketV2* packet,
         !IsLinearBitsValid(linear_address_bits) ||
         !IsCanonical(packet->guest_rip, linear_address_bits) ||
         !IsCanonical(packet->guest_rsp, linear_address_bits) ||
-        (packet->guest_rflags & 2ULL) == 0 ||
+        !IsVmcsGuestRflagsEncodingValid(packet->guest_rflags) ||
         packet->eptp_id > 0xFFFU || packet->vpid_id > kVpidMaximum) {
         return false;
     }
@@ -190,6 +190,7 @@ bool InitializeNestedExitPacketV2(
     if (record == nullptr || l0_generation == 0 || vcpu_id == 0 ||
         vmcs12_id == 0 || vmcs02_id == 0 || vmcs12_id == vmcs02_id ||
         (packet_flags & ~kNestedExitPacketKnownFlagMask) != 0 ||
+        (packet_flags & kNestedExitPacketFlagHasGuestExecutionState) != 0 ||
         !IsExitRecordValid(record, 52U, 48U)) {
         return false;
     }

@@ -28,6 +28,9 @@ constexpr knhv::u64 kVmcsOperandLinear = sizeof(knhv::u64);
 constexpr knhv::u32 kSyntheticGuestPages = 16U;
 constexpr knhv::u64 kSyntheticVmcsGpa = 2ULL * knhv::kNestedPageSize;
 constexpr knhv::u64 kPrimaryActivateSecondary = 1ULL << 31;
+constexpr knhv::u64 kV2GuestRip = 0x1200U;
+constexpr knhv::u64 kV2GuestRsp = 0x2800U;
+constexpr knhv::u64 kV2GuestRflags = 0x202U;
 using knhv::probe::MakeInstruction;
 
 struct ProbeState {
@@ -430,12 +433,13 @@ bool CheckSyntheticEptReflection(HANDLE device, knhv::u64& request_id,
     packet.qualification = exit_record.qualification;
     packet.guest_linear = exit_record.guest_linear;
     packet.guest_physical = exit_record.guest_physical;
-    packet.guest_rip = 0x1000U;
-    packet.guest_rsp = 0x2000U;
-    packet.guest_rflags = 2U;
+    packet.guest_rip = kV2GuestRip;
+    packet.guest_rsp = kV2GuestRsp;
+    packet.guest_rflags = kV2GuestRflags;
     packet.flags = knhv::kNestedExitPacketFlagHasGuestLinear |
                    knhv::kNestedExitPacketFlagHasGuestPhysical |
-                   knhv::kNestedExitPacketFlagHasIdtVectoring;
+                   knhv::kNestedExitPacketFlagHasIdtVectoring |
+                   knhv::kNestedExitPacketFlagHasGuestExecutionState;
     packet.idt_vectoring_info = (1U << 31U) | (1U << 11U) | (3U << 8U) | 13U;
     packet.idt_vectoring_error_code = 2U;
     if (!SendSyntheticExitV2(device, request_id, request, response)) return false;
@@ -461,7 +465,13 @@ bool CheckSyntheticEptReflection(HANDLE device, knhv::u64& request_id,
            ExpectVmcsReadback(device, request_id, session,
                 {"VMREAD V2 IDT vectoring error code",
                  knhv::kVmcsFieldVmExitIdtVectoringErrorCode,
-                 packet.idt_vectoring_error_code}, state);
+                 packet.idt_vectoring_error_code}, state) &&
+           ExpectVmcsReadback(device, request_id, session,
+                {"VMREAD V2 guest RSP", knhv::kVmcsFieldGuestRsp,
+                 kV2GuestRsp}, state) &&
+           ExpectVmcsReadback(device, request_id, session,
+                {"VMREAD V2 guest RFLAGS", knhv::kVmcsFieldGuestRflags,
+                 kV2GuestRflags}, state);
 }
 
 bool CheckRunningVmcsMutationsRejected(HANDLE device, knhv::u64& request_id,
@@ -591,7 +601,8 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
     const VmcsFieldValue exit_fields[] = {
         {"VMREAD reflected exit reason", knhv::kVmcsFieldExitReason,
          exit_record.reason},
-        {"VMREAD original guest RIP", knhv::kVmcsFieldGuestRip, 0x1000U},
+        {exit_v2 ? "VMREAD V2 guest RIP" : "VMREAD original guest RIP",
+         knhv::kVmcsFieldGuestRip, exit_v2 ? kV2GuestRip : 0x1000U},
         {"VMREAD reflected exit qualification", knhv::kVmcsFieldExitQualification,
          exit_record.qualification},
         {"VMREAD reflected guest linear address", knhv::kVmcsFieldGuestLinearAddress,

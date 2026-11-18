@@ -412,19 +412,25 @@ NestedExecutionStatus NestedExecutionTracker::CommitSyntheticReflection(
         return NestedExecutionStatus::GenerationMismatch;
     }
     auto* vmcs = nested_internal::CurrentSyntheticReflectionTarget(vcpu);
+    const u32 next_generation = vcpu.generation + 1U;
     if (vmcs == nullptr || vmcs != synthetic_vmcs12_ ||
-        vmcs->region_gpa != context_.vmcs12_id ||
-        !nested_internal::AdvanceNestedGeneration(&vcpu)) {
+        vmcs->region_gpa != context_.vmcs12_id || next_generation == 0) {
         return NestedExecutionStatus::GenerationMismatch;
     }
 
     const auto& packet = pending_packet_;
+    if ((packet.flags & kNestedExitPacketFlagHasGuestExecutionState) != 0 &&
+        !nested_internal::StoreVmcs12GuestExecutionState(
+            *vmcs, packet.guest_rip, packet.guest_rsp, packet.guest_rflags)) {
+        return NestedExecutionStatus::InvalidParameter;
+    }
     nested_internal::StoreVmcs12ExitFields(*vmcs, {
         packet.basic_reason, packet.instruction_length, packet.qualification,
         packet.guest_linear, packet.guest_physical, packet.vmx_instruction_info,
         packet.interruption_info, packet.interruption_error_code,
         packet.idt_vectoring_info, packet.idt_vectoring_error_code,
     });
+    vcpu.generation = next_generation;
     vcpu.l2_running = 0;
     PublishExitConsumption(next);
     return NestedExecutionStatus::Success;

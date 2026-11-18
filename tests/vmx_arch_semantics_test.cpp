@@ -276,6 +276,10 @@ void CheckFailedResumePreservesExitState(TestState& state) {
               fixture.ReadField(0x440C).value == 2 &&
               fixture.ReadField(knhv::kVmcsFieldVmentryIntrInfo).value ==
                   0x80000306);
+    fixture.WriteField(knhv::kVmcsFieldGuestRflags, 2U | (1U << 15U));
+    Check(state, "VMRESUME rejects reserved bits in guest RFLAGS",
+          fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::ReflectVmexit &&
+              fixture.cpu.l2_running == 0);
     fixture.WriteField(knhv::kVmcsFieldGuestRflags, 2);
     Check(state, "failed VMRESUME retains the launched state for a valid retry",
           fixture.Run(knhv::VmxOpcode::Vmresume).action ==

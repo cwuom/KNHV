@@ -236,7 +236,7 @@ bool IsVmcs12ModelValid(const Vmcs12Model* model,
                         capabilities->cr4_fixed1) ||
         !IsCanonical(model->guest_rip, capabilities->linear_address_bits) ||
         !IsCanonical(model->guest_rsp, capabilities->linear_address_bits) ||
-        (model->guest_rflags & 2ULL) == 0 ||
+        !IsVmcsGuestRflagsEncodingValid(model->guest_rflags) ||
         !IsPhysical(model->guest_cr3,
                     capabilities->max_physical_address_bits)) {
         return false;
@@ -554,7 +554,7 @@ bool IsVmcs02ImageValid(const Vmcs02Image* image,
                         capabilities->cr4_fixed1) ||
         !IsCanonical(image->guest_rip, capabilities->linear_address_bits) ||
         !IsCanonical(image->guest_rsp, capabilities->linear_address_bits) ||
-        (image->guest_rflags & 2ULL) == 0 ||
+        !IsVmcsGuestRflagsEncodingValid(image->guest_rflags) ||
         !IsPhysical(image->guest_cr3,
                     capabilities->max_physical_address_bits) ||
         !ControlMatches(image->pin_controls,

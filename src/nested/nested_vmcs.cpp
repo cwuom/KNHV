@@ -354,6 +354,17 @@ void StoreVmcs12ExitFields(NestedVmcs12& vmcs, const Vmcs12ExitFields& fields) {
     SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitIdtVectoringErrorCode, fields.idt_vectoring_error_code);
 }
 
+bool StoreVmcs12GuestExecutionState(NestedVmcs12& vmcs, u64 rip, u64 rsp, u64 rflags) {
+    const auto* rip_rule = FindFieldRule(kVmcsFieldGuestRip);
+    const auto* rsp_rule = FindFieldRule(kVmcsFieldGuestRsp);
+    const auto* rflags_rule = FindFieldRule(kVmcsFieldGuestRflags);
+    if (rip_rule == nullptr || rsp_rule == nullptr || rflags_rule == nullptr) return false;
+    WriteStoredField(vmcs, *rip_rule, rip);
+    WriteStoredField(vmcs, *rsp_rule, rsp);
+    WriteStoredField(vmcs, *rflags_rule, rflags);
+    return true;
+}
+
 bool ValidateControlValue(const NestedVcpu* vcpu, const FieldRule& rule,
                           u64 value) {
     if (vcpu == nullptr) return false;
