@@ -297,6 +297,69 @@ CPU index and publishes the capability sample, timer rate, and gap mask under
 on the sampled CPU. Physical VM entry, recovery, and third-party coexistence
 require separate evidence.
 
+### 🧪 原生 VHD 两轮启停证据
+
+在目标机按原生测试包步骤完成两轮启动、全核探针和停止。保留
+`service-config.txt`、两份独立的 WinDbg 日志及各轮原始命令输出。
+每轮全核启动成功后，在发起停止前把 `lmof m KNHV` 的输出写进该轮 KD。
+校验器将完整驱动路径与 SCM 的 `BINARY_PATH_NAME` 对照。命令退出码
+取自各命令结束后的 `$LASTEXITCODE`。输出采用 UTF-8 或 UTF-16LE。
+
+启动和停止步骤使用现有原生包。首次开始前将 `$rounds` 初始化为 `@()`。
+每轮用 `'01'` 或 `'02'` 作为 `$round`，并将 `$startExit`、`$probeExit`、
+`$stopExit`、`$queryExit` 初始设置为 `$null`。关闭当轮 KD 日志并按原始
+字节复制到收集目录后，记录该轮实际生成的文件与退出码。
+
+```powershell
+$files = [ordered]@{
+    start = "start-$round.txt"
+    probe = "probe-$round.txt"
+    stop = "stop-$round.txt"
+    service = "stopped-$round.txt"
+    kd = "windbg-$round.txt"
+}
+$codes = @{ start = $startExit; probe = $probeExit
+            stop = $stopExit; service = $queryExit }
+$hashes = @{}
+$exitCodes = @{}
+foreach ($role in $files.Keys) {
+    if (Test-Path -LiteralPath $files[$role] -PathType Leaf) {
+        $hashes[$role] = (Get-FileHash -LiteralPath $files[$role]).Hash
+        if ($null -ne $codes[$role]) { $exitCodes[$role] = $codes[$role] }
+    }
+}
+$rounds += @{ id = $round; exit_codes = $exitCodes; log_sha256 = $hashes }
+```
+
+完成采集或遇到需要保留的失败后，在同目录写出 `capture.json`。
+`$sys` 指向目标机实际启动的 SYS，`$svc` 为两轮使用的按需服务名称。
+
+```powershell
+@{
+    schema = 'knhv-native-vmx-smoke-capture-1'
+    service_name = $svc
+    driver_sha256 = (Get-FileHash -LiteralPath $sys).Hash
+    probe_sha256 = (Get-FileHash -LiteralPath '.\KNHV_NativeVmxProbe.exe').Hash
+    service_config_sha256 = (Get-FileHash -LiteralPath '.\service-config.txt').Hash
+    rounds = $rounds
+} | ConvertTo-Json -Depth 6 | Set-Content .\capture.json -Encoding UTF8
+```
+
+将整套原始记录放在审核目录。用独立留存的签名后 SYS、探针 EXE 摘要
+和已知处理器数核对。本例使用 i7-14700KF 候选的 28 个逻辑处理器。
+
+```powershell
+.\tools\Test-NativeVmxSmokeEvidence.ps1 -EvidenceDirectory .\capture `
+    -ExpectedDriverSha256 $expectedDriverHash -ExpectedProbeSha256 $expectedProbeHash `
+    -ServiceName $svc -ExpectedProcessorCount 28
+```
+
+`pass`（0）要求两轮完整、全核通过和最终 `STOPPED`。
+`fail`（1）报告已有原始记录支持的失败，`blocked`（2）报告缺失、
+哈希不符或顺序和身份不一致。`executing_stop_grace_observed` 单独记录
+是否在该轮观察到 `executing_on_timeout=1` 的停止确认。包和日志来源、
+模块符号与签名后的制品身份仍由测试记录独立核对。
+
 ### 📊 Nested performance comparisons from target data
 
 `Compare-NestedPerformance.ps1` evaluates N1 against the applicable B0 and B1

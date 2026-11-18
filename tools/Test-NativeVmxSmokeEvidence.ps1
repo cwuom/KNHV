@@ -1,0 +1,349 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$EvidenceDirectory,
+    [Parameter(Mandatory)][string]$ExpectedDriverSha256,
+    [Parameter(Mandatory)][string]$ExpectedProbeSha256,
+    [Parameter(Mandatory)][string]$ServiceName,
+    [Parameter(Mandatory)][ValidateRange(1, 4096)][int]$ExpectedProcessorCount
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+function Read-CaptureArtifact([string]$Directory, [string]$Name) {
+    $file = Get-Item -LiteralPath (Join-Path $Directory $Name)
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $file.Length -eq 0 -or $file.Length -gt 1MB) {
+        throw "invalid capture artifact: $Name"
+    }
+    $bytes = [IO.File]::ReadAllBytes($file.FullName)
+    if ($bytes.Length -eq 0 -or $bytes.Length -gt 1MB) {
+        throw "invalid capture artifact size: $Name"
+    }
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($sha256.ComputeHash($bytes)).Replace('-', '') }
+    finally { $sha256.Dispose() }
+
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+        $text = [Text.UnicodeEncoding]::new($false, $false, $true).GetString(
+            $bytes, 2, $bytes.Length - 2)
+    } else {
+        $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)
+    }
+    if ($text.Contains([char]0)) { throw "invalid capture text: $Name" }
+    return @{ text = $text; sha256 = $hash }
+}
+
+$shaPattern = '\A[0-9a-fA-F]{64}\z'
+$kdPrefix = '^[ \t]*(?:[0-9]+:[ \t]*kd>[ \t]*(?:g[ \t]+)?)?\[KNHV\][ \t]+'
+$roundFiles = [ordered]@{
+    start = 'start-{0}.txt'; probe = 'probe-{0}.txt'; stop = 'stop-{0}.txt'
+    service = 'stopped-{0}.txt'; kd = 'windbg-{0}.txt'
+}
+
+function Confirm-CapturedArtifact([string]$Name, $Digest) {
+    if ($Digest -isnot [string] -or $Digest -cnotmatch $shaPattern) {
+        throw "invalid capture digest: $Name"
+    }
+    $artifact = Read-CaptureArtifact $EvidenceDirectory $Name
+    if ($artifact.sha256 -ine $Digest) { throw "capture log digest mismatch: $Name" }
+    return $artifact
+}
+
+function Get-ScmField([string]$Text, [string]$Field) {
+    $prefix = '^[ \t]*' + $Field + '[ \t]*:'
+    $actual = @(($Text -split '\r?\n') -imatch $prefix)
+    if ($actual.Count -ne 1) { throw "expected one SCM field: $Field" }
+    return ($actual[0] -ireplace $prefix, '').Trim()
+}
+
+function Assert-ScmIdentity([string]$Text) {
+    if ((Get-ScmField $Text 'SERVICE_NAME') -ine $ServiceName -or
+        (Get-ScmField $Text 'TYPE') -inotmatch '^1[ \t]+KERNEL_DRIVER$') {
+        throw 'SCM record does not identify the expected kernel service'
+    }
+}
+
+function Read-ScmExitCode([string]$Text, [string]$Field) {
+    $value = Get-ScmField $Text $Field
+    $code = [uint32]0
+    if ($value -inotmatch '^([0-9]{1,10})(?:[ \t]+\(0x([0-9a-f]{1,8})\))?$' -or
+        ![uint32]::TryParse($Matches[1], [ref]$code) -or
+        ($Matches.ContainsKey(2) -and [Convert]::ToUInt32($Matches[2], 16) -ne $code)) {
+        throw "invalid SCM exit field: $Field"
+    }
+    return $code
+}
+
+function ConvertTo-ImagePath([string]$Text) {
+    $path = $Text.Trim()
+    if ($path -cmatch '^"([^"]+)"$') { $path = $Matches[1] }
+    if ($path.StartsWith('\??\') -or $path.StartsWith('\\?\')) { $path = $path.Substring(4) }
+    if ($path -inotmatch '^[A-Z]:\\[^\r\n"]+\.sys$') {
+        throw 'an absolute driver image path is required'
+    }
+    return $path
+}
+
+function Assert-ProbeCoverage([string]$Text) {
+    $lines = @($Text -split '\r?\n' | ForEach-Object Trim | Where-Object { $_ })
+    $summary = "Summary: $ExpectedProcessorCount/$ExpectedProcessorCount logical processors PASS"
+    $verdict = "VERDICT: every active logical processor answered from KNHV's VM-exit path."
+    if ($lines.Count -lt 5 -or $lines[0] -cne 'KNHV VMX non-root self-test' -or
+        $lines[1] -cne 'probe: private CPUID leaf -> VM-exit handler -> signed response' -or
+        @($lines -clike 'Summary:*').Count -ne 1 -or @($lines -clike 'VERDICT:*').Count -ne 1 -or
+        $lines[-2] -cne $summary -or $lines[-1] -cne $verdict) {
+        throw 'probe summary or verdict is incomplete'
+    }
+
+    $processors = @{}
+    $positions = @{}
+    foreach ($line in ($lines -clike 'CPU *')) {
+        if ($line -cnotmatch '^CPU ([0-9]{1,5}) \(group ([0-9]{1,5}):([0-9]{1,2})\): PASS vmexits=([0-9]{1,10})->([0-9]{1,10})$') {
+            throw 'invalid native probe processor record'
+        }
+        $cpu = [int]$Matches[1]
+        $group = [int]$Matches[2]
+        $number = [int]$Matches[3]
+        $first = [uint64]$Matches[4]
+        $last = [uint64]$Matches[5]
+        $position = "$group/$number"
+        if ($cpu -ge $ExpectedProcessorCount -or $group -gt 65535 -or $number -ge 64 -or
+            $last -gt [uint32]::MaxValue -or $last -lt $first + 3 -or
+            $processors.ContainsKey($cpu) -or $positions.ContainsKey($position)) {
+            throw 'invalid or duplicate processor coverage'
+        }
+        $processors[$cpu] = $true
+        $positions[$position] = $true
+    }
+    if ($processors.Count -ne $ExpectedProcessorCount) { throw 'native probe does not cover the expected processors' }
+}
+
+function Find-KdRecord([string[]]$Lines, [string]$Marker, [string]$Suffix) {
+    $pattern = $kdPrefix + [regex]::Escape($Marker)
+    $indices = @(for ($i = 0; $i -lt $Lines.Count; ++$i) {
+        if ($Lines[$i] -cmatch ($pattern + '(?=[ \t]|$)')) { $i }
+    })
+    if ($indices.Count -ne 1 -or $Lines[$indices[0]] -cnotmatch ($pattern + $Suffix + '[ \t]*$')) {
+        throw "expected one valid WinDbg record: $Marker"
+    }
+    return $indices[0]
+}
+
+function Assert-KdModule([string[]]$Lines, [int]$Start, [int]$End, [string]$ImagePath) {
+    $address = '[0-9a-f]{8,16}(?:\x60[0-9a-f]{8})?'
+    $pattern = "^[ \t]*$address[ \t]+$address[ \t]+KNHV[ \t]+(.+)$"
+    $prompt = '^[ \t]*(?:[0-9]+:[ \t]*)?kd>[ \t]*'
+    $queried = $false
+    $paths = @(for ($i = $Start; $i -lt $End; ++$i) {
+        if ($Lines[$i] -imatch $prompt) {
+            $queried = $Lines[$i] -imatch ($prompt + 'lmof[ \t]+m[ \t]+KNHV[ \t]*$')
+            continue
+        }
+        if ($queried -and $Lines[$i] -imatch $pattern) { $Matches[1] }
+    })
+    if ($paths.Count -eq 0) { throw 'missing WinDbg loaded-module query output' }
+    foreach ($path in $paths) {
+        if ((ConvertTo-ImagePath $path) -ine $ImagePath) {
+            throw 'WinDbg loaded module path does not match the SCM configuration'
+        }
+    }
+}
+
+function Read-KdStopCoverage([string[]]$Lines, [int]$Start, [int]$End) {
+    $processors = @{}
+    $observedGrace = $false
+    for ($i = $Start; $i -lt $End; ++$i) {
+        if ($Lines[$i] -cmatch ($kdPrefix + 'CPU ([0-9]{1,5}) stop callback: state=[0-9]+ vmexits=-?[0-9]+[ \t]*$')) {
+            $cpu = [int]$Matches[1]
+            if ($cpu -ge $ExpectedProcessorCount) { throw 'unexpected processor in WinDbg stop callback' }
+            $processors[$cpu] = $true
+        }
+        if ($Lines[$i] -cmatch ($kdPrefix + 'CPU ([0-9]{1,5}) late stop confirmed: generation=-?[0-9]+ executing_on_timeout=1[ \t]*$')) {
+            $cpu = [int]$Matches[1]
+            if (!$processors.ContainsKey($cpu)) { throw 'late stop lacks its processor callback' }
+            $observedGrace = $true
+        }
+    }
+    if ($processors.Count -ne $ExpectedProcessorCount) { throw 'WinDbg stop callbacks lack full processor coverage' }
+    return $observedGrace
+}
+
+function Read-KdEvidence([string]$Text, [string]$ImagePath) {
+    $lines = $Text -split '\r?\n'
+    $fullCount = "$ExpectedProcessorCount/$ExpectedProcessorCount"
+    $entry = Find-KdRecord $lines 'Driver Entry.' ' contract=\S+'
+    $runtime = Find-KdRecord $lines 'all-core runtime contract passed:' (
+        " launched=$fullCount first_exit=$fullCount total_vmexits=[0-9]+ total_resumes=[0-9]+")
+    $unload = Find-KdRecord $lines 'Unloading...' ''
+    $stopped = Find-KdRecord $lines 'Stopped.' ''
+    if ($entry -ge $runtime -or $runtime -ge $unload -or $unload -ge $stopped) {
+        throw 'WinDbg startup and shutdown records are out of order'
+    }
+    Assert-KdModule $lines ($runtime + 1) $unload $ImagePath
+    return Read-KdStopCoverage $lines ($unload + 1) $stopped
+}
+
+function Read-RoundLogs($Round, $Result) {
+    if ($Round.log_sha256 -isnot [pscustomobject]) { throw 'invalid round log digests' }
+    $logs = @{}
+    $logError = ''
+    foreach ($role in $roundFiles.Keys) {
+        $property = $Round.log_sha256.PSObject.Properties[$role]
+        if ($null -eq $property) { continue }
+        $name = $roundFiles[$role] -f $Round.id
+        try {
+            $artifact = Confirm-CapturedArtifact $name $property.Value
+            $Result.log_sha256[$role] = $artifact.sha256
+            $logs[$role] = $artifact.text
+        } catch {
+            if (!$logError) { $logError = $_.Exception.Message }
+        }
+    }
+    return @{ logs = $logs; error = $logError }
+}
+
+function Find-RoundFailure($Round, [hashtable]$Logs) {
+    if ($Round.exit_codes -is [pscustomobject]) {
+        foreach ($role in @('start', 'probe', 'stop', 'service')) {
+            $property = $Round.exit_codes.PSObject.Properties[$role]
+            if ($Logs.ContainsKey($role) -and $null -ne $property -and
+                ($property.Value -is [int] -or $property.Value -is [long]) -and
+                $property.Value -ne 0) {
+                return "$role command failed (exit $($property.Value))"
+            }
+        }
+    }
+    foreach ($role in @('start', 'stop')) {
+        if ($Logs.ContainsKey($role) -and $Logs[$role] -imatch '(?m)^[ \t]*\[SC\][ \t]+[^\r\n]+ FAILED\b') {
+            return "SCM $role command reported failure"
+        }
+    }
+    if ($Logs.ContainsKey('probe') -and
+        $Logs.probe -cmatch '(?m)^[ \t]*(?:CPU [0-9]+ \(group [0-9]+:[0-9]+\): FAIL\b|VERDICT: full-core VMX probe failed\.)') {
+        return 'native probe reported failure'
+    }
+    $kdFailure = $kdPrefix + '(?:Failed to start:|Start failure quarantined|Start timed out;|parked CPU quarantined|CPU [0-9]+ stop callback exception;)'
+    if ($Logs.ContainsKey('kd') -and $Logs.kd -cmatch ('(?m)' + $kdFailure)) {
+        return 'WinDbg records a driver failure or quarantine'
+    }
+    if ($Logs.ContainsKey('service')) {
+        Assert-ScmIdentity $Logs.service
+        $win32 = Read-ScmExitCode $Logs.service 'WIN32_EXIT_CODE'
+        $service = Read-ScmExitCode $Logs.service 'SERVICE_EXIT_CODE'
+        if ($win32 -ne 0 -or $service -ne 0) { return 'SCM reports a nonzero service exit field' }
+    }
+    return ''
+}
+
+function Assert-RoundServiceStates([hashtable]$Logs) {
+    $states = [ordered]@{
+        start = '^(?:2[ \t]+START_PENDING|4[ \t]+RUNNING)$'
+        stop = '^(?:1[ \t]+STOPPED|3[ \t]+STOP_PENDING)$'
+        service = '^1[ \t]+STOPPED$'
+    }
+    foreach ($role in $states.Keys) {
+        Assert-ScmIdentity $Logs[$role]
+        if ((Get-ScmField $Logs[$role] 'STATE') -inotmatch $states[$role]) {
+            throw "unexpected SCM state for $role"
+        }
+    }
+}
+
+function Test-SmokeRound($Round, [string]$ImagePath, [Collections.Generic.HashSet[string]]$KdDigests) {
+    $result = [ordered]@{
+        id = $Round.id
+        verdict = 'blocked'
+        reason = ''
+        processors = 0
+        executing_stop_grace_observed = $false
+        log_sha256 = [ordered]@{}
+    }
+    try {
+        $data = Read-RoundLogs $Round $result
+        $logs = $data.logs
+        if ($logs.ContainsKey('kd') -and !$KdDigests.Add($result.log_sha256.kd)) {
+            $logs.Remove('kd')
+            $data.error = 'WinDbg log bytes are reused across rounds'
+        }
+        $failure = Find-RoundFailure $Round $logs
+        if ($failure) {
+            $result.verdict = 'fail'
+            throw $failure
+        }
+        if ($data.error) { throw $data.error }
+        if ($Round.exit_codes -isnot [pscustomobject]) { throw 'invalid round command exit codes' }
+        foreach ($role in $roundFiles.Keys) {
+            if (!$logs.ContainsKey($role)) { throw "missing round log: $role" }
+            if ($role -ne 'kd') {
+                $property = $Round.exit_codes.PSObject.Properties[$role]
+                if ($null -eq $property -or ($property.Value -isnot [int] -and $property.Value -isnot [long])) {
+                    throw "missing or invalid command exit code: $role"
+                }
+            }
+        }
+        Assert-RoundServiceStates $logs
+        Assert-ProbeCoverage $logs.probe
+        $result.executing_stop_grace_observed = Read-KdEvidence $logs.kd $ImagePath
+        $result.processors = $ExpectedProcessorCount
+        $result.verdict = 'pass'
+        $result.reason = 'native startup, all-processor probe and shutdown records match'
+    } catch {
+        $result.reason = $_.Exception.Message
+    }
+    return $result
+}
+
+$report = [ordered]@{
+    schema = 'knhv-native-vmx-smoke-evidence-1'
+    scope = 'native-vmx-smoke'
+    verdict = 'blocked'
+    reason = ''
+    capture_sha256 = $null
+    service_config_sha256 = $null
+    rounds = @()
+}
+try {
+    if ($ExpectedDriverSha256 -cnotmatch $shaPattern -or $ExpectedProbeSha256 -cnotmatch $shaPattern -or
+        $ServiceName -cnotmatch '\A[A-Za-z0-9_.-]{1,128}\z') {
+        throw 'invalid expected candidate or service identity'
+    }
+    $manifest = Read-CaptureArtifact $EvidenceDirectory 'capture.json'
+    $report.capture_sha256 = $manifest.sha256
+    $capture = ConvertFrom-Json -InputObject $manifest.text
+    if ($capture -isnot [pscustomobject] -or $capture.schema -cne 'knhv-native-vmx-smoke-capture-1' -or
+        $capture.service_name -isnot [string] -or $capture.service_name -ine $ServiceName -or
+        $capture.driver_sha256 -isnot [string] -or $capture.driver_sha256 -ine $ExpectedDriverSha256 -or
+        $capture.probe_sha256 -isnot [string] -or $capture.probe_sha256 -ine $ExpectedProbeSha256) {
+        throw 'capture does not match the expected candidate or service'
+    }
+    if ($capture.rounds -isnot [array] -or $capture.rounds.Count -lt 1 -or $capture.rounds.Count -gt 2) {
+        throw 'capture must contain one or two ordered rounds'
+    }
+    for ($i = 0; $i -lt $capture.rounds.Count; ++$i) {
+        $id = $capture.rounds[$i].id
+        if ($id -isnot [string] -or $id -cne ('{0:D2}' -f ($i + 1))) {
+            throw 'capture round identifiers must be ordered 01, 02'
+        }
+    }
+    $config = Confirm-CapturedArtifact 'service-config.txt' $capture.service_config_sha256
+    $report.service_config_sha256 = $config.sha256
+    Assert-ScmIdentity $config.text
+    $imagePath = ConvertTo-ImagePath (Get-ScmField $config.text 'BINARY_PATH_NAME')
+    $kdDigests = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $report.rounds = @(foreach ($round in $capture.rounds) { Test-SmokeRound $round $imagePath $kdDigests })
+    $verdicts = @($report.rounds | ForEach-Object { $_.verdict })
+    if ($verdicts -ccontains 'fail') {
+        $report.verdict = 'fail'
+        $report.reason = 'one or more native smoke rounds report failure'
+    } elseif ($report.rounds.Count -eq 2 -and $verdicts -cnotcontains 'blocked') {
+        $report.verdict = 'pass'
+        $report.reason = 'two native smoke rounds match the expected candidate capture'
+    } else {
+        $report.reason = 'two complete native smoke rounds are required'
+    }
+} catch {
+    $report.reason = $_.Exception.Message
+}
+$report | ConvertTo-Json -Depth 6
+exit (@{ pass = 0; fail = 1; blocked = 2 }[$report.verdict])
