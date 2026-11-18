@@ -38,6 +38,25 @@ struct VmxProbeControlPlan {
     VmxControlSet controls;
 };
 
+struct VmxProbeCaptureCpu {
+    u64 generation;
+    u32 logical_index;
+    u32 processor_group;
+    u32 processor_number;
+};
+
+struct VmxProbeCaptureSource {
+    void* context;
+    void (*cpuid)(void* context, u32 leaf, u32 (&registers)[4]);
+    bool (*read_msr)(void* context, u32 msr, u64& value);
+};
+
+struct VmxProbeCapabilityObservation {
+    VmxCapabilitySample sample;
+    VmxProbeTimerCapability timer;
+    VmxProbeAddressSample address;
+};
+
 constexpr bool IsVmxProbePhysicalWidthValid(u32 bits) {
     return bits >= 32U && bits <= kEptMaxPhysicalAddressBits;
 }
@@ -47,8 +66,12 @@ VmxProbeAddressSample DecodeVmxProbeAddressSample(u32 max_extended_leaf,
                                                   u32 address_size_eax,
                                                   u64 generation, u32 logical_index);
 
-// the kernel sampler collects the processor index and CPUID on a single logical CPU
-VmxProbeAddressSample CaptureVmxProbeAddressSample(u64 generation);
+// the sampling source stays on the supplied logical CPU for the full observation
+VmxProbeCapabilityObservation CollectVmxProbeCapabilityObservation(
+    const VmxProbeCaptureSource& source, const VmxProbeCaptureCpu& cpu);
+
+// the kernel sampler keeps CPUID and MSR observations within one dispatch window
+VmxProbeCapabilityObservation CaptureVmxProbeCapabilityObservation(u64 generation);
 
 // select controls for the fixed isolated payload using this CPU's capability masks
 // host state, the VMCS fields and the recovery path require separate validation

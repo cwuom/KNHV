@@ -3,74 +3,6 @@
 
 namespace {
 
-constexpr u32 kNestedSampleFailureMask =
-    knhv::kVmxCapabilitySampleMsrReadFailed |
-    knhv::kVmxCapabilitySampleOwnerConflict |
-    knhv::kVmxCapabilitySampleVmxUnavailable;
-
-void InitializeSample(VcpuContext* vcpu) {
-    if (vcpu == nullptr) return;
-    auto& sample = vcpu->NestedCapabilitySample;
-    RtlZeroMemory(&sample, sizeof(sample));
-    sample.size = sizeof(sample);
-    sample.version = knhv::kVmxCapabilityContractVersion;
-    sample.logical_index = CurrentProcessorIndex();
-    PROCESSOR_NUMBER processor = {};
-    KeGetCurrentProcessorNumberEx(&processor);
-    sample.processor_group = processor.Group;
-    sample.processor_number = processor.Number;
-    sample.generation = static_cast<u64>(InterlockedCompareExchange64(
-        &g_NestedCapabilityGeneration, 0, 0));
-}
-
-void MarkFailure(knhv::VmxCapabilitySample* sample, u32 status) {
-    if (sample == nullptr) return;
-    const u32 logical_index = sample->logical_index;
-    const u32 processor_group = sample->processor_group;
-    const u32 processor_number = sample->processor_number;
-    RtlZeroMemory(sample, sizeof(*sample));
-    sample->size = sizeof(*sample);
-    sample->version = knhv::kVmxCapabilityContractVersion;
-    sample->logical_index = logical_index;
-    sample->processor_group = processor_group;
-    sample->processor_number = processor_number;
-    sample->status = status & kNestedSampleFailureMask;
-    if (sample->status == 0) {
-        sample->status = knhv::kVmxCapabilitySampleMsrReadFailed;
-    }
-}
-
-bool ReadPairCapability(u32 msr, knhv::VmxControlCapability* capability) {
-    if (capability == nullptr) return false;
-    u64 raw = 0;
-    if (!ReadMsrSafe(msr, &raw)) return false;
-    *capability = {};
-    capability->size = sizeof(*capability);
-    capability->version = knhv::kVmxCapabilityContractVersion;
-    capability->encoding = static_cast<u32>(
-        knhv::VmxControlEncoding::Pair32);
-    capability->mandatory_one = raw & 0xFFFFFFFFULL;
-    capability->allowed_one = (raw >> 32) & 0xFFFFFFFFULL;
-    return true;
-}
-
-void InitializeTertiaryCapability(knhv::VmxControlCapability* capability) {
-    *capability = {};
-    capability->size = sizeof(*capability);
-    capability->version = knhv::kVmxCapabilityContractVersion;
-    capability->encoding = static_cast<u32>(
-        knhv::VmxControlEncoding::AllowedOne64);
-}
-
-bool ReadTertiaryCapability(knhv::VmxControlCapability* capability) {
-    if (capability == nullptr) return false;
-    u64 raw = 0;
-    if (!ReadMsrSafe(MSR_IA32_VMX_PROCBASED_CTLS3, &raw)) return false;
-    InitializeTertiaryCapability(capability);
-    capability->allowed_one = raw;
-    return true;
-}
-
 void InitializeBlockedProfile(knhv::NestedRuntimeReason reason,
                               u32 expected) {
     const u32 safe_expected =
@@ -89,17 +21,6 @@ void InitializeBlockedProfile(knhv::NestedRuntimeReason reason,
     g_NestedRuntimeProfile.required_ept_vpid_caps =
         knhv::kNestedRuntimeRequiredEptVpidCaps;
 }
-
-void CaptureProbeTimerCapability(VcpuContext& vcpu) {
-    const auto& sample = vcpu.NestedCapabilitySample;
-    if ((sample.pin_controls.allowed_one & knhv::kVmxPinActivatePreemptionTimer) == 0) return;
-    u64 vmx_misc = 0;
-    if (ReadMsrSafe(MSR_IA32_VMX_MISC, &vmx_misc)) {
-        (void)knhv::DecodeVmxProbeTimerCapability(
-            sample, vmx_misc, vcpu.NestedProbeTimerCapability);
-    }
-}
-
 }  // namespace
 
 void BeginNestedCapabilityObservation() {
@@ -129,78 +50,12 @@ void ResetNestedCapabilityObservation() {
 
 void CaptureNestedCapabilitySample(VcpuContext* vcpu) {
     if (vcpu == nullptr) return;
-    vcpu->NestedProbeTimerCapability = {};
-    vcpu->NestedProbeAddressSample = {};
-    InitializeSample(vcpu);
-    auto& sample = vcpu->NestedCapabilitySample;
-
-    int registers[4] = {};
-    __cpuidex(registers, 1, 0);
-    const u32 feature_ecx = static_cast<u32>(registers[2]);
-    if ((feature_ecx & (1U << 31)) != 0) {
-        MarkFailure(&sample, knhv::kVmxCapabilitySampleOwnerConflict);
-        return;
-    }
-    if ((feature_ecx & (1U << 5)) == 0) {
-        MarkFailure(&sample, knhv::kVmxCapabilitySampleVmxUnavailable);
-        return;
-    }
-    if (sample.generation == 0 ||
-        sample.logical_index >= knhv::kVmxCapabilityMaxProcessors ||
-        sample.processor_number >= 64U) {
-        MarkFailure(&sample, knhv::kVmxCapabilitySampleMsrReadFailed);
-        return;
-    }
-
-    if (!ReadMsrSafe(MSR_IA32_VMX_BASIC, &sample.vmx_basic) ||
-        !ReadMsrSafe(MSR_IA32_FEATURE_CONTROL, &sample.feature_control) ||
-        !ReadMsrSafe(MSR_IA32_VMX_EPT_VPID_CAP, &sample.ept_vpid_cap) ||
-        !ReadMsrSafe(MSR_IA32_VMX_CR0_FIXED0, &sample.cr0_fixed0) ||
-        !ReadMsrSafe(MSR_IA32_VMX_CR0_FIXED1, &sample.cr0_fixed1) ||
-        !ReadMsrSafe(MSR_IA32_VMX_CR4_FIXED0, &sample.cr4_fixed0) ||
-        !ReadMsrSafe(MSR_IA32_VMX_CR4_FIXED1, &sample.cr4_fixed1)) {
-        MarkFailure(&sample, knhv::kVmxCapabilitySampleMsrReadFailed);
-        return;
-    }
-
-    const bool true_controls =
-        (sample.vmx_basic & knhv::kVmxBasicTrueControls) != 0;
-    const u32 pin_msr = true_controls ? MSR_IA32_VMX_TRUE_PINBASED_CTLS
-                                      : MSR_IA32_VMX_PINBASED_CTLS;
-    const u32 primary_msr = true_controls
-                                ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS
-                                : MSR_IA32_VMX_PROCBASED_CTLS;
-    const u32 exit_msr = true_controls ? MSR_IA32_VMX_TRUE_EXIT_CTLS
-                                       : MSR_IA32_VMX_EXIT_CTLS;
-    const u32 entry_msr = true_controls ? MSR_IA32_VMX_TRUE_ENTRY_CTLS
-                                        : MSR_IA32_VMX_ENTRY_CTLS;
-    if (!ReadPairCapability(pin_msr, &sample.pin_controls) ||
-        !ReadPairCapability(primary_msr, &sample.primary_controls) ||
-        !ReadPairCapability(MSR_IA32_VMX_PROCBASED_CTLS2,
-                            &sample.secondary_controls) ||
-        !ReadPairCapability(exit_msr, &sample.exit_controls) ||
-        !ReadPairCapability(entry_msr, &sample.entry_controls)) {
-        MarkFailure(&sample, knhv::kVmxCapabilitySampleMsrReadFailed);
-        return;
-    }
-
-    if ((sample.primary_controls.allowed_one &
-         knhv::kVmxPrimaryActivateTertiary) != 0) {
-        if (!ReadTertiaryCapability(&sample.tertiary_controls)) {
-            MarkFailure(&sample, knhv::kVmxCapabilitySampleMsrReadFailed);
-            return;
-        }
-    } else {
-        InitializeTertiaryCapability(&sample.tertiary_controls);
-    }
-
-    sample.status = knhv::kVmxCapabilitySampleCollected;
-    if (!knhv::IsVmxCapabilitySampleValid(&sample)) {
-        MarkFailure(&sample, knhv::kVmxCapabilitySampleMsrReadFailed);
-        return;
-    }
-    CaptureProbeTimerCapability(*vcpu);
-    vcpu->NestedProbeAddressSample = knhv::CaptureVmxProbeAddressSample(sample.generation);
+    const auto generation = static_cast<u64>(InterlockedCompareExchange64(
+        &g_NestedCapabilityGeneration, 0, 0));
+    const auto observation = knhv::CaptureVmxProbeCapabilityObservation(generation);
+    vcpu->NestedCapabilitySample = observation.sample;
+    vcpu->NestedProbeTimerCapability = observation.timer;
+    vcpu->NestedProbeAddressSample = observation.address;
 }
 
 bool PublishNestedCapabilityObservation() {

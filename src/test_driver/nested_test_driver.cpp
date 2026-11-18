@@ -157,8 +157,7 @@ NTSTATUS PrepareResidentProbePayload(ProbeSelftestStorage& storage,
                ? STATUS_SUCCESS : STATUS_DATA_ERROR;
 }
 
-ResidentProbeSelftestResult RunResidentProbeSelftest() {
-    const auto address = CaptureVmxProbeAddressSample(kSelfCheckGeneration);
+ResidentProbeSelftestResult RunResidentProbeSelftest(const VmxProbeAddressSample& address) {
     const VmxProbeEptIdentity identity{kSelfCheckSession, address.generation, address.logical_index};
     void* pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ProbeSelftestStorage),
                                  kProbeReadbackTag);
@@ -188,10 +187,18 @@ ResidentProbeSelftestResult RunResidentProbeSelftest() {
 
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver_object,
                                  PUNICODE_STRING registry_path) {
-    const auto selftest = RunResidentProbeSelftest();
+    const auto observation = CaptureVmxProbeCapabilityObservation(kSelfCheckGeneration);
+    const auto selftest = RunResidentProbeSelftest(observation.address);
+    const u32 gaps = ClassifyVmxProbeCapabilityGaps(observation.sample, observation.timer,
+        observation.address, kSelfCheckGeneration, observation.address.logical_index);
     KNHV_PASSIVE_PRINT("[KNHV] probe address observation: cpu=%u width=%u nx=%u\n",
                        selftest.address.logical_index, selftest.address.physical_bits,
                        static_cast<u32>(selftest.address.nx));
+    KNHV_PASSIVE_PRINT("[KNHV] probe control observation: cpu=%u generation=%llu "
+                      "sample=0x%02X timer=%u shift=%u gaps=0x%04X\n",
+                       observation.address.logical_index, observation.address.generation,
+                       observation.sample.status, observation.timer.generation != 0 ? 1U : 0U,
+                       observation.timer.rate_shift, gaps);
     KNHV_PASSIVE_PRINT("[KNHV] probe EPT resident readback: status=0x%08lX tables=%u leaves=%u\n",
                        static_cast<ULONG>(selftest.ept),
                        NT_SUCCESS(selftest.ept) ? knhv::kVmxProbeEptTableCount : 0U,

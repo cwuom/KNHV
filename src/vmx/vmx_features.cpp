@@ -286,17 +286,6 @@ bool VmxControlAllows(u32 msr, u32 mask) {
     return ControlBitCanBeOne(value.QuadPart, mask);
 }
 
-bool ReadMsrSafe(u32 msr, u64* value) {
-    if (!value) return false;
-    __try {
-        *value = __readmsr(msr);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return true;
-}
-
 bool WriteMsrSafe(u32 msr, u64 value) {
     __try {
         __writemsr(msr, value);

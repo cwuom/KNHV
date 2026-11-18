@@ -3,29 +3,53 @@
 
 #include "knhv_vmx_probe_preflight.h"
 
-namespace knhv {
+bool ReadMsrSafe(knhv::u32 msr, knhv::u64* value) {
+    if (value == nullptr) return false;
+    __try {
+        *value = __readmsr(msr);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
 
-VmxProbeAddressSample CaptureVmxProbeAddressSample(u64 generation) {
-    // passive callers need a short nonmigrating window for the CPUID sequence
-    const bool raised = KeGetCurrentIrql() < DISPATCH_LEVEL;
-    const KIRQL previous = raised ? KeRaiseIrqlToDpcLevel() : DISPATCH_LEVEL;
-    const u32 logical_index = KeGetCurrentProcessorNumberEx(nullptr);
-    int registers[4] = {};
-    __cpuidex(registers, static_cast<int>(kVmxProbeExtendedBaseLeaf), 0);
-    const u32 max_extended_leaf = static_cast<u32>(registers[0]);
-    u32 extended_feature_edx = 0;
-    if (max_extended_leaf >= kVmxProbeExtendedFeatureLeaf) {
-        __cpuidex(registers, static_cast<int>(kVmxProbeExtendedFeatureLeaf), 0);
-        extended_feature_edx = static_cast<u32>(registers[3]);
+namespace knhv {
+namespace {
+
+void ReadProbeCpuid(void*, u32 leaf, u32 (&registers)[4]) {
+    int raw[4]{};
+    __cpuidex(raw, static_cast<int>(leaf), 0);
+    for (u32 index = 0; index < RTL_NUMBER_OF(raw); ++index) {
+        registers[index] = static_cast<u32>(raw[index]);
     }
-    u32 address_size_eax = 0;
-    if (max_extended_leaf >= kVmxProbeAddressSizeLeaf) {
-        __cpuidex(registers, static_cast<int>(kVmxProbeAddressSizeLeaf), 0);
-        address_size_eax = static_cast<u32>(registers[0]);
+}
+
+bool ReadProbeMsr(void*, u32 msr, u64& value) {
+    return ReadMsrSafe(msr, &value);
+}
+
+}  // namespace
+
+VmxProbeCapabilityObservation CaptureVmxProbeCapabilityObservation(u64 generation) {
+    const KIRQL current = KeGetCurrentIrql();
+    if (current > DISPATCH_LEVEL || generation == 0) return {};
+
+    // the processor identity stays valid for CPUID and every capability MSR in this sample
+    const bool raised = current < DISPATCH_LEVEL;
+    const KIRQL previous = raised ? KeRaiseIrqlToDpcLevel() : current;
+    VmxProbeCapabilityObservation observation{};
+    __try {
+        PROCESSOR_NUMBER processor{};
+        const u32 index = KeGetCurrentProcessorNumberEx(&processor);
+        const VmxProbeCaptureSource source{nullptr, ReadProbeCpuid, ReadProbeMsr};
+        observation = CollectVmxProbeCapabilityObservation(
+            source, {generation, index, processor.Group, processor.Number});
     }
-    if (raised) KeLowerIrql(previous);
-    return DecodeVmxProbeAddressSample(max_extended_leaf, extended_feature_edx,
-                                       address_size_eax, generation, logical_index);
+    __finally {
+        if (raised) KeLowerIrql(previous);
+    }
+    return observation;
 }
 
 }  // namespace knhv

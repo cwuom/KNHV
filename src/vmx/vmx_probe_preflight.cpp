@@ -1,4 +1,5 @@
 #include "knhv_vmx_probe_preflight.h"
+#include "knhv_vmx_msrs.h"
 
 namespace knhv {
 namespace {
@@ -14,6 +15,9 @@ constexpr u32 kHostAddressSpaceSizeControl = 1U << 9;
 constexpr u32 kEntryLoadGuestEfer = 1U << 15;
 constexpr u32 kExitLoadHostEfer = 1U << 21;
 constexpr u32 kCpuidNx = 1U << 20;
+constexpr u32 kCpuidVmx = 1U << 5;
+constexpr u32 kCpuidMsr = 1U << 5;
+constexpr u32 kCpuidHypervisorPresent = 1U << 31;
 
 constexpr VmxControlSet kProbeControls{
     sizeof(VmxControlSet), kVmxCapabilityContractVersion,
@@ -31,7 +35,127 @@ constexpr u32 kEntryReservedDefaultOnes = 0x000011FBU;
 constexpr u32 kControlPrerequisiteGaps = kVmxProbeGapFeatureControl | kVmxProbeGapEpt |
     kVmxProbeGapTimerControl | kVmxProbeGapGuestIa32e | kVmxProbeGapHostIa32e;
 
+VmxProbeAddressSample ReadProbeAddress(const VmxProbeCaptureSource& source,
+                                       const VmxProbeCaptureCpu& cpu) {
+    u32 registers[4]{};
+    source.cpuid(source.context, kVmxProbeExtendedBaseLeaf, registers);
+    const u32 maximum = registers[0];
+    u32 feature_edx = 0;
+    if (maximum >= kVmxProbeExtendedFeatureLeaf) {
+        source.cpuid(source.context, kVmxProbeExtendedFeatureLeaf, registers);
+        feature_edx = registers[3];
+    }
+    u32 size_eax = 0;
+    if (maximum >= kVmxProbeAddressSizeLeaf) {
+        source.cpuid(source.context, kVmxProbeAddressSizeLeaf, registers);
+        size_eax = registers[0];
+    }
+    return DecodeVmxProbeAddressSample(maximum, feature_edx, size_eax,
+                                       cpu.generation, cpu.logical_index);
+}
+
+VmxControlCapability MakeControlCapability(VmxControlEncoding encoding, u64 mandatory,
+                                           u64 allowed) {
+    return {sizeof(VmxControlCapability), kVmxCapabilityContractVersion,
+            static_cast<u32>(encoding), 0, mandatory, allowed};
+}
+
+bool ReadPairCapability(const VmxProbeCaptureSource& source, u32 msr,
+                         VmxControlCapability& control) {
+    u64 raw = 0;
+    if (!source.read_msr(source.context, msr, raw)) return false;
+    control = MakeControlCapability(VmxControlEncoding::Pair32, raw & 0xFFFFFFFFULL, raw >> 32);
+    return true;
+}
+
+bool ReadProbeControls(const VmxProbeCaptureSource& source, VmxCapabilitySample& sample) {
+    const bool use_true = (sample.vmx_basic & kVmxBasicTrueControls) != 0;
+    const u32 pin = use_true ? MSR_IA32_VMX_TRUE_PINBASED_CTLS : MSR_IA32_VMX_PINBASED_CTLS;
+    const u32 primary = use_true ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS : MSR_IA32_VMX_PROCBASED_CTLS;
+    const u32 exit = use_true ? MSR_IA32_VMX_TRUE_EXIT_CTLS : MSR_IA32_VMX_EXIT_CTLS;
+    const u32 entry = use_true ? MSR_IA32_VMX_TRUE_ENTRY_CTLS : MSR_IA32_VMX_ENTRY_CTLS;
+    if (!ReadPairCapability(source, pin, sample.pin_controls) ||
+        !ReadPairCapability(source, primary, sample.primary_controls) ||
+        !ReadPairCapability(source, exit, sample.exit_controls) ||
+        !ReadPairCapability(source, entry, sample.entry_controls)) return false;
+
+    // optional capability MSRs may be absent until the parent control is advertised
+    sample.secondary_controls = MakeControlCapability(VmxControlEncoding::Pair32, 0, 0);
+    if ((sample.primary_controls.allowed_one & kVmxPrimaryActivateSecondary) != 0 &&
+        !ReadPairCapability(source, MSR_IA32_VMX_PROCBASED_CTLS2,
+                            sample.secondary_controls)) return false;
+    constexpr u64 ept_or_vpid = kVmxSecondaryEnableEpt | kVmxSecondaryEnableVpid;
+    if ((sample.secondary_controls.allowed_one & ept_or_vpid) != 0 &&
+        !source.read_msr(source.context, MSR_IA32_VMX_EPT_VPID_CAP,
+                         sample.ept_vpid_cap)) return false;
+
+    sample.tertiary_controls = MakeControlCapability(VmxControlEncoding::AllowedOne64, 0, 0);
+    return (sample.primary_controls.allowed_one & kVmxPrimaryActivateTertiary) == 0 ||
+           source.read_msr(source.context, MSR_IA32_VMX_PROCBASED_CTLS3,
+                           sample.tertiary_controls.allowed_one);
+}
+
+bool ReadProbeSample(const VmxProbeCaptureSource& source, VmxCapabilitySample& sample) {
+    return source.read_msr(source.context, MSR_IA32_VMX_BASIC, sample.vmx_basic) &&
+           source.read_msr(source.context, MSR_IA32_FEATURE_CONTROL, sample.feature_control) &&
+           source.read_msr(source.context, MSR_IA32_VMX_CR0_FIXED0, sample.cr0_fixed0) &&
+           source.read_msr(source.context, MSR_IA32_VMX_CR0_FIXED1, sample.cr0_fixed1) &&
+           source.read_msr(source.context, MSR_IA32_VMX_CR4_FIXED0, sample.cr4_fixed0) &&
+           source.read_msr(source.context, MSR_IA32_VMX_CR4_FIXED1, sample.cr4_fixed1) &&
+           ReadProbeControls(source, sample) && IsVmxCapabilitySampleValid(&sample);
+}
+
+u32 ProbeCpuidStatus(const VmxProbeCaptureSource& source) {
+    u32 registers[4]{};
+    source.cpuid(source.context, 0, registers);
+    // CPUID reports GenuineIntel in EBX, EDX and ECX order
+    const bool intel = registers[1] == 0x756E6547U && registers[3] == 0x49656E69U &&
+                       registers[2] == 0x6C65746EU;
+    if (registers[0] < 1) return kVmxCapabilitySampleVmxUnavailable;
+    source.cpuid(source.context, 1, registers);
+    if ((registers[2] & kCpuidHypervisorPresent) != 0) return kVmxCapabilitySampleOwnerConflict;
+    return intel && (registers[2] & kCpuidVmx) != 0 && (registers[3] & kCpuidMsr) != 0
+               ? kVmxCapabilitySampleCollected : kVmxCapabilitySampleVmxUnavailable;
+}
+
 }  // namespace
+
+VmxProbeCapabilityObservation CollectVmxProbeCapabilityObservation(
+    const VmxProbeCaptureSource& source, const VmxProbeCaptureCpu& cpu) {
+    if (source.cpuid == nullptr || source.read_msr == nullptr || cpu.generation == 0 ||
+        cpu.logical_index >= kVmxCapabilityMaxProcessors || cpu.processor_group > 0xFFFFU ||
+        cpu.processor_number >= 64U) return {};
+
+    VmxProbeCapabilityObservation observation{};
+    auto& sample = observation.sample;
+    sample.size = sizeof(sample);
+    sample.version = kVmxCapabilityContractVersion;
+    sample.logical_index = cpu.logical_index;
+    sample.processor_group = cpu.processor_group;
+    sample.processor_number = cpu.processor_number;
+    observation.address = ReadProbeAddress(source, cpu);
+    const u32 status = ProbeCpuidStatus(source);
+    if (status != kVmxCapabilitySampleCollected) {
+        sample.status = status;
+        return observation;
+    }
+
+    auto candidate = sample;
+    candidate.generation = cpu.generation;
+    candidate.status = status;
+    if (!ReadProbeSample(source, candidate)) {
+        sample.status = kVmxCapabilitySampleMsrReadFailed;
+        return observation;
+    }
+    sample = candidate;
+    u64 misc = 0;
+    if ((sample.pin_controls.allowed_one & kVmxPinActivatePreemptionTimer) != 0 &&
+        (GetVmxCapabilityFeatureFlags(&sample) & kVmxFeatureControlReady) != 0 &&
+        source.read_msr(source.context, MSR_IA32_VMX_MISC, misc)) {
+        (void)DecodeVmxProbeTimerCapability(sample, misc, observation.timer);
+    }
+    return observation;
+}
 
 VmxProbeAddressSample DecodeVmxProbeAddressSample(u32 max_extended_leaf,
                                                   u32 extended_feature_edx,

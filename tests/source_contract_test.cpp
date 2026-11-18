@@ -201,7 +201,7 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               {"NTSTATUS PrepareResidentProbePayload", "storage.payload[kCodePageIndex]",
                "storage.payload[kResultPageIndex]", "request{identity,",
                "PrepareVmxProbePayload(request.ticket", "trial.Begin(request, code, result)",
-               "ResidentProbeSelftestResult RunResidentProbeSelftest()", "CaptureVmxProbeAddressSample(",
+               "ResidentProbeSelftestResult RunResidentProbeSelftest(const VmxProbeAddressSample&",
                "identity{kSelfCheckSession, address.generation, address.logical_index}",
                "ExAllocatePool2(POOL_FLAG_NON_PAGED",
                "PrepareResidentProbePayload(*storage, identity, trial)",
@@ -210,7 +210,8 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
                "VerifyResidentProbeTables(*storage, space, identity, trial, result)",
                "trial.Abort()", "if (trial.TryReleasePages())",
                "ExFreePoolWithTag(pool, kProbeReadbackTag)",
-               "NTSTATUS DriverEntry", "RunResidentProbeSelftest()",
+               "NTSTATUS DriverEntry", "CaptureVmxProbeCapabilityObservation(kSelfCheckGeneration)",
+               "RunResidentProbeSelftest(observation.address)",
                "return knhv::KnHvInitializeControlDriver"}));
     Check(state, "failed isolated registration returns the slot without publishing its key",
           ContainsInOrder(control,
@@ -1116,6 +1117,10 @@ void CheckVmxCapabilityContract(const fs::path& root, TestState& state) {
         Source(root, "src/nested/nested_runtime.cpp", state);
     const std::string probe =
         Source(root, "src/vmx/nested_capability_probe.cpp", state);
+    const std::string preflight =
+        Source(root, "src/vmx/vmx_probe_preflight.cpp", state);
+    const std::string capture =
+        Source(root, "src/vmx/vmx_probe_address_capture.cpp", state);
     const std::string test =
         Source(root, "tests/vmx_capability_model_test.cpp", state);
     const std::string cmake = Source(root, "CMakeLists.txt", state);
@@ -1148,17 +1153,19 @@ void CheckVmxCapabilityContract(const fs::path& root, TestState& state) {
               Contains(runtime_source, "EngineNotIntegrated") &&
               Contains(test, "requires an integrated engine"));
     Check(state, "nested capability probe samples all required VMX MSRs",
-          Contains(probe, "MSR_IA32_VMX_EPT_VPID_CAP") &&
+          ContainsInOrder(preflight,
+              {"kVmxPrimaryActivateSecondary", "ReadPairCapability(source, MSR_IA32_VMX_PROCBASED_CTLS2",
+               "sample.secondary_controls.allowed_one & ept_or_vpid", "MSR_IA32_VMX_EPT_VPID_CAP"}) &&
               Contains(probe, "CaptureNestedCapabilitySample") &&
               Contains(probe, "BuildNestedRuntimeProfile") &&
               Contains(probe, "&matrix, false"));
     Check(state, "probe timer samples are separate from native engine admission",
-          ContainsInOrder(probe,
-              {"void CaptureProbeTimerCapability", "kVmxPinActivatePreemptionTimer",
-               "ReadMsrSafe(MSR_IA32_VMX_MISC", "DecodeVmxProbeTimerCapability"}) &&
+          ContainsInOrder(preflight,
+              {"CollectVmxProbeCapabilityObservation", "kVmxPinActivatePreemptionTimer",
+               "source.read_msr(source.context, MSR_IA32_VMX_MISC", "DecodeVmxProbeTimerCapability"}) &&
               ContainsInOrder(probe,
-              {"void CaptureNestedCapabilitySample", "NestedProbeTimerCapability = {}",
-               "IsVmxCapabilitySampleValid", "CaptureProbeTimerCapability(*vcpu)"}) &&
+              {"void CaptureNestedCapabilitySample", "CaptureVmxProbeCapabilityObservation(generation)",
+               "NestedCapabilitySample = observation.sample", "NestedProbeTimerCapability = observation.timer"}) &&
               ContainsInOrder(probe,
               {"bool PublishNestedCapabilityObservation", "BuildNestedRuntimeProfile(",
                "&matrix, false", "nested probe timer: sampled="}));
@@ -1166,10 +1173,23 @@ void CheckVmxCapabilityContract(const fs::path& root, TestState& state) {
           Contains(cmake, "src/vmx/nested_capability_probe.cpp") &&
               Contains(cmake, "src/nested/nested_runtime.cpp") &&
               Contains(cmake, "src/include/knhv_nested_runtime.h"));
+    const std::string isolated_driver =
+        Source(root, "src/test_driver/nested_test_driver.cpp", state);
+    Check(state, "native and isolated paths use the same read-only capability sampler",
+          Contains(probe, "CaptureVmxProbeCapabilityObservation(") &&
+              ContainsInOrder(isolated_driver,
+                  {"CaptureVmxProbeCapabilityObservation(kSelfCheckGeneration)",
+                   "ClassifyVmxProbeCapabilityGaps(observation.sample", "probe control observation:"}) &&
+              ContainsInOrder(capture,
+                  {"CaptureVmxProbeCapabilityObservation", "KeGetCurrentIrql()",
+                   "current > DISPATCH_LEVEL", "KeRaiseIrqlToDpcLevel()",
+                   "KeGetCurrentProcessorNumberEx(&processor)", "CollectVmxProbeCapabilityObservation",
+                   "__finally", "KeLowerIrql(previous)"}) &&
+              !Contains(capture, "__writemsr") && !Contains(capture, "__vmx"));
     Check(state, "private probe preflight reports only selected capability prerequisites",
           Contains(cmake, "src/vmx/vmx_probe_preflight.cpp") &&
           ContainsInOrder(probe,
-              {"CaptureProbeTimerCapability(*vcpu)", "CaptureVmxProbeAddressSample(sample.generation)",
+              {"CaptureVmxProbeCapabilityObservation(generation)", "NestedProbeAddressSample = observation.address",
                "bool PublishNestedCapabilityObservation", "ClassifyVmxProbeCapabilityGaps(",
                "sample, timer, vcpu.NestedProbeAddressSample, generation, index)",
                "nested probe prerequisites: eligible=", "BuildNestedRuntimeProfile(", "&matrix, false"}));

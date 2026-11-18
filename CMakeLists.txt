@@ -517,6 +517,7 @@ if(KNHV_BUILD_TESTS)
             tests/cpu_policy_model_test.cpp
             tests/cpu_matrix_model_test.cpp
             tests/vmx_capability_model_test.cpp
+            tests/vmx_probe_capture_test.cpp
             tests/vpid_model_test.cpp
             tests/whp_model_test.cpp
             tests/interrupt_model_test.cpp
