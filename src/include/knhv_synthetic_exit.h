@@ -32,6 +32,9 @@ struct HvSyntheticExitV2Out {
 
 #pragma pack(pop)
 
+// a null vCPU represents a session without an initialized software model
+HvStatus SyntheticSessionAdmissionStatus(const NestedVcpu* vcpu);
+
 // the device authenticates the session and serializes the vCPU and sequence
 void DispatchSyntheticExitV2(NestedVcpu& vcpu, u64 l0_generation,
                              u64& last_sequence, InterruptState& interrupt_scratch,

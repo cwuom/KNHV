@@ -174,6 +174,9 @@ Boot L0 owner. The nested test image can return a lease marked
 `kLeaseFlagSynthetic`; that lease is a laboratory model and never authorizes
 physical VMX, EPT, IOMMU, or DMA work. Unknown versions, truncated buffers,
 stale generations, and unknown flags are rejected.
+For a registered synthetic session, a revoked admission is reported as
+`HvStatus::Quarantined` by the session query. A client can release any lease it
+already holds, then release the session or close its handle.
 
 The CMake Tools integration exports `compile_commands.json` with the project
 headers and WDK `km` include directory. After changing the WDK or toolchain,

@@ -98,6 +98,11 @@ bool IsReflectRequestValid(const HvSyntheticExitV2In& request) {
 
 }  // namespace
 
+HvStatus SyntheticSessionAdmissionStatus(const NestedVcpu* vcpu) {
+    if (vcpu == nullptr) return HvStatus::NestedUnavailable;
+    return IsNestedAdmissionActive(vcpu) ? HvStatus::Success : HvStatus::Quarantined;
+}
+
 void DispatchSyntheticExitV2(NestedVcpu& vcpu, u64 l0_generation, u64& last_sequence,
                              InterruptState& interrupt_scratch, const HvSyntheticExitV2In& request,
                              HvSyntheticExitV2Out& response) {

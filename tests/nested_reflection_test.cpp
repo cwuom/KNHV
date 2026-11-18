@@ -332,6 +332,9 @@ void CheckDeviceExitLifecycle(TestState& state) {
 void CheckDeviceExitIsolation(TestState& state) {
     NestedFixture fixture;
     const bool ready = Launch(fixture, kOwnerEpoch);
+    Check(state, "synthetic readiness distinguishes a running model from an unavailable one",
+          ready && knhv::SyntheticSessionAdmissionStatus(&fixture.cpu) == knhv::HvStatus::Success &&
+              knhv::SyntheticSessionAdmissionStatus(nullptr) == knhv::HvStatus::NestedUnavailable);
     auto request = DeviceEptRequest(fixture.cpu.generation, 1);
     knhv::HvSyntheticExitV2Out response = {};
     knhv::InterruptState interrupt = {};
@@ -340,7 +343,9 @@ void CheckDeviceExitIsolation(TestState& state) {
     knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence, interrupt, request, response);
     Check(state, "device quarantine remains effective after the temporary tracker is destroyed",
           ready && response.status == NestedExecutionStatus::QuarantineRequired &&
-              !knhv::IsNestedAdmissionActive(&fixture.cpu) && last_sequence == 0);
+              !knhv::IsNestedAdmissionActive(&fixture.cpu) &&
+              knhv::SyntheticSessionAdmissionStatus(&fixture.cpu) == knhv::HvStatus::Quarantined &&
+              last_sequence == 0);
     request.packet.basic_reason = static_cast<knhv::u32>(knhv::ExitReason::EptViolation);
     knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence, interrupt, request, response);
     Check(state, "a quarantined device session cannot complete a later reflection",
@@ -415,6 +420,7 @@ void CheckDeviceRejectsUnboundExitIds(TestState& state) {
               started && response.status == NestedExecutionStatus::InvalidParameter &&
                   last_sequence == 0 && fixture.cpu.generation == generation &&
                   fixture.cpu.l2_running != 0 &&
+                  knhv::SyntheticSessionAdmissionStatus(&fixture.cpu) == knhv::HvStatus::Success &&
                   Readback(fixture, knhv::kVmcsFieldGuestPhysicalAddress, 0));
 
         knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,

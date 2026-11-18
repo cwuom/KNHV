@@ -1547,13 +1547,13 @@ void CheckAbiV2Contract(const fs::path& root, TestState& state) {
               Contains(implementation, "kLeaseFlagSynthetic") &&
               !Contains(implementation, "__vmx") &&
               !Contains(implementation, "__writemsr"));
-    Check(state, "control v2 paths validate length and bind the file owner",
+    Check(state, "control validates V2 leases and reports current synthetic admission",
           Contains(cmake, "src/provider/provider_v2.cpp") &&
-              Contains(control, "VersionedV2InputFits") &&
-              Contains(control, "HandleAcquireLeaseV2") &&
-              Contains(control, "HandleReleaseLeaseV2") &&
-              Contains(control, "FindSession(extension, request.session,") &&
-              Contains(control, "IOCTL_KNHV_QUERY_CAPS_V2"));
+              ContainsInOrder(control, {"HandleAcquireLeaseV2", "VersionedV2InputFits",
+                  "FindSession(extension, request.session,", "SelectProviderV2(",
+                  "SyntheticSessionAdmissionStatus(", "session->lease = output->response.lease;",
+                  "HandleReleaseLeaseV2", "HandleQuerySession", "SyntheticSessionAdmissionStatus(",
+                  "IOCTL_KNHV_QUERY_CAPS_V2"}));
     Check(state, "release v2 snapshots the buffered input before clearing output",
           Contains(control, "const HvReleaseLeaseV2In request = *input;") &&
               Contains(control, "output->request_id = request.request_id;") &&

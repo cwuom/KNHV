@@ -489,11 +489,12 @@ NTSTATUS HandleAcquireLeaseV2(KnHvDeviceExtension* extension,
     output->response.status = SelectProviderV2(
         &request, &capabilities, &output->response);
     if (output->response.status == HvStatus::Success &&
-        request.mode == static_cast<u32>(HvLeaseModeV2::SyntheticLab) &&
-        session->nested_ready == 0) {
-        output->response.status = HvStatus::NestedUnavailable;
-        output->response.provider = HvProviderKind::None;
-        output->response.lease = {};
+        request.mode == static_cast<u32>(HvLeaseModeV2::SyntheticLab)) {
+        const auto* vcpu = session->nested_ready != 0 ? &session->nested_vcpu : nullptr;
+        output->response.status = SyntheticSessionAdmissionStatus(vcpu);
+        if (output->response.status != HvStatus::Success) {
+            output->response.provider = HvProviderKind::None;
+        }
     }
     if (output->response.status == HvStatus::Success) {
         session->lease = output->response.lease;
@@ -661,7 +662,12 @@ NTSTATUS HandleQuerySession(KnHvDeviceExtension* extension,
     const KnHvClientSession* session =
         FindSession(extension, key, owner_file);
     const bool session_matches = session != nullptr;
-    if (session_matches) response = session->status;
+    if (session_matches) {
+        response = session->status;
+        if (session->nested_ready != 0) {
+            response.status = SyntheticSessionAdmissionStatus(&session->nested_vcpu);
+        }
+    }
     KeReleaseSpinLock(&extension->state_lock, old_irql);
     if (!session_matches) return SetIrpResult(irp, STATUS_INVALID_HANDLE, 0);
     *output = response;
