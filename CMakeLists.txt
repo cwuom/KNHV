@@ -216,6 +216,7 @@ set(SOURCES
         src/nested/guest_memory_walk.cpp
         src/nested/nested_instructions.cpp
         src/ept/ept_model.cpp
+        src/ept/vmx_probe_ept.cpp
         src/ept/ept_cpu_ack.cpp
         src/ept/ept12_walk.cpp
         src/nested/nested_runtime.cpp
@@ -473,6 +474,7 @@ if(KNHV_BUILD_TESTS)
     enable_testing()
     add_executable(KNHV_ContractTests
             tests/vmx_contract_test.cpp
+            tests/vmx_probe_ept_test.cpp
             tests/test_support.cpp
             tests/source_contract_test.cpp
             tests/runtime_contract_test.cpp
@@ -530,6 +532,7 @@ if(KNHV_BUILD_TESTS)
             src/include/knhv_target_snapshot_gate.h
             src/include/knhv_target_collector.h
             src/ept/ept_model.cpp
+            src/ept/vmx_probe_ept.cpp
             src/ept/ept_cpu_ack.cpp
             src/ept/ept12_walk.cpp
             src/time/time_contract.cpp
