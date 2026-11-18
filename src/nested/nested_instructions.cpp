@@ -1,6 +1,7 @@
 #include "nested_internal.h"
 
 #include "knhv_ept.h"
+#include "knhv_exit.h"
 
 namespace knhv {
 namespace {
@@ -581,6 +582,29 @@ NestedResult EmulateVmfunc(NestedVcpu* vcpu,
     return nested_internal::MakeSuccess(NestedAction::ResumeL1, length);
 }
 
+struct ReflectedExitAddresses {
+    u64 linear;
+    u64 physical;
+};
+
+bool NormalizeReflectedEptAddresses(const NestedVcpu& vcpu,
+                                    const NestedExitRecord& record,
+                                    ReflectedExitAddresses& addresses) {
+    constexpr u32 basic_reason_and_entry_failure = 0x8000FFFFU;
+    constexpr u64 gla_valid = 1ULL << 7U;
+    const auto reason = static_cast<ExitReason>(
+        record.reason & basic_reason_and_entry_failure);
+    const bool ept_violation = reason == ExitReason::EptViolation;
+    const bool has_gpa = ept_violation || reason == ExitReason::EptMisconfiguration;
+    const bool has_gla = ept_violation && (record.qualification & gla_valid) != 0;
+    addresses = {has_gla ? record.guest_linear : 0,
+                 has_gpa ? record.guest_physical : 0};
+    return nested_internal::IsCanonicalAddress(
+               addresses.linear, vcpu.capabilities.linear_address_bits) &&
+           nested_internal::IsPhysicalAddress(
+               addresses.physical, vcpu.capabilities.max_physical_address_bits);
+}
+
 }  // namespace
 
 bool IsVmxInstructionShapeValid(const VmxInstruction* instruction) {
@@ -678,12 +702,22 @@ NestedResult ReflectNestedExit(NestedVcpu* vcpu,
         return nested_internal::GenerationExhausted(
             vcpu, exit_record->instruction_length);
     }
+    ReflectedExitAddresses addresses = {};
+    if (!NormalizeReflectedEptAddresses(*vcpu, *exit_record, addresses)) {
+        return nested_internal::MakeResult(
+            HvStatus::InvalidParameter, NestedAction::QuarantineSession, 0U,
+            0U, 0, 0);
+    }
     nested_internal::SetVmcsReadOnly(vmcs, kVmcsFieldExitReason,
                                      exit_record->reason);
     nested_internal::SetVmcsReadOnly(vmcs, kVmcsFieldExitQualification,
                                      exit_record->qualification);
-    nested_internal::SetVmcsReadOnly(vmcs, 0x440CU,
+    nested_internal::SetVmcsReadOnly(vmcs, kVmcsFieldVmExitInstructionLength,
                                      exit_record->instruction_length);
+    nested_internal::SetVmcsReadOnly(vmcs, kVmcsFieldGuestLinearAddress,
+                                    addresses.linear);
+    nested_internal::SetVmcsReadOnly(vmcs, kVmcsFieldGuestPhysicalAddress,
+                                    addresses.physical);
     vcpu->l2_running = 0;
     if (!nested_internal::AdvanceNestedGeneration(vcpu)) {
         return nested_internal::GenerationExhausted(

@@ -273,6 +273,7 @@ constexpr u32 kVmcsFieldVmwriteBitmapAddress = 0x2028U;
 constexpr u32 kVmcsFieldXssExitingBitmap = 0x202CU;
 constexpr u32 kVmcsFieldTscMultiplier = 0x2032U;
 constexpr u32 kVmcsFieldTertiaryControls = 0x2034U;
+constexpr u32 kVmcsFieldGuestPhysicalAddress = 0x2400U;
 constexpr u32 kVmcsFieldGuestVmcsLinkPointer = 0x2800U;
 constexpr u32 kVmcsFieldGuestDebugctl = 0x2802U;
 constexpr u32 kVmcsFieldGuestPat = 0x2804U;

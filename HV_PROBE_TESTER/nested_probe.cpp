@@ -8,6 +8,7 @@
 
 #include "guest_operand_probe.h"
 #include "knhv_control_ioctl.h"
+#include "knhv_exit.h"
 
 namespace {
 
@@ -33,7 +34,7 @@ struct ProbeState {
     unsigned failed = 0;
 };
 
-struct VmcsWrite {
+struct VmcsFieldValue {
     const char* name;
     knhv::u32 encoding;
     knhv::u64 value;
@@ -337,7 +338,7 @@ bool ExpectResult(ProbeState* state, const char* name,
 
 bool WriteVmcsField(HANDLE device, knhv::u64* request_id,
                     const knhv::HvSessionKey& session,
-                    const VmcsWrite& write, ProbeState* state) {
+                    const VmcsFieldValue& write, ProbeState* state) {
     if (request_id == nullptr) return false;
     knhv::VmxInstruction instruction = MakeInstruction(knhv::VmxOpcode::Vmwrite);
     instruction.encoding = write.encoding;
@@ -348,6 +349,29 @@ bool WriteVmcsField(HANDLE device, knhv::u64* request_id,
     }
     return ExpectResult(state, write.name, result, knhv::HvStatus::Success,
                         knhv::NestedAction::ResumeL1);
+}
+
+bool ExpectVmcsReadback(HANDLE device, knhv::u64& request_id,
+                        const knhv::HvSessionKey& session,
+                        const VmcsFieldValue& expected, ProbeState* state) {
+    auto instruction = MakeInstruction(knhv::VmxOpcode::Vmread);
+    instruction.flags = knhv::kInstructionOperandIsRegister;
+    instruction.encoding = expected.encoding;
+    knhv::NestedResult result = {};
+    if (!SendInstruction(device, request_id++, session, instruction, &result)) {
+        return false;
+    }
+    const bool matches = result.status == knhv::HvStatus::Success &&
+                         result.action == knhv::NestedAction::ResumeL1 &&
+                         result.value == expected.value;
+    Check(state, expected.name, matches);
+    if (!matches) {
+        std::printf("      field=0x%X status=%u expected=0x%llX actual=0x%llX\n",
+                    expected.encoding, static_cast<unsigned>(result.status),
+                    static_cast<unsigned long long>(expected.value),
+                    static_cast<unsigned long long>(result.value));
+    }
+    return matches;
 }
 
 bool CheckGuestOperandSequence(HANDLE device, knhv::u64& request_id,
@@ -397,7 +421,7 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
         return false;
     }
 
-    const VmcsWrite entry_state[] = {
+    const VmcsFieldValue entry_state[] = {
         {"VMWRITE pin controls", knhv::kVmcsFieldPinControls, 0U},
         {"VMWRITE primary controls", knhv::kVmcsFieldPrimaryControls,
          kPrimaryActivateSecondary},
@@ -419,7 +443,7 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
         {"VMWRITE EPTP", knhv::kVmcsFieldEptPointer,
          0x5000U | 6ULL | (3ULL << 3)},
     };
-    for (const VmcsWrite& write : entry_state) {
+    for (const VmcsFieldValue& write : entry_state) {
         if (!WriteVmcsField(device, request_id, session, write, state)) {
             return false;
         }
@@ -435,30 +459,30 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
     knhv::NestedExitRecord exit_record = {};
     exit_record.version = knhv::kNestedModelVersion;
     exit_record.size = static_cast<knhv::u32>(sizeof(exit_record));
-    exit_record.reason = 10U;
-    exit_record.instruction_length = 2U;
-    exit_record.qualification = 0x1234U;
+    exit_record.reason = static_cast<knhv::u32>(knhv::ExitReason::EptViolation);
+    exit_record.qualification = 1U | (1U << 7U) | (1U << 8U);
+    exit_record.guest_linear = 0xA123U;
+    exit_record.guest_physical = 0x6123U;
     if (!ReflectExit(device, (*request_id)++, session, exit_record, &result) ||
-        !ExpectResult(state, "reflect first L2 exit", result,
+        !ExpectResult(state, "reflect modeled EPT violation", result,
                       knhv::HvStatus::Success,
                       knhv::NestedAction::ReflectVmexit)) {
         return false;
     }
 
-    instruction = MakeInstruction(knhv::VmxOpcode::Vmread);
-    instruction.flags = knhv::kInstructionOperandIsRegister;
-    instruction.encoding = knhv::kVmcsFieldExitReason;
-    if (!SendInstruction(device, (*request_id)++, session, instruction, &result) ||
-        !ExpectResult(state, "VMREAD exit reason", result,
-                      knhv::HvStatus::Success,
-                      knhv::NestedAction::ResumeL1) ||
-        result.value != exit_record.reason) {
-        if (result.value != exit_record.reason) {
-            Check(state, "VMREAD returns reflected exit reason", false);
-        }
-        return false;
+    const VmcsFieldValue exit_fields[] = {
+        {"VMREAD reflected exit reason", knhv::kVmcsFieldExitReason,
+         exit_record.reason},
+        {"VMREAD reflected exit qualification", knhv::kVmcsFieldExitQualification,
+         exit_record.qualification},
+        {"VMREAD reflected guest linear address", knhv::kVmcsFieldGuestLinearAddress,
+         exit_record.guest_linear},
+        {"VMREAD reflected guest physical address", knhv::kVmcsFieldGuestPhysicalAddress,
+         exit_record.guest_physical},
+    };
+    for (const auto& field : exit_fields) {
+        if (!ExpectVmcsReadback(device, *request_id, session, field, state)) return false;
     }
-    Check(state, "VMREAD returns reflected exit reason", true);
 
     instruction = MakeInstruction(knhv::VmxOpcode::Vmresume);
     if (!SendInstruction(device, (*request_id)++, session, instruction, &result) ||
@@ -467,11 +491,23 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
         return false;
     }
 
-    exit_record.reason = 12U;
+    exit_record.reason = static_cast<knhv::u32>(knhv::ExitReason::Hlt);
+    exit_record.instruction_length = 1U;
+    exit_record.qualification = 0;
+    exit_record.guest_linear = 0;
+    exit_record.guest_physical = 0;
     if (!ReflectExit(device, (*request_id)++, session, exit_record, &result) ||
-        !ExpectResult(state, "reflect second L2 exit", result,
+        !ExpectResult(state, "reflect modeled HLT exit", result,
                       knhv::HvStatus::Success,
                       knhv::NestedAction::ReflectVmexit)) {
+        return false;
+    }
+    if (!ExpectVmcsReadback(device, *request_id, session,
+                            {"VMREAD cleared guest linear address",
+                             knhv::kVmcsFieldGuestLinearAddress, 0}, state) ||
+        !ExpectVmcsReadback(device, *request_id, session,
+                            {"VMREAD cleared guest physical address",
+                             knhv::kVmcsFieldGuestPhysicalAddress, 0}, state)) {
         return false;
     }
 

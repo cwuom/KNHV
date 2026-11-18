@@ -1,5 +1,6 @@
 #include "test_support.h"
 #include "nested_test_fixture.h"
+#include "knhv_exit.h"
 #include "knhv_vmx_arch.h"
 
 namespace knhv_tests {
@@ -281,6 +282,90 @@ void CheckFailedResumePreservesExitState(TestState& state) {
               knhv::NestedAction::EnterL2);
 }
 
+knhv::NestedExitRecord MakeEptAddressExit() {
+    knhv::NestedExitRecord record = {};
+    record.version = knhv::kNestedModelVersion;
+    record.size = sizeof(record);
+    record.reason = static_cast<knhv::u32>(knhv::ExitReason::EptViolation);
+    record.qualification = 1U | (1U << 7U) | (1U << 8U);
+    record.guest_linear = 0xFFFF80000000ABCDULL;
+    record.guest_physical = 0x123456789ABCULL;
+    return record;
+}
+
+void CheckEptExitAddresses(TestState& state) {
+    using knhv::HvStatus;
+    using knhv::NestedAction;
+    using knhv::VmxOpcode;
+    constexpr auto gla = knhv::kVmcsFieldGuestLinearAddress;
+    constexpr auto gpa = knhv::kVmcsFieldGuestPhysicalAddress;
+    NestedFixture fixture;
+    const bool launched = fixture.Start() && fixture.EntryState() &&
+        fixture.Run(VmxOpcode::Vmlaunch).action == NestedAction::EnterL2;
+    auto record = MakeEptAddressExit();
+    const auto reflected = knhv::ReflectNestedExit(&fixture.cpu, &record);
+    const auto linear = fixture.ReadField(gla);
+    const auto physical = fixture.ReadField(gpa);
+    Check(state, "EPT violation exposes the full guest addresses through VMREAD",
+          launched && reflected.action == NestedAction::ReflectVmexit &&
+              linear.status == HvStatus::Success && linear.value == record.guest_linear &&
+              physical.status == HvStatus::Success && physical.value == record.guest_physical);
+    const auto high = fixture.ReadField(gpa + 1U);
+    const auto write = fixture.WriteField(gpa, 0);
+    Check(state, "EPT guest physical address has a read-only high access",
+          high.status == HvStatus::Success && high.value == (record.guest_physical >> 32U) &&
+              write.status == HvStatus::VmfailValid && write.instruction_error == 13U);
+    fixture.WriteField(knhv::kVmcsFieldGuestRflags, 0);
+    Check(state, "failed VMRESUME preserves the previous EPT exit addresses",
+          fixture.Run(VmxOpcode::Vmresume).action == NestedAction::ReflectVmexit &&
+              fixture.ReadField(gla).value == record.guest_linear &&
+              fixture.ReadField(gpa).value == record.guest_physical);
+    fixture.WriteField(knhv::kVmcsFieldGuestRflags, 2);
+
+    record.guest_physical = 0;
+    record.qualification = 1U;
+    Check(state, "EPT exit without a defined GLA preserves GPA zero and clears stale GLA",
+          fixture.Run(VmxOpcode::Vmresume).action == NestedAction::EnterL2 &&
+              knhv::ReflectNestedExit(&fixture.cpu, &record).status == HvStatus::Success &&
+              fixture.ReadField(gla).value == 0 && fixture.ReadField(gpa).value == 0);
+
+    record.reason = static_cast<knhv::u32>(knhv::ExitReason::EptMisconfiguration);
+    record.guest_physical = 0x7654;
+    record.qualification = 0;
+    Check(state, "EPT misconfiguration reports the GPA in the software profile",
+          fixture.Run(VmxOpcode::Vmresume).action == NestedAction::EnterL2 &&
+              knhv::ReflectNestedExit(&fixture.cpu, &record).status == HvStatus::Success &&
+              fixture.ReadField(gpa).value == record.guest_physical &&
+              fixture.ReadField(gla).value == 0);
+    Check(state, "ordinary exit does not leave an EPT address from a previous exit",
+          fixture.Run(VmxOpcode::Vmresume).action == NestedAction::EnterL2 && fixture.Exit() &&
+              fixture.ReadField(gpa).value == 0 && fixture.ReadField(gla).value == 0);
+}
+
+void CheckRejectedEptExitAddresses(TestState& state) {
+    using knhv::HvStatus;
+    using knhv::NestedAction;
+    using knhv::VmxOpcode;
+    NestedFixture fixture;
+    const bool running = fixture.Start() && fixture.EntryState() &&
+        fixture.Run(VmxOpcode::Vmlaunch).action == NestedAction::EnterL2;
+    const auto generation = fixture.cpu.generation;
+    const auto valid = MakeEptAddressExit();
+    auto oversized = valid;
+    oversized.guest_physical = 1ULL << fixture.cpu.capabilities.max_physical_address_bits;
+    auto noncanonical = valid;
+    noncanonical.guest_linear = 0x0000800000000000ULL;
+    Check(state, "malformed defined EPT exit addresses do not commit any fields",
+          running &&
+              knhv::ReflectNestedExit(&fixture.cpu, &oversized).status == HvStatus::InvalidParameter &&
+              knhv::ReflectNestedExit(&fixture.cpu, &noncanonical).status == HvStatus::InvalidParameter &&
+              fixture.cpu.l2_running != 0 && fixture.cpu.generation == generation &&
+              fixture.ReadField(knhv::kVmcsFieldExitReason).value == 0);
+    Check(state, "a valid EPT packet can be reflected after a rejected one",
+          knhv::ReflectNestedExit(&fixture.cpu, &valid).status == HvStatus::Success &&
+              fixture.cpu.l2_running == 0 && fixture.cpu.generation == generation + 1U);
+}
+
 }  // namespace
 
 void RunVmxArchSemanticsContract(TestState& state) {
@@ -297,6 +382,8 @@ void RunVmxArchSemanticsContract(TestState& state) {
     CheckOutsideVmxOperation(state);
     CheckUnimplementedMsrTransfer(state);
     CheckFailedResumePreservesExitState(state);
+    CheckEptExitAddresses(state);
+    CheckRejectedEptExitAddresses(state);
 }
 
 }  // namespace knhv_tests
