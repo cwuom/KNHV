@@ -601,6 +601,11 @@ if(KNHV_BUILD_TESTS)
                 -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/nested_performance_gate_test.ps1"
                 -FixtureDirectory "${CMAKE_CURRENT_BINARY_DIR}/performance-gate-fixtures")
         set_tests_properties(KNHV_NestedPerformanceGateTests PROPERTIES TIMEOUT 60)
+        add_test(NAME KNHV_NestedProbeEvidenceTests
+            COMMAND "${KNHV_WINDOWS_POWERSHELL}" -NoProfile -NonInteractive
+                -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/nested_probe_evidence_test.ps1"
+                -FixtureDirectory "${CMAKE_CURRENT_BINARY_DIR}/probe-evidence-fixtures")
+        set_tests_properties(KNHV_NestedProbeEvidenceTests PROPERTIES TIMEOUT 60)
     endif()
 
     add_executable(KNHV_NestedProbe

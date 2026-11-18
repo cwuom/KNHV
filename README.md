@@ -247,6 +247,39 @@ detaches, resets, or transfers data to a physical device. Comparison mode
 requires matching workload, scope, configuration, and host provenance before
 reporting a result.
 
+### 🧪 Isolated VHD probe evidence
+
+Keep the original `caps.txt`, `nested-v1.txt`, `nested-v2.txt`, and
+`service-stopped.txt` from one run of the candidate on the isolated VHD.
+Save the last file with `sc.exe query <service-name>` after stopping the service.
+Record the exact binary path from `sc.exe qc` and retain the WinDbg log for
+review against the loaded module.
+
+Save `capture.json` beside the original logs with these fields.
+
+| Field | Value |
+| --- | --- |
+| `schema` | `knhv-isolated-probe-capture-1` |
+| `service_name` | Service name used in the run |
+| `driver_sha256`, `probe_sha256` | SHA-256 of the SYS at the configured binary path and the EXE that ran |
+| `caps_exit`, `v1_exit`, `v2_exit` | The three integer exit codes saved immediately after each probe |
+| `stop_exit`, `service_query_exit` | The integer exit codes from `sc.exe stop` and the final `sc.exe query` |
+| `log_sha256` | SHA-256 values of the original logs under keys `caps`, `v1`, `v2`, `service` |
+
+Validate the copied records against the independently obtained hashes for the
+exact candidate binaries, including any test signature applied before running.
+
+```powershell
+.\tools\Test-NestedProbeEvidence.ps1 -EvidenceDirectory .\capture `
+    -ExpectedDriverSha256 $driverHash -ExpectedProbeSha256 $probeHash `
+    -ServiceName $serviceName
+```
+
+The result covers the isolated Windows IOCTL probe. Exit codes `0`, `1`,
+and `2` indicate `pass`, `fail`, and `blocked`. Review the service binary
+path and WinDbg record separately to establish which kernel module loaded.
+The verifier reads the original UTF-8 or UTF-16LE logs without rewriting them.
+
 ### 📊 Nested performance comparisons from target data
 
 `Compare-NestedPerformance.ps1` evaluates N1 against the applicable B0 and B1
