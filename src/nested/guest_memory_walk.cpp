@@ -183,10 +183,10 @@ GuestMemoryResult WalkGuestLinear(
     const GuestAddressSpace& space, const GuestPhysicalMemory& memory,
     u64 linear, GuestAccess access, GuestOperandSegment segment,
     GuestLinearTranslation* translation) {
+    if (translation != nullptr) *translation = {};
     auto result = Validate(space, memory, access, segment);
     if (result.outcome != GuestMemoryOutcome::Success) return result;
     if (translation == nullptr) return Result(GuestMemoryOutcome::L0Failure);
-    *translation = {};
     if (!IsCanonical(space, linear)) return AddressFault(linear, segment);
     u64 table = space.cr3 & kEntryAddress;
     bool writable = true;

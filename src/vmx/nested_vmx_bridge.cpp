@@ -19,91 +19,6 @@ void CopyControl(const knhv::VmxControlCapability& source, u32* allowed0,
     *allowed1 = static_cast<u32>(source.allowed_one);
 }
 
-bool IsNestedAccessValid(u32 access) {
-    return access == static_cast<u32>(knhv::NestedMemoryAccess::Read) ||
-           access == static_cast<u32>(knhv::NestedMemoryAccess::Write);
-}
-
-bool NativeTranslate(void* context, u64 linear, u64* guest_physical,
-                     u32 access) {
-    if (context == nullptr || guest_physical == nullptr ||
-        !IsNestedAccessValid(access) || !IsCanonical(linear)) {
-        return false;
-    }
-    if (!MmIsAddressValid(
-            const_cast<void*>(reinterpret_cast<const void*>(linear)))) {
-        return false;
-    }
-    __try {
-        const PHYSICAL_ADDRESS physical =
-            MmGetPhysicalAddress(
-                const_cast<void*>(reinterpret_cast<const void*>(linear)));
-        const VcpuContext* vcpu = static_cast<const VcpuContext*>(context);
-        const u32 bits = vcpu->NestedState != nullptr
-                             ? vcpu->NestedState->capabilities
-                                   .max_physical_address_bits
-                             : QueryPhysicalAddressBits();
-        if (bits < 64U && (static_cast<u64>(physical.QuadPart) >> bits) != 0) {
-            return false;
-        }
-        *guest_physical = static_cast<u64>(physical.QuadPart);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return true;
-}
-
-bool NativeRead(void* context, u64 guest_physical, void* destination,
-                u32 length) {
-    const u32 page_offset =
-        static_cast<u32>(guest_physical & (PAGE_SIZE - 1));
-    if (context == nullptr || destination == nullptr || length == 0 ||
-        length > static_cast<u32>(PAGE_SIZE) - page_offset) {
-        return false;
-    }
-    PHYSICAL_ADDRESS physical = {};
-    physical.QuadPart = static_cast<LONGLONG>(guest_physical &
-                                               ~(static_cast<u64>(PAGE_SIZE) -
-                                                 1ULL));
-    const void* page = MmGetVirtualForPhysical(physical);
-    if (page == nullptr) return false;
-    const u8* source = static_cast<const u8*>(page) + page_offset;
-    if (!MmIsAddressValid(const_cast<u8*>(source))) return false;
-    __try {
-        RtlCopyMemory(destination, source, length);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return true;
-}
-
-bool NativeWrite(void* context, u64 guest_physical, const void* source,
-                 u32 length) {
-    const u32 page_offset =
-        static_cast<u32>(guest_physical & (PAGE_SIZE - 1));
-    if (context == nullptr || source == nullptr || length == 0 ||
-        length > static_cast<u32>(PAGE_SIZE) - page_offset) {
-        return false;
-    }
-    PHYSICAL_ADDRESS physical = {};
-    physical.QuadPart = static_cast<LONGLONG>(guest_physical &
-                                               ~(static_cast<u64>(PAGE_SIZE) -
-                                                 1ULL));
-    void* page = MmGetVirtualForPhysical(physical);
-    if (page == nullptr) return false;
-    u8* destination = static_cast<u8*>(page) + page_offset;
-    if (!MmIsAddressValid(destination)) return false;
-    __try {
-        RtlCopyMemory(destination, source, length);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return true;
-}
-
 bool BuildCapabilities(const knhv::VmxCapabilitySample& sample,
                         knhv::NestedCapabilities* capabilities) {
     if (capabilities == nullptr ||
@@ -230,12 +145,8 @@ bool InitializeNativeNestedVcpu(VcpuContext* vcpu) {
         InterlockedExchange(&vcpu->NestedStateReady, 0);
         return false;
     }
-    knhv::NestedMemory memory = {};
-    memory.context = vcpu;
-    memory.translate = NativeTranslate;
-    memory.read = NativeRead;
-    memory.write = NativeWrite;
-    knhv::InitializeNestedVcpu(vcpu->NestedState, &capabilities, &memory);
+    // memory operands must fail until the vCPU has owned, resident backing
+    knhv::InitializeNestedVcpu(vcpu->NestedState, &capabilities, nullptr);
     const u64 features = knhv::GetVmxCapabilityFeatureFlags(
         &vcpu->NestedCapabilitySample);
     knhv::NestedAdmissionDecision admission = {};
@@ -321,6 +232,17 @@ bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
             return false;
         }
         return InjectUndefinedOrAbort(context, instruction_length);
+    }
+    const auto& memory = vcpu->NestedState->memory;
+    if (memory.translate == nullptr || memory.read == nullptr ||
+        memory.write == nullptr) {
+        // unbound backing makes the interface unavailable before operand access
+        knhv::NestedResult unavailable = {};
+        unavailable.status = knhv::HvStatus::NestedUnavailable;
+        unavailable.action = knhv::NestedAction::InjectUndefinedInstruction;
+        RecordNestedResult(vcpu, decoded, unavailable);
+        InjectGuestException(context, 6, false);
+        return false;
     }
     knhv::NestedResult result = knhv::DispatchNestedInstruction(
         vcpu->NestedState, &decoded.model);

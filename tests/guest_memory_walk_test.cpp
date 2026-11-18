@@ -184,15 +184,24 @@ void CheckTransfers(TestState& state) {
     Check(state, "guest memory profiles leave page table A/D unchanged",
           entry == 0x8007);
     memory.denied_write = 0xB000;
-    result = knhv::WriteGuestMemory(space, backing, 0xFFC, source.data(), 8);
+    result = knhv::WriteGuestMemory(space, backing, 0xFFC, expected.data(), 8);
     Check(state, "guest memory backing write failure stays an L0 failure",
           result.outcome == Outcome::L0Failure &&
-              result.transferred_bytes == 4 && !result.fault.updates_cr2);
-    memory.denied_read = 0xB000;
-    result = knhv::ReadGuestMemory(space, backing, 0xFFC, buffer.data(), 8);
-    Check(state, "guest memory backing read failure preserves progress",
-          result.outcome == Outcome::L0Failure &&
-              result.transferred_bytes == 4);
+              result.transferred_bytes == 4 && !result.fault.updates_cr2 &&
+              std::memcmp(memory.bytes.data() + 0x8FFC, expected.data(), 4) == 0 &&
+              std::memcmp(memory.bytes.data() + 0xB000, source.data() + 4, 4) == 0);
+    const std::array<knhv::u8, 8> prefix_only{{1, 2, 3, 4, 0xCC, 0xCC, 0xCC, 0xCC}};
+    for (const knhv::u64 denied : {0xB000ULL, 0x4008ULL}) {
+        memory.denied_read = denied;
+        buffer.fill(0xCC);
+        result = knhv::ReadGuestMemory(space, backing, 0xFFC, buffer.data(), 8);
+        Check(state, "second-page backing failure preserves only the read prefix",
+              result.outcome == Outcome::L0Failure &&
+                  result.transferred_bytes == 4 && buffer == prefix_only &&
+                  result.fault.vector == 0 && result.fault.error_code == 0 &&
+                  result.fault.linear == 0 && !result.fault.has_error_code &&
+                  !result.fault.updates_cr2);
+    }
     memory.denied_read = 0x1000;
     result = knhv::ReadGuestMemory(space, backing, 0x123, buffer.data(), 1);
     Check(state, "guest memory page table backing failure is not guest PF",
@@ -373,14 +382,20 @@ void CheckCanonicalAndInvalid(TestState& state) {
     result = knhv::ReadGuestMemory(space, backing, 0x123, &value, 0);
     Check(state, "guest memory rejects empty ranges",
           result.outcome == Outcome::L0Failure);
-    result = knhv::ReadGuestMemory(space, backing, ~0ULL, &value, 2);
+    std::array<knhv::u8, 2> sentinel{{0xA5, 0x5A}};
+    std::array<knhv::u8, 2> buffer = sentinel;
+    memory.reads = 0;
+    result = knhv::ReadGuestMemory(space, backing, ~0ULL, buffer.data(), 2);
     Check(state, "guest memory rejects linear range wrap without transfer",
-          Fault(result, 13, 0, ~0ULL));
-    knhv::GuestLinearTranslation translation{};
+          Fault(result, 13, 0, ~0ULL) && memory.reads == 0 && buffer == sentinel);
+    knhv::GuestLinearTranslation translation{0x8123, 0x1000};
     result = knhv::WalkGuestLinear(space, backing, 0x123,
         static_cast<Access>(99), Segment::Data, &translation);
     Check(state, "guest memory rejects invalid access kinds",
           result.outcome == Outcome::L0Failure);
+    Check(state, "guest memory invalid walks invalidate earlier translations",
+          translation.guest_physical == 0 && translation.page_size == 0 &&
+              memory.reads == 0);
     result = knhv::WalkGuestLinear(space, backing, 0x123,
         Access::Read, Segment::Data, nullptr);
     Check(state, "guest memory rejects null translation outputs",
@@ -473,10 +488,18 @@ void CheckProfileBoundaries(TestState& state) {
     Check(state, "guest memory rejects an empty address-space snapshot",
           read().outcome == Outcome::L0Failure);
     space = Space();
+    const std::array<knhv::u8, 2> sentinel{{0xA5, 0x5A}};
+    auto buffer = sentinel;
+    Put(memory, 0x17F8, 0x2007);
+    Put(memory, 0x2FF8, 0x3007);
+    Put(memory, 0x3FF8, 0x4007);
+    Put(memory, 0x4FF8, 0x8007);
+    memory.reads = 0;
     auto result = knhv::ReadGuestMemory(space, backing,
-        0x00007FFFFFFFFFFFULL, &value, 2);
+        0x00007FFFFFFFFFFFULL, buffer.data(), 2);
     Check(state, "guest memory checks canonical end before copying",
-          Fault(result, 13, 0, 0x0000800000000000ULL));
+          Fault(result, 13, 0, 0x0000800000000000ULL) &&
+              memory.reads == 0 && buffer == sentinel);
     result = knhv::ReadGuestMemory(space, backing, 0x123, &value, 1,
         Access::Read, static_cast<Segment>(99));
     Check(state, "guest memory rejects invalid segment classifications",

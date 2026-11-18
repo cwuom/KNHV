@@ -65,6 +65,7 @@ struct GuestLinearTranslation {
     u64 page_size;
 };
 
+// a failed walk clears the output when one was supplied
 GuestMemoryResult WalkGuestLinear(
     const GuestAddressSpace& space, const GuestPhysicalMemory& memory,
     u64 linear, GuestAccess access, GuestOperandSegment segment,
