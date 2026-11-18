@@ -1,6 +1,9 @@
 #include "test_support.h"
 
 #include "knhv_interrupt.h"
+#include "knhv_time.h"
+
+#include <cstring>
 
 namespace knhv_tests {
 namespace {
@@ -129,6 +132,110 @@ void CheckBlockingAndBounds(TestState& state) {
           !knhv::IsInterruptEventValid(&invalid));
 }
 
+void CheckStaleInterruptDecision(TestState& state) {
+    auto interrupts = MakeState();
+    const auto external = MakeEvent(knhv::InterruptKind::External, 0x40, 1);
+    knhv::InterruptDecision decision = {};
+    const bool selected = knhv::EnqueueInterrupt(&interrupts, &external) ==
+                              knhv::InterruptStatus::Ready &&
+                          knhv::SelectInterrupt(&interrupts, 9, &decision) ==
+                              knhv::InterruptStatus::Ready;
+    interrupts.interruptibility = knhv::kInterruptBlockBySti;
+    const bool deferred = !knhv::CommitInterruptInjection(&interrupts, &decision) &&
+                          interrupts.pending_count == 1;
+    Check(state, "an interrupt blocked after selection stays pending",
+          selected && deferred);
+
+    interrupts.interruptibility = 0;
+    if (interrupts.pending_count != 0) {
+        knhv::CommitInterruptInjection(&interrupts, &decision);
+    }
+    const auto before = interrupts;
+    Check(state, "a consumed interrupt sequence cannot reenter the same generation",
+          knhv::EnqueueInterrupt(&interrupts, &external) == knhv::InterruptStatus::Conflict &&
+              !knhv::CommitInterruptInjection(&interrupts, &decision) &&
+              std::memcmp(&interrupts, &before, sizeof(before)) == 0);
+    const auto fresh = MakeEvent(knhv::InterruptKind::External, 0x40, 2);
+    Check(state, "a new interrupt uses the next unused sequence",
+          knhv::EnqueueInterrupt(&interrupts, &fresh) == knhv::InterruptStatus::Ready &&
+              interrupts.next_sequence == 3);
+}
+
+void CheckDeadlineQueueHandoff(TestState& state) {
+    using knhv::InterruptStatus;
+    using knhv::NestedTimeResultCode;
+    auto interrupts = MakeState();
+    knhv::NestedTimeState time = {};
+    knhv::InitializeNestedTimeState(9, &time);
+    Check(state, "arming a deadline retains the accepted sample as the monotonic floor",
+          knhv::ArmNestedTimeDeadline(&time, 9, 100, 200) == NestedTimeResultCode::Success &&
+              time.last_virtual_tsc == 100 &&
+              knhv::ArmNestedTimeDeadline(&time, 9, 99, 201) == NestedTimeResultCode::NonMonotonic &&
+              time.deadline_virtual_tsc == 200);
+    Check(state, "a future deadline leaves the software queue intact",
+          knhv::QueueExpiredNestedTimeDeadline(&time, &interrupts, 9, 199, 0x60, 23) ==
+              InterruptStatus::NoPending &&
+              interrupts.pending_count == 0 && time.deadline_virtual_tsc == 200);
+    const auto untouched = time;
+    Check(state, "timer handoff rejects a different generation or invalid vector",
+          knhv::QueueExpiredNestedTimeDeadline(&time, &interrupts, 8, 200, 0x60, 23) ==
+              InterruptStatus::GenerationMismatch &&
+              knhv::QueueExpiredNestedTimeDeadline(&time, &interrupts, 9, 200, 0, 23) ==
+              InterruptStatus::Invalid &&
+              interrupts.pending_count == 0 &&
+              std::memcmp(&time, &untouched, sizeof(time)) == 0);
+    interrupts.interruptibility = knhv::kInterruptBlockBySti;
+    Check(state, "an elapsed deadline moves into the queue exactly once",
+          knhv::QueueExpiredNestedTimeDeadline(&time, &interrupts, 9, 200, 0x60, 23) ==
+              InterruptStatus::Ready &&
+              time.deadline_virtual_tsc == 0 && time.last_virtual_tsc == 200 &&
+              knhv::QueueExpiredNestedTimeDeadline(&time, &interrupts, 9, 201, 0x60, 23) ==
+              InterruptStatus::NoPending && interrupts.pending_count == 1 &&
+              interrupts.pending[0].kind == static_cast<knhv::u32>(knhv::InterruptKind::Virtual) &&
+              interrupts.pending[0].source_id == 23);
+    knhv::InterruptDecision decision = {};
+    const bool waits = knhv::SelectInterrupt(&interrupts, 9, &decision) == InterruptStatus::Blocked;
+    interrupts.interruptibility = 0;
+    Check(state, "a timer event survives until its interrupt window opens",
+          waits && knhv::SelectInterrupt(&interrupts, 9, &decision) == InterruptStatus::Ready &&
+              decision.vector == 0x60 && knhv::CommitInterruptInjection(&interrupts, &decision) &&
+              knhv::SelectInterrupt(&interrupts, 9, &decision) == InterruptStatus::NoPending);
+}
+
+void CheckDeadlineQueueRetry(TestState& state) {
+    using knhv::InterruptStatus;
+    knhv::NestedTimeState time = {};
+    knhv::InitializeNestedTimeState(9, &time);
+    knhv::ArmNestedTimeDeadline(&time, 9, 100, 200);
+    const auto armed = time;
+    auto interrupts = MakeState();
+    for (knhv::u32 sequence = 1; sequence <= knhv::kInterruptQueueDepth; ++sequence) {
+        const auto event = MakeEvent(knhv::InterruptKind::External, 0x40, sequence);
+        knhv::EnqueueInterrupt(&interrupts, &event);
+    }
+    const auto full = interrupts;
+    Check(state, "a full queue preserves the elapsed deadline for retry",
+          knhv::QueueExpiredNestedTimeDeadline(&time, &interrupts, 9, 200, 0x60, 23) ==
+              InterruptStatus::QueueFull &&
+              std::memcmp(&time, &armed, sizeof(time)) == 0 &&
+              std::memcmp(&interrupts, &full, sizeof(full)) == 0);
+    knhv::InterruptDecision decision = {};
+    Check(state, "capacity restored after draining lets the same deadline queue",
+          knhv::SelectInterrupt(&interrupts, 9, &decision) == InterruptStatus::Ready &&
+              knhv::CommitInterruptInjection(&interrupts, &decision) &&
+              knhv::QueueExpiredNestedTimeDeadline(&time, &interrupts, 9, 200, 0x60, 23) ==
+              InterruptStatus::Ready &&
+              interrupts.pending_count == knhv::kInterruptQueueDepth && time.flags == 0);
+
+    auto exhausted = MakeState();
+    exhausted.next_sequence = ~0ULL;
+    time = armed;
+    Check(state, "sequence exhaustion preserves the elapsed deadline and empty queue",
+          knhv::QueueExpiredNestedTimeDeadline(&time, &exhausted, 9, 200, 0x60, 23) ==
+              InterruptStatus::Conflict &&
+              std::memcmp(&time, &armed, sizeof(time)) == 0 && exhausted.pending_count == 0);
+}
+
 void CheckPostedInterrupts(TestState& state) {
     knhv::InterruptState interrupt_state = MakeState();
     knhv::PostedInterruptDescriptor descriptor = MakePosted();
@@ -207,6 +314,9 @@ void CheckPostedInterruptBatchFailures(TestState& state) {
 void RunInterruptModelContract(TestState& state) {
     CheckEventQueue(state);
     CheckBlockingAndBounds(state);
+    CheckStaleInterruptDecision(state);
+    CheckDeadlineQueueHandoff(state);
+    CheckDeadlineQueueRetry(state);
     CheckPostedInterrupts(state);
     CheckPostedInterruptBatchFailures(state);
 }

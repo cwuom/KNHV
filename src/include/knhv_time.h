@@ -4,6 +4,9 @@
 
 namespace knhv {
 
+enum class InterruptStatus : u32;
+struct InterruptState;
+
 using i64 = signed __int64;
 
 constexpr u32 kTimeContractVersion = 1U;
@@ -111,6 +114,10 @@ bool DisarmNestedTimeDeadline(NestedTimeState* state,
 NestedTimeResultCode CheckNestedTimeDeadline(const NestedTimeState* state,
                                              u64 expected_generation,
                                              u64 virtual_tsc);
+// serialize both states so an expired deadline is consumed with its queue entry
+InterruptStatus QueueExpiredNestedTimeDeadline(
+    NestedTimeState* state, InterruptState* interrupts, u64 expected_generation,
+    u64 virtual_tsc, u32 vector, u64 source_id);
 bool AdvanceNestedTimeGeneration(NestedTimeState* state,
                                  u64 expected_generation);
 

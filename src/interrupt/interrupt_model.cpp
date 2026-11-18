@@ -151,17 +151,12 @@ InterruptStatus EnqueueInterrupt(InterruptState* state,
     if (state->pending_count >= kInterruptQueueDepth) {
         return InterruptStatus::QueueFull;
     }
-    for (u32 index = 0; index < state->pending_count; ++index) {
-        if (state->pending[index].sequence == event->sequence) {
-            return InterruptStatus::Conflict;
-        }
+    if (event->sequence < state->next_sequence || event->sequence == ~0ULL) {
+        return InterruptStatus::Conflict;
     }
-    if (event->sequence == ~0ULL) return InterruptStatus::Conflict;
     state->pending[state->pending_count] = *event;
     ++state->pending_count;
-    if (event->sequence >= state->next_sequence) {
-        state->next_sequence = event->sequence + 1ULL;
-    }
+    state->next_sequence = event->sequence + 1ULL;
     return InterruptStatus::Ready;
 }
 
@@ -221,6 +216,7 @@ bool CommitInterruptInjection(InterruptState* state,
     }
     for (u32 index = 0; index < state->pending_count; ++index) {
         if (!IsSameEvent(state->pending[index], *decision)) continue;
+        if (IsBlocked(*state, state->pending[index])) return false;
         const auto kind = static_cast<InterruptKind>(decision->kind);
         for (u32 move = index + 1; move < state->pending_count; ++move) {
             state->pending[move - 1] = state->pending[move];

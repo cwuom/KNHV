@@ -107,6 +107,7 @@ struct PostedInterruptDescriptor {
 
 bool IsInterruptEventValid(const InterruptEvent* event);
 bool IsInterruptStateValid(const InterruptState* state);
+// next_sequence is the first sequence that can be accepted in this generation
 InterruptStatus EnqueueInterrupt(InterruptState* state,
                                   const InterruptEvent* event);
 InterruptStatus SelectInterrupt(const InterruptState* state,

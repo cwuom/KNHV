@@ -1,4 +1,5 @@
 #include "knhv_time.h"
+#include "knhv_interrupt.h"
 
 #include <intrin.h>
 
@@ -304,11 +305,10 @@ NestedTimeResultCode ArmNestedTimeDeadline(NestedTimeState* state,
     if (now_virtual_tsc < state->last_virtual_tsc) {
         return NestedTimeResultCode::NonMonotonic;
     }
-    if (deadline_virtual_tsc <= now_virtual_tsc ||
-        (state->last_virtual_tsc != 0 &&
-         deadline_virtual_tsc <= state->last_virtual_tsc)) {
+    if (deadline_virtual_tsc <= now_virtual_tsc) {
         return NestedTimeResultCode::DeadlineExpired;
     }
+    state->last_virtual_tsc = now_virtual_tsc;
     state->deadline_virtual_tsc = deadline_virtual_tsc;
     state->flags |= kNestedTimeDeadlineArmed;
     return NestedTimeResultCode::Success;
@@ -342,6 +342,42 @@ NestedTimeResultCode CheckNestedTimeDeadline(const NestedTimeState* state,
     return virtual_tsc >= state->deadline_virtual_tsc
                ? NestedTimeResultCode::DeadlineExpired
                : NestedTimeResultCode::Success;
+}
+
+InterruptStatus QueueExpiredNestedTimeDeadline(
+    NestedTimeState* state, InterruptState* interrupts, u64 expected_generation,
+    u64 virtual_tsc, u32 vector, u64 source_id) {
+    if (!IsNestedTimeStateValid(state) || !IsInterruptStateValid(interrupts) ||
+        vector < kInterruptVectorFirstExternal || vector >= kInterruptVectorCount) {
+        return InterruptStatus::Invalid;
+    }
+    if (state->generation != expected_generation ||
+        interrupts->generation != expected_generation) {
+        return InterruptStatus::GenerationMismatch;
+    }
+    const auto deadline = CheckNestedTimeDeadline(state, expected_generation, virtual_tsc);
+    if (deadline == NestedTimeResultCode::Success ||
+        deadline == NestedTimeResultCode::DeadlineNotArmed) {
+        return InterruptStatus::NoPending;
+    }
+    if (deadline != NestedTimeResultCode::DeadlineExpired) return InterruptStatus::Invalid;
+
+    NestedTimeState consumed = *state;
+    if (!DisarmNestedTimeDeadline(&consumed, expected_generation)) {
+        return InterruptStatus::Invalid;
+    }
+    consumed.last_virtual_tsc = virtual_tsc;
+    InterruptEvent event = {};
+    event.size = sizeof(event);
+    event.version = kInterruptContractVersion;
+    event.kind = static_cast<u32>(InterruptKind::Virtual);
+    event.vector = vector;
+    event.source_id = source_id;
+    event.generation = expected_generation;
+    event.sequence = interrupts->next_sequence;
+    const auto status = EnqueueInterrupt(interrupts, &event);
+    if (status == InterruptStatus::Ready) *state = consumed;
+    return status;
 }
 
 bool AdvanceNestedTimeGeneration(NestedTimeState* state,
