@@ -78,7 +78,7 @@ function New-ProbeLog([string[]]$Markers) {
     ) -join "`r`n") + "`r`n"
 }
 
-function Add-ResidentSessionFixture($Fixture) {
+function Add-ResidentSessionFixture($Fixture, [bool]$WithVmcsPage) {
     $client = 0
     $releases = @()
     foreach ($mode in @('v1', 'v2')) {
@@ -89,6 +89,11 @@ function Add-ResidentSessionFixture($Fixture) {
             $source = if ($phase -eq 0) { 1 } else { 2 }
             $key = "client=$client generation=9"
             $records += "probe session: $key phase=$phase"
+            if ($WithVmcsPage) {
+                $revision = if ($client -eq 10) { '00000032' } else { '0000001A' }
+                $Fixture.logs.kd += "[KNHV] probe session VMCS page: $key " +
+                    "status=0x00000000 revision=0x$revision`r`n"
+            }
             $Fixture.logs.kd += "[KNHV] probe session backing: $key prepared=1`r`n"
             $releases += "[KNHV] probe session release: $key source=$source released=1"
         }
@@ -97,15 +102,6 @@ function Add-ResidentSessionFixture($Fixture) {
     }
     $Fixture.logs.kd += ($releases -join "`r`n") + "`r`n"
     $Fixture.logs.kd += "[KNHV] probe session release summary: records=18 overflow=0`r`n"
-}
-
-function Add-VmcsPageFixture($Fixture) {
-    $Fixture.logs.kd += "$kdVmcsPage`r`n"
-    foreach ($client in 1..18) {
-        $revision = if ($client -eq 10) { '00000032' } else { '0000001A' }
-        $Fixture.logs.kd += "[KNHV] probe session VMCS page: client=$client generation=9 " +
-            "status=0x00000000 revision=0x$revision`r`n"
-    }
 }
 
 function New-Fixture {
@@ -156,14 +152,14 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
         $fixture.logs.kd = "$kdAddress`r`n$($fixture.logs.kd)$kdPayload`r`n"
     }
     if ($Vmx) { $fixture.logs.kd += "$kdControl`r`n" }
+    if ($VmcsPage) { $fixture.logs.kd += "$kdVmcsPage`r`n" }
     if ($LoadedDriver) {
         $fixture.logs.kd += "$kdReady`r`n$kdModuleBlock"
         $fixture.logs.service_config = (@('[SC] QueryServiceConfig SUCCESS',
             "SERVICE_NAME: $serviceName", '  TYPE : 1 KERNEL_DRIVER',
             ('  BINARY_PATH_NAME : "\??\' + $candidateImagePath + '"')) -join "`r`n") + "`r`n"
     }
-    if ($withSessions) { Add-ResidentSessionFixture $fixture }
-    if ($VmcsPage) { Add-VmcsPageFixture $fixture }
+    if ($withSessions) { Add-ResidentSessionFixture $fixture $VmcsPage.IsPresent }
     [void](& $Mutate $fixture)
     ++$script:caseSequence
     $directory = Join-Path $FixtureDirectory "case-$script:caseSequence-$fixtureRun"
@@ -683,6 +679,29 @@ Invoke-Case 'session lifecycle detects a slot carried into driver unload' 'fail'
 
 Invoke-Case 'VMCS page evidence accepts distinct startup and session revisions' 'pass' 0 -VmcsPage
 Invoke-Case 'VMCS page evidence accepts the accompanying hardware prerequisites' 'pass' 0 -VmcsPage -Vmx
+$firstVmcs = '[KNHV] probe session VMCS page: client=1 generation=9 ' +
+    'status=0x00000000 revision=0x0000001A'
+$secondVmcs = $firstVmcs.Replace('client=1', 'client=2')
+$firstBacking = '[KNHV] probe session backing: client=1 generation=9 prepared=1'
+Invoke-Case 'VMCS page evidence accepts interleaved preparations' 'pass' 0 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace("$secondVmcs`r`n", '').
+        Replace($firstBacking, "$secondVmcs`r`n$firstBacking")
+} -VmcsPage
+Invoke-Case 'VMCS page evidence blocks startup logging after session preparation' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace("$kdVmcsPage`r`n", '').
+        Replace($firstVmcs, "$firstVmcs`r`n$kdVmcsPage")
+} -VmcsPage -Reason 'session VMCS page precedes startup preparation'
+Invoke-Case 'VMCS page evidence blocks session logging after backing' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace("$firstVmcs`r`n", '').
+        Replace($firstBacking, "$firstBacking`r`n$firstVmcs")
+} -VmcsPage -Reason 'session VMCS page follows backing preparation'
+Invoke-Case 'VMCS page evidence blocks session logging after release summary' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace("$firstVmcs`r`n", '') + "$firstVmcs`r`n"
+} -VmcsPage -Reason 'session VMCS page follows backing preparation'
 Invoke-Case 'VMCS page evidence blocks older logs without startup preparation' 'blocked' 2 {
     param($fixture)
     $fixture.logs.kd = $fixture.logs.kd.Replace($kdVmcsPage, '')
@@ -743,6 +762,11 @@ Invoke-Case 'loaded driver evidence composes with VMCS page checks' 'pass' 0 {
     $fixture.logs.kd = $fixture.logs.kd.Replace($kdModuleRow,
         $kdModuleRow.Replace('KNHV_NestedTest ', 'KNHV-NestedTest \\?\'))
 } -LoadedDriver -VmcsPage
+Invoke-Case 'loaded driver gate blocks startup VMCS logging after readiness' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace("$kdVmcsPage`r`n", '').
+        Replace($kdReady, "$kdReady`r`n$kdVmcsPage")
+} -LoadedDriver -VmcsPage -Reason 'startup VMCS page follows device readiness'
 Invoke-Case 'an explicitly empty candidate path does not disable the gate' 'blocked' 2 {
     param($fixture)
     $fixture.expected_image_path = ''

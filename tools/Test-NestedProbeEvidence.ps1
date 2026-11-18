@@ -277,8 +277,7 @@ function Read-KdSessionRecords([string[]]$Lines, [string]$Name, [string]$Fields)
     return $records
 }
 
-function Read-ResidentSessionLifecycle([hashtable]$Sessions, [string[]]$KdLines) {
-    $prepared = Read-KdSessionRecords $KdLines 'probe session backing' 'prepared=([01])'
+function Read-ResidentSessionLifecycle([hashtable]$Sessions, [hashtable]$Prepared, [string[]]$KdLines) {
     $releases = Read-KdSessionRecords $KdLines 'probe session release' 'source=([1-4])[ \t]+released=([01])'
     $summary = Read-KdSelftestRecord $KdLines 'probe session release summary' $releaseSummaryFields
     if ($summary.Groups[2].Value -ne '0') { throw 'resident session release log overflow' }
@@ -335,15 +334,23 @@ function Read-VmcsPageResult([string]$Status, [string]$Revision) {
     return [ordered]@{ status = "0x$statusHex"; revision = ('0x{0:X8}' -f $revisionValue) }
 }
 
-function Read-VmcsPagePreparation([hashtable]$Sessions, [string[]]$KdLines) {
+function Read-VmcsPagePreparation([hashtable]$Prepared, [string[]]$KdLines, [int]$ReadyIndex) {
     $fields = 'status=0x([0-9a-fA-F]{8})[ \t]+revision=0x([0-9a-fA-F]{8})'
     $startup = Read-KdSelftestRecord $KdLines 'probe VMCS page prepared' $fields
+    $startupIndex = [Array]::IndexOf($KdLines, $startup.Value)
+    if ($ReadyIndex -ge 0 -and $startupIndex -ge $ReadyIndex) {
+        throw 'startup VMCS page follows device readiness'
+    }
     $recorded = Read-KdSessionRecords $KdLines 'probe session VMCS page' $fields
-    if ($recorded.Count -ne $Sessions.Count) { throw 'incomplete VMCS page session records' }
+    if ($recorded.Count -ne $Prepared.Count) { throw 'incomplete VMCS page session records' }
     $results = [ordered]@{ startup = Read-VmcsPageResult $startup.Groups[1].Value $startup.Groups[2].Value }
-    foreach ($key in @($Sessions.Keys | Sort-Object)) {
+    foreach ($key in @($Prepared.Keys | Sort-Object)) {
         if (!$recorded.ContainsKey($key)) { throw "missing VMCS page session identity: $key" }
         $match = $recorded[$key]
+        if ($match.line_index -le $startupIndex) { throw "session VMCS page precedes startup preparation: $key" }
+        if ($match.line_index -ge $Prepared[$key].line_index) {
+            throw "session VMCS page follows backing preparation: $key"
+        }
         $results[$key] = Read-VmcsPageResult $match.Groups[3].Value $match.Groups[4].Value
     }
     $report = [ordered]@{ startup = $results.startup; sessions = [ordered]@{};
@@ -384,7 +391,7 @@ function Read-ScmConfigField([string[]]$Lines, [string]$Field) {
     return ($actual[0] -ireplace $prefix, '').Trim()
 }
 
-function Read-LoadedDriverEvidence([string]$Config, [string[]]$KdLines, [string]$ExpectedPath) {
+function Read-LoadedDriverEvidence([string]$Config, [string[]]$KdLines, [string]$ExpectedPath, [int]$Start) {
     $configLines = $Config -split '\r?\n'
     if ((Read-ScmConfigField $configLines 'SERVICE_NAME') -ine $ServiceName -or
         (Read-ScmConfigField $configLines 'TYPE') -inotmatch '\A1[ \t]+KERNEL_DRIVER\z') {
@@ -395,9 +402,7 @@ function Read-LoadedDriverEvidence([string]$Config, [string[]]$KdLines, [string]
         throw 'SCM driver path does not match the expected candidate path'
     }
 
-    $ready = Read-KdSelftestRecord $KdLines 'control device ready' 'nested=1'
     $summary = Read-KdSelftestRecord $KdLines 'probe session release summary' $releaseSummaryFields
-    $start = [Array]::IndexOf($KdLines, $ready.Value)
     $end = [Array]::IndexOf($KdLines, $summary.Value)
     if ($start -lt 0 -or $end -le $start) { throw 'WinDbg readiness and release summary are out of order' }
 
@@ -498,8 +503,11 @@ try {
         $report.log_sha256[$key] = $log.sha256
     }
     if ($needsWinDbg) { $kdLines = $logs.kd -split '\r?\n' }
+    $readyIndex = -1
     if ($needsLoadedDriver) {
-        $report.loaded_driver = Read-LoadedDriverEvidence $logs.service_config $kdLines $expectedPath
+        $ready = Read-KdSelftestRecord $kdLines 'control device ready' 'nested=1'
+        $readyIndex = [Array]::IndexOf($kdLines, $ready.Value)
+        $report.loaded_driver = Read-LoadedDriverEvidence $logs.service_config $kdLines $expectedPath $readyIndex
     }
     $exitFields = @('caps_exit', 'v1_exit', 'v2_exit', 'stop_exit', 'service_query_exit')
     foreach ($key in $exitFields) {
@@ -578,7 +586,8 @@ try {
         }
         if ($needsSessionLifecycle) {
             $sessions = Read-ProbeSessionKeys $logs
-            $lifecycle = Read-ResidentSessionLifecycle $sessions $kdLines
+            $prepared = Read-KdSessionRecords $kdLines 'probe session backing' 'prepared=([01])'
+            $lifecycle = Read-ResidentSessionLifecycle $sessions $prepared $kdLines
             $report.resident_session_lifecycle = $lifecycle
             if ($lifecycle.failures.Count -ne 0) {
                 $report.verdict = 'fail'
@@ -587,7 +596,7 @@ try {
             $report.reason = 'capture matches the R3 sessions, resident preparations and pool releases'
         }
         if ($RequireVmcsPagePreparation) {
-            $vmcsPages = Read-VmcsPagePreparation $sessions $kdLines
+            $vmcsPages = Read-VmcsPagePreparation $prepared $kdLines $readyIndex
             $report.vmcs_page_preparation = $vmcsPages
             if ($vmcsPages.failures.Count -ne 0) {
                 $report.verdict = 'fail'
