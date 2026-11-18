@@ -34,7 +34,7 @@ bool IsStatusValid(HvStatus status) {
 }
 
 bool IsReasonValid(u32 value) {
-    return value <= static_cast<u32>(TargetEvidenceReason::OwnerStateInvalid);
+    return value <= static_cast<u32>(TargetEvidenceReason::PackageDigestMismatch);
 }
 
 bool IsDigestNonZero(const u8* digest, u32 length) {
@@ -534,6 +534,8 @@ const char* TargetEvidenceReasonText(TargetEvidenceReason reason) {
             return "warnings-present";
         case TargetEvidenceReason::OwnerStateInvalid:
             return "owner-state-invalid";
+        case TargetEvidenceReason::PackageDigestMismatch:
+            return "package-digest-mismatch";
         default:
             return "invalid";
     }

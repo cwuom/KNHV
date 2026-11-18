@@ -82,6 +82,7 @@ enum class TargetEvidenceReason : u32 {
     SourceDirty = 20,
     WarningsPresent = 21,
     OwnerStateInvalid = 22,
+    PackageDigestMismatch = 23,
 };
 
 #pragma pack(push, 8)

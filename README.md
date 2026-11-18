@@ -642,6 +642,13 @@ one nonzero, 64-character hexadecimal digest from the independent deployment
 record. Use the same artifact or bundle digest convention as the collector.
 An omitted digest for non-synthetic release is a usage error. A different
 digest or missing verified-artifact evidence blocks an otherwise passing gate.
+
+Non-synthetic release also requires `--expected-package-sha256`. Supply the
+SHA-256 of the complete evidence file from an independently trusted capture
+record. Its bytes include the envelope trailer, as read by `Get-FileHash
+-Algorithm SHA256`. A different file returns `package-digest-mismatch` even
+when the artifact digest and generation match. The envelope must still pass
+the codec's integrity checks.
 Boot identity and the collector's authenticity require their own evidence.
 
 The synthetic command is a laboratory fixture only. A target collector must
