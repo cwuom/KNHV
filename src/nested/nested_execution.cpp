@@ -3,6 +3,14 @@
 namespace knhv {
 namespace {
 
+constexpr u32 kFailedEntryReasonBit = 1U << 31;
+
+bool IsFailedEntryReason(u32 reason) {
+    return reason == static_cast<u32>(ExitReason::InvalidGuestState) ||
+           reason == static_cast<u32>(ExitReason::MsrLoading) ||
+           reason == static_cast<u32>(ExitReason::MachineCheck);
+}
+
 bool IsVersionedSizeValid(u32 version, u32 size, u32 required) {
     return version == kNestedExecutionContractVersion && size >= required &&
            size <= kNestedExecutionMaxStructSize;
@@ -264,6 +272,83 @@ NestedExecutionStatus QuarantineNestedExecution(
     }
     context->state = static_cast<u32>(NestedExecutionState::Quarantined);
     return NestedExecutionStatus::Success;
+}
+
+bool NestedExecutionTracker::Initialize(
+    const NestedExecutionContext& prepared, u64 l0_generation, u64 vcpu_id,
+    u32 physical_bits, u32 linear_bits) {
+    if (context_.generation != 0 || l0_generation == 0 || vcpu_id == 0 ||
+        physical_bits < 12U || physical_bits > 52U ||
+        linear_bits < 48U || linear_bits > 63U ||
+        !IsNestedExecutionContextValid(&prepared) ||
+        prepared.state != static_cast<u32>(NestedExecutionState::Prepared)) {
+        return false;
+    }
+    context_ = prepared;
+    l0_generation_ = l0_generation;
+    vcpu_id_ = vcpu_id;
+    physical_bits_ = physical_bits;
+    linear_bits_ = linear_bits;
+    return true;
+}
+
+NestedExecutionStatus NestedExecutionTracker::Begin() {
+    return BeginNestedExecution(&context_, context_.generation);
+}
+
+NestedExecutionStatus NestedExecutionTracker::Record(
+    const NestedExitPacketV2& packet, const ExitPolicy& policy, u64 sequence) {
+    if (!IsNestedExecutionContextValid(&context_) || sequence == 0) {
+        return NestedExecutionStatus::InvalidParameter;
+    }
+    if (context_.state == static_cast<u32>(NestedExecutionState::Quarantined)) {
+        return NestedExecutionStatus::QuarantineRequired;
+    }
+    if (context_.state != static_cast<u32>(NestedExecutionState::Running) ||
+        sequence <= last_sequence_) {
+        return NestedExecutionStatus::StateConflict;
+    }
+    const bool failed_entry = (packet.flags & kNestedExitPacketFlagEntryFailure) != 0;
+    if (failed_entry != IsFailedEntryReason(packet.basic_reason)) {
+        return NestedExecutionStatus::InvalidParameter;
+    }
+
+    ExitDecision decision = {};
+    const auto packet_status = EvaluateNestedExitPacketV2(
+        &packet, &policy, physical_bits_, linear_bits_, l0_generation_,
+        context_.generation, vcpu_id_, context_.vmcs12_id, context_.vmcs02_id,
+        &decision);
+    if (packet_status == NestedExitPacketStatus::InvalidParameter) {
+        return NestedExecutionStatus::InvalidParameter;
+    }
+    if (packet_status == NestedExitPacketStatus::GenerationMismatch) {
+        return NestedExecutionStatus::GenerationMismatch;
+    }
+    if (failed_entry || packet_status != NestedExitPacketStatus::Success ||
+        (packet.flags & kNestedExitPacketFlagHostOwned) != 0) {
+        const auto status = QuarantineNestedExecution(&context_, context_.generation);
+        if (status != NestedExecutionStatus::Success) return status;
+        if (failed_entry) {
+            // retain the normalized failure reason without creating a resumable exit
+            entry_failure_ = {packet.basic_reason | kFailedEntryReasonBit,
+                              sequence, packet.qualification};
+        }
+        last_sequence_ = sequence;
+        return NestedExecutionStatus::QuarantineRequired;
+    }
+
+    const auto status = RecordNestedExecutionExit(&context_, context_.generation,
+        packet.basic_reason, sequence, packet.qualification);
+    if (status == NestedExecutionStatus::Success) last_sequence_ = sequence;
+    return status;
+}
+
+NestedExecutionStatus NestedExecutionTracker::Resume(u64 sequence) {
+    if (context_.state == static_cast<u32>(NestedExecutionState::ExitPending) &&
+        sequence != context_.pending_exit_sequence) {
+        return NestedExecutionStatus::StateConflict;
+    }
+    return ResumeNestedExecution(&context_, context_.generation);
 }
 
 }  // namespace knhv

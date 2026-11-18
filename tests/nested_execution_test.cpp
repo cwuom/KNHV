@@ -271,6 +271,128 @@ void CheckLateBindingFailureAndRecovery(TestState& state) {
               knhv::IsNestedExecutionContextValid(&context));
 }
 
+knhv::NestedExitPacketV2 MakeExecutionExit(const knhv::NestedExecutionContext& context,
+                                           knhv::ExitReason reason) {
+    knhv::NestedExitPacketV2 packet = {};
+    packet.size = sizeof(packet);
+    packet.version = knhv::kNestedExitPacketVersion;
+    packet.l0_generation = 7U;
+    packet.l1_generation = context.generation;
+    packet.vcpu_id = 2U;
+    packet.vmcs12_id = context.vmcs12_id;
+    packet.vmcs02_id = context.vmcs02_id;
+    packet.basic_reason = static_cast<knhv::u32>(reason);
+    packet.guest_rip = 0x1000;
+    packet.guest_rflags = 2U;
+    return packet;
+}
+
+knhv::ExitPolicy MakeExecutionExitPolicy(knhv::u64 generation) {
+    knhv::ExitPolicy policy = {};
+    policy.size = sizeof(policy);
+    policy.version = knhv::kExitContractVersion;
+    policy.level = 1U;
+    policy.flags = knhv::kExitPolicyReflectEpt;
+    policy.allowed_classes = knhv::kExitClassMemory | knhv::kExitClassGuestState;
+    policy.max_instruction_length = knhv::kExitMaxInstructionLength;
+    policy.generation = generation;
+    return policy;
+}
+
+void CheckTrackedExitSequence(TestState& state) {
+    using knhv::NestedExecutionStatus;
+    ExecutionFixture fixture;
+    knhv::NestedExecutionContext prepared = {};
+    knhv::NestedExecutionTracker execution;
+    Check(state, "tracked exits start from a prepared software lifetime",
+          fixture.Prepare(prepared) == NestedExecutionStatus::Success &&
+              execution.Initialize(prepared, 7, 2, 52, 48) &&
+              execution.Begin() == NestedExecutionStatus::Success);
+    const auto packet = MakeExecutionExit(prepared, knhv::ExitReason::EptViolation);
+    const auto policy = MakeExecutionExitPolicy(prepared.generation);
+    auto foreign = packet;
+    foreign.l0_generation++;
+    Check(state, "tracked exits reject a foreign physical generation",
+          execution.Record(foreign, policy, 9) == NestedExecutionStatus::GenerationMismatch &&
+              execution.Context().pending_exit_sequence == 0);
+    foreign = packet;
+    foreign.vcpu_id++;
+    Check(state, "tracked exits reject a foreign vCPU",
+          execution.Record(foreign, policy, 9) == NestedExecutionStatus::GenerationMismatch &&
+              execution.Context().pending_exit_sequence == 0);
+    foreign = packet;
+    foreign.vmcs02_id++;
+    Check(state, "tracked exits reject another VMCS02 at the same generation",
+          execution.Record(foreign, policy, 9) == NestedExecutionStatus::GenerationMismatch &&
+              execution.Context().pending_exit_sequence == 0);
+    Check(state, "tracked exits admit a valid packet after identity failures",
+          execution.Record(packet, policy, 9) == NestedExecutionStatus::Success &&
+              execution.Context().pending_exit_sequence == 9);
+    Check(state, "tracked resume requires the pending exit sequence",
+          execution.Resume(8) == NestedExecutionStatus::StateConflict &&
+              execution.Context().pending_exit_sequence == 9 &&
+              execution.Resume(9) == NestedExecutionStatus::Success);
+    Check(state, "tracked exits reject replay and disorder after consumption",
+          execution.Record(packet, policy, 9) == NestedExecutionStatus::StateConflict &&
+              execution.Record(packet, policy, 8) == NestedExecutionStatus::StateConflict &&
+              !execution.Initialize(prepared, 7, 2, 52, 48) &&
+              execution.Context().pending_exit_sequence == 0);
+    Check(state, "tracked exits consume a fresh sequence only once",
+          execution.Record(packet, policy, 10) == NestedExecutionStatus::Success &&
+              execution.Resume(9) == NestedExecutionStatus::StateConflict &&
+              execution.Resume(10) == NestedExecutionStatus::Success &&
+              execution.Resume(10) == NestedExecutionStatus::StateConflict);
+    Check(state, "tracked exit sequence exhaustion cannot wrap",
+          execution.Record(packet, policy, ~0ULL) == NestedExecutionStatus::Success &&
+              execution.Resume(~0ULL) == NestedExecutionStatus::Success &&
+              execution.Record(packet, policy, 1) == NestedExecutionStatus::StateConflict);
+}
+
+void CheckTrackedFailedEntry(TestState& state) {
+    using knhv::ExitReason;
+    using knhv::NestedExecutionStatus;
+    ExecutionFixture fixture;
+    knhv::NestedExecutionContext prepared = {};
+    const bool prepared_ok = fixture.Prepare(prepared) == NestedExecutionStatus::Success;
+    const auto policy = MakeExecutionExitPolicy(prepared.generation);
+
+    for (const auto reason : {ExitReason::InvalidGuestState, ExitReason::MsrLoading,
+                              ExitReason::MachineCheck}) {
+        knhv::NestedExecutionTracker execution;
+        const bool began = prepared_ok && execution.Initialize(prepared, 7, 2, 52, 48) &&
+                           execution.Begin() == NestedExecutionStatus::Success;
+        auto packet = MakeExecutionExit(prepared, reason);
+        packet.qualification = 4;
+        Check(state, "tracked exits reject a failed-entry reason without its flag",
+              began && execution.Record(packet, policy, 11) ==
+                           NestedExecutionStatus::InvalidParameter &&
+                  execution.EntryFailure().sequence == 0);
+        packet.flags = knhv::kNestedExitPacketFlagEntryFailure;
+        Check(state, "tracked exits preserve failed-entry evidence before quarantine",
+              began && execution.Record(packet, policy, 11) ==
+                           NestedExecutionStatus::QuarantineRequired &&
+                  execution.EntryFailure().raw_reason ==
+                      (static_cast<knhv::u32>(reason) | (1U << 31)) &&
+                  execution.EntryFailure().sequence == 11 &&
+                  execution.EntryFailure().qualification == 4 &&
+                  execution.Context().pending_exit_sequence == 0 &&
+                  execution.Resume(11) == NestedExecutionStatus::QuarantineRequired &&
+                  execution.Begin() == NestedExecutionStatus::QuarantineRequired);
+    }
+
+    knhv::NestedExecutionTracker isolated;
+    const bool began = prepared_ok && isolated.Initialize(prepared, 7, 2, 52, 48) &&
+                       isolated.Begin() == NestedExecutionStatus::Success;
+    auto denied = MakeExecutionExit(prepared, ExitReason::EptViolation);
+    denied.flags = knhv::kNestedExitPacketFlagHostOwned;
+    Check(state, "tracked host-owned EPT exit leaves no resumable record",
+          began && isolated.Record(denied, policy, 12) ==
+                       NestedExecutionStatus::QuarantineRequired &&
+              isolated.Context().pending_exit_sequence == 0 &&
+              isolated.EntryFailure().sequence == 0 &&
+              isolated.Resume(12) == NestedExecutionStatus::QuarantineRequired);
+}
+
 }  // namespace
 
 void RunNestedExecutionContract(TestState& state) {
@@ -279,6 +401,8 @@ void RunNestedExecutionContract(TestState& state) {
     CheckGuestSnapshotMismatch(state);
     CheckControlSnapshotMismatch(state);
     CheckLateBindingFailureAndRecovery(state);
+    CheckTrackedExitSequence(state);
+    CheckTrackedFailedEntry(state);
 }
 
 }  // namespace knhv_tests

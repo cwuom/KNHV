@@ -1,6 +1,7 @@
 #pragma once
 
 #include "knhv_interrupt.h"
+#include "knhv_nested_exit.h"
 #include "knhv_time.h"
 #include "knhv_vmcs02.h"
 
@@ -80,6 +81,38 @@ NestedExecutionStatus ResumeNestedExecution(NestedExecutionContext* context,
 
 NestedExecutionStatus QuarantineNestedExecution(
     NestedExecutionContext* context, u64 expected_generation);
+
+struct NestedExecutionEntryFailure {
+    u32 raw_reason;
+    u64 sequence;
+    u64 qualification;
+};
+
+// own one prepared lifetime and serialize packet recording and consumption
+class NestedExecutionTracker {
+public:
+    NestedExecutionTracker() = default;
+    NestedExecutionTracker(const NestedExecutionTracker&) = delete;
+    NestedExecutionTracker& operator=(const NestedExecutionTracker&) = delete;
+
+    bool Initialize(const NestedExecutionContext& prepared, u64 l0_generation,
+                    u64 vcpu_id, u32 physical_bits, u32 linear_bits);
+    NestedExecutionStatus Begin();
+    NestedExecutionStatus Record(const NestedExitPacketV2& packet,
+                                  const ExitPolicy& policy, u64 sequence);
+    NestedExecutionStatus Resume(u64 sequence);
+    const NestedExecutionContext& Context() const { return context_; }
+    const NestedExecutionEntryFailure& EntryFailure() const { return entry_failure_; }
+
+private:
+    NestedExecutionContext context_ = {};
+    NestedExecutionEntryFailure entry_failure_ = {};
+    u64 l0_generation_ = 0;
+    u64 vcpu_id_ = 0;
+    u64 last_sequence_ = 0;
+    u32 physical_bits_ = 0;
+    u32 linear_bits_ = 0;
+};
 
 }  // namespace knhv
 
