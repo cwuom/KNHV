@@ -10,11 +10,19 @@ namespace {
 constexpr u32 kLeafTable = kVmxProbeGuestTablePages - 1U;
 constexpr u64 kPresent = 1U;
 constexpr u64 kWritable = 1U << 1;
-constexpr u64 kUser = 1U << 2;
+constexpr u64 kAccessed = 1U << 5;
+constexpr u64 kDirty = 1U << 6;
 constexpr u64 kExecuteDisable = 1ULL << 63;
 constexpr u64 kCr0PeWpPg = (1ULL << 31) | (1ULL << 16) | 1U;
 constexpr u64 kCr4Pae = 1U << 5;
 constexpr u64 kEferLmeLmaNxe = (1U << 11) | (1U << 10) | (1U << 8);
+
+u64 ProbeGuestHardwareBits(u32 level, u64 entry) {
+    if ((entry & kPresent) == 0) return 0;
+    // a writable leaf may be dirtied, and any present entry may be accessed
+    return level == kLeafTable && (entry & kWritable) != 0
+        ? kAccessed | kDirty : kAccessed;
+}
 
 struct ProbeEptReadback {
     const VmxProbeEptPlan& plan;
@@ -81,22 +89,32 @@ bool VerifyResidentGuestTables(const ProbeEptReadback& view, const VmxProbeGuest
         for (u32 index = 0; index < kVmxProbeEptEntriesPerTable; ++index) {
             u64 entry = 0;
             const u64 physical = frame + index * sizeof(entry);
+            const u64 expected = tables.entries[level][index];
+            const u64 added_hardware_bits = ProbeGuestHardwareBits(level, expected) & ~expected;
             if (!view.memory.read(view.memory.context, physical, &entry, sizeof(entry)) ||
-                entry != tables.entries[level][index]) return false;
+                (entry & ~added_hardware_bits) != expected) return false;
         }
     }
     return true;
 }
 
-bool HasOnlyProbeEntries(const VmxProbeGuestPageTables& tables) {
-    if (tables.entries[kLeafTable][0] != 0) return false;
-    for (u32 index = 1; index <= kVmxProbePayloadPageCount; ++index) {
-        if ((tables.entries[kLeafTable][index] & kUser) != 0) return false;
+u64 PreparedProbeGuestEntry(u32 level, u32 index) {
+    if (level < kLeafTable) {
+        const u64 child = kVmxProbeGuestTableBase + (level + 1U) * kEptPageSize;
+        return index == 0 ? child | kPresent | kWritable : 0;
     }
+    if (index == 0 || index > kVmxProbePayloadPageCount) return 0;
+    const u64 gpa = VmxProbeGuestPageGpa(index - 1U);
+    const u64 permissions = gpa == kVmxProbeCodeGpa ? 0 : kWritable | kExecuteDisable;
+    return gpa | kPresent | permissions;
+}
+
+bool MatchesProbeGuestLayout(const VmxProbeGuestPageTables& tables) {
     for (u32 level = 0; level < kVmxProbeGuestTablePages; ++level) {
-        const u32 first_unused = level == kLeafTable ? kVmxProbePayloadPageCount + 1U : 1U;
-        for (u32 index = first_unused; index < kVmxProbeEptEntriesPerTable; ++index) {
-            if (tables.entries[level][index] != 0) return false;
+        for (u32 index = 0; index < kVmxProbeEptEntriesPerTable; ++index) {
+            const u64 expected = PreparedProbeGuestEntry(level, index);
+            if ((tables.entries[level][index] & ~ProbeGuestHardwareBits(level, expected)) !=
+                expected) return false;
         }
     }
     return true;
@@ -152,15 +170,11 @@ bool HasExpectedProbeInventory(const VmxProbePageInventory& inventory) {
 GuestAddressSpace PrepareVmxProbeGuestTables(VmxProbeGuestPageTables& tables) {
     memset(&tables, 0, sizeof(tables));
     for (u32 level = 0; level < kLeafTable; ++level) {
-        const u64 child = kVmxProbeGuestTableBase + (level + 1U) * kEptPageSize;
-        tables.entries[level][0] = child | kPresent | kWritable;
+        tables.entries[level][0] = PreparedProbeGuestEntry(level, 0);
     }
-    tables.entries[kLeafTable][kVmxProbeCodeGpa / kEptPageSize] =
-        kVmxProbeCodeGpa | kPresent;
-    tables.entries[kLeafTable][kVmxProbeStackGpa / kEptPageSize] =
-        kVmxProbeStackGpa | kPresent | kWritable | kExecuteDisable;
-    tables.entries[kLeafTable][kVmxProbeResultGpa / kEptPageSize] =
-        kVmxProbeResultGpa | kPresent | kWritable | kExecuteDisable;
+    for (u32 index = 1; index <= kVmxProbePayloadPageCount; ++index) {
+        tables.entries[kLeafTable][index] = PreparedProbeGuestEntry(kLeafTable, index);
+    }
 
     GuestAddressSpace space = {};
     space.cr0 = kCr0PeWpPg;
@@ -175,7 +189,7 @@ GuestAddressSpace PrepareVmxProbeGuestTables(VmxProbeGuestPageTables& tables) {
 bool VerifyVmxProbeGuestTranslations(const GuestAddressSpace& space,
                                      const VmxProbeGuestPageTables& tables) {
     if (space.cr3 != kVmxProbeGuestTableBase || space.cpl != 0 ||
-        !HasOnlyProbeEntries(tables)) return false;
+        !MatchesProbeGuestLayout(tables)) return false;
     const auto* table_view = &tables;
     const GuestPhysicalMemory memory{&table_view, ReadProbeGuestTableEntry, nullptr};
     return VerifyProbeGuestWalks(space, memory, nullptr);
@@ -190,7 +204,7 @@ bool VerifyVmxProbeCombinedTranslations(const GuestAddressSpace& space,
     u64 encoded_eptp = 0;
     if (space.cr3 != kVmxProbeGuestTableBase || space.cpl != 0 ||
         space.max_physical_address_bits != physical_bits || readback.read == nullptr ||
-        !HasOnlyProbeEntries(tables) ||
+        !MatchesProbeGuestLayout(tables) ||
         !BuildVmxProbeEptPlan(inventory, inventory.identity, eptp, physical_bits, plan) ||
         !HasExpectedProbeInventory(inventory) ||
         !BuildEptPointer(&plan.eptp, &encoded_eptp)) return false;

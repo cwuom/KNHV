@@ -79,6 +79,16 @@ void EncodeProbePayload(u32 ticket, u8 (&bytes)[kVmxProbePayloadCodeBytes]) {
     bytes[kVmxProbePayloadCodeBytes - 1U] = 0x0B;
 }
 
+bool MatchesProbeCodePage(u32 ticket, const VmxProbePayloadPage& code) {
+    u8 expected[kVmxProbePayloadCodeBytes];
+    EncodeProbePayload(ticket, expected);
+    if (memcmp(code, expected, sizeof(expected)) != 0) return false;
+    for (u32 offset = kVmxProbePayloadCodeBytes; offset < kEptPageSize; ++offset) {
+        if (code[offset] != kBreakpointPadding) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 bool PrepareVmxProbePayload(u32 ticket, VmxProbePayloadPage& code,
@@ -94,14 +104,8 @@ bool PrepareVmxProbePayload(u32 ticket, VmxProbePayloadPage& code,
 
 bool VerifyVmxProbePreparedPayload(u32 ticket, const VmxProbePayloadPage& code,
                                   const VmxProbePayloadPage& result) {
-    if (!HasValidPayloadArguments(ticket, code, result)) return false;
-    u8 expected[kVmxProbePayloadCodeBytes];
-    EncodeProbePayload(ticket, expected);
-    if (memcmp(code, expected, sizeof(expected)) != 0) return false;
-    for (u32 offset = kVmxProbePayloadCodeBytes; offset < kEptPageSize; ++offset) {
-        if (code[offset] != kBreakpointPadding) return false;
-    }
-    return MatchesResultPage(result, 0, 0);
+    return HasValidPayloadArguments(ticket, code, result) &&
+           MatchesProbeCodePage(ticket, code) && MatchesResultPage(result, 0, 0);
 }
 
 bool VmxProbeRoundTrip::Begin(const VmxProbeRoundRequest& request,
@@ -201,10 +205,9 @@ bool VmxProbeRoundTrip::IsWithinTimeWindow(u64 now_tsc) const noexcept {
 }
 
 bool VmxProbeRoundTrip::MatchesEntryPayload(bool resuming) const {
-    if (result_ == nullptr) return false;
-    if (resuming) return MatchesResultPage(*result_, request_.ticket, 0);
-    return launch_code_ != nullptr &&
-           VerifyVmxProbePreparedPayload(request_.ticket, *launch_code_, *result_);
+    return launch_code_ != nullptr && result_ != nullptr &&
+           MatchesProbeCodePage(request_.ticket, *launch_code_) &&
+           MatchesResultPage(*result_, resuming ? request_.ticket : 0U, 0);
 }
 
 VmxProbeRoundDecision VmxProbeRoundTrip::AuthorizeEntry(
@@ -248,24 +251,26 @@ VmxProbeRoundDecision VmxProbeRoundTrip::Observe(const VmxProbeRoundExit& observ
     }
     if (phase_ != Phase::LaunchAuthorized && phase_ != Phase::ResumeAuthorized) return {};
     const bool resuming = phase_ == Phase::ResumeAuthorized;
-    const auto* result = result_;
-    // any unexpected observation consumes the active trial and leaves no continuation
-    Abort();
 
     const u64 entry_sequence = request_.launch_sequence + (resuming ? 1U : 0U);
     const u64 entry_rip = kVmxProbeCodeGpa + (resuming ? kRoundBytes : 0U);
     const auto entry = resuming ? VmxProbeRoundEntry::Resume : VmxProbeRoundEntry::Launch;
-    if (result == nullptr || !MatchesProbeIdentity(observation.identity, request_.identity) ||
+    if (result_ == nullptr || !MatchesProbeIdentity(observation.identity, request_.identity) ||
         !IsWithinTimeWindow(observation.observed_tsc) ||
         observation.entry != entry || observation.entry_sequence != entry_sequence ||
         observation.entry_rip != entry_rip || observation.guest_rip != entry_rip + kStoreBytes ||
         observation.raw_reason != static_cast<u32>(ExitReason::Cpuid) ||
         observation.instruction_bytes != kCpuidBytes ||
-        !MatchesResultPage(*result, request_.ticket, resuming ? ~request_.ticket : 0U)) return {};
+        !MatchesResultPage(*result_, request_.ticket, resuming ? ~request_.ticket : 0U)) {
+        Abort();
+        return {};
+    }
 
-    if (resuming) return {VmxProbeRoundAction::Complete, 0, {}};
+    if (resuming) {
+        Abort();
+        return {VmxProbeRoundAction::Complete, 0, {}};
+    }
     last_tsc_ = observation.observed_tsc;
-    result_ = result;
     phase_ = Phase::ResumeReady;
     return {VmxProbeRoundAction::AwaitResume, 0, {}};
 }

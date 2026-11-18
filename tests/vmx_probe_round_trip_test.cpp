@@ -525,6 +525,25 @@ bool ConfirmRecoveryForEntry(ProbeRun& run, u64 current_entry, u64 stale_entry) 
     return run.trip.TryReleasePages() && !run.trip.TryReleasePages();
 }
 
+void CheckChangedResumePayload(TestState& state) {
+    const auto rejects = [](u64 changed_offset) {
+        ProbeRun run;
+        if (!run.Start()) return false;
+        run.WriteSlots(kRun.ticket, 0);
+        if (run.trip.Observe(kLaunchExit).action != VmxProbeRoundAction::AwaitResume) {
+            return false;
+        }
+        run.code[changed_offset] ^= 1U;
+        return Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer)) &&
+               ConfirmRecoveryForEntry(run, kLaunchRequest.entry_sequence,
+                                       kResumeRequest.entry_sequence);
+    };
+    Check(state, "resume rejects a changed instruction on the retained code page",
+          rejects(kResumeExit.entry_rip - kVmxProbeCodeGpa));
+    Check(state, "resume rejects changed guard padding and keeps the first recovery identity",
+          rejects(kVmxProbePayloadCodeBytes));
+}
+
 void CheckRecoveryAfterResume(TestState& state) {
     for (const bool complete : {false, true}) {
         ProbeRun run;
@@ -592,6 +611,7 @@ void RunVmxProbeRoundTripContract(TestState& state) {
     CheckResidentPagingBinding(state);
     CheckHardwareBinding(state);
     CheckHardwareRecovery(state);
+    CheckChangedResumePayload(state);
     CheckRecoveryAfterResume(state);
     CheckRecoveryWithoutResumePermit(state);
     CheckRecoveryWithoutLaunchPermit(state);

@@ -449,6 +449,33 @@ void CheckCombinedProbeTranslations(TestState& state) {
     Check(state, "combined probe walk resolves private page tables and final payload frames",
           prepared && verify() && readback.guest_reads >=
               knhv::kVmxProbeGuestTablePages * knhv::kVmxProbeEptEntriesPerTable);
+    const auto verify_resident_as_expectation = [&] {
+        return knhv::VerifyVmxProbeCombinedTranslations(
+            space, *resident_tables, inventory, eptp, kPhysicalBits, memory);
+    };
+    auto& resident_root = resident_tables->entries[0][0];
+    const auto original_root = resident_root;
+    resident_root |= 1ULL << 2;
+    Check(state, "combined probe rejects broadened ancestor permissions when both views alias",
+          !verify_resident_as_expectation());
+    resident_root = original_root | (1ULL << 5);
+    auto& resident_result = resident_tables->entries[3][3];
+    const auto original_result = resident_result;
+    resident_result |= (1ULL << 5) | (1ULL << 6);
+    Check(state, "combined probe accepts CPU accessed and dirty bits on the prepared layout",
+          verify_resident_as_expectation());
+    Check(state, "combined probe accepts additional CPU bits with an independent template",
+          verify());
+    resident_root = original_root;
+    tables->entries[3][3] = original_result | (1ULL << 5);
+    resident_result = original_result;
+    Check(state, "combined probe rejects clearing an accessed bit from the retained template",
+          !verify());
+    tables->entries[3][3] = original_result;
+    resident_result = original_result | (1ULL << 3);
+    Check(state, "combined probe rejects a memory type change despite matching readback",
+          !verify_resident_as_expectation());
+    resident_result = original_result;
     const knhv::Ept12Memory ept_only{resident.get(), ReadImageEntry};
     Check(state, "combined probe walk requires readable guest backing beyond the EPT control pages",
           prepared && !knhv::VerifyVmxProbeCombinedTranslations(
