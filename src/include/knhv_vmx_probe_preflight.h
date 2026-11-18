@@ -1,7 +1,7 @@
 #pragma once
 
 #include "knhv_vmx_probe_timer.h"
-#include "knhv_ept.h"
+#include "knhv_vmx_probe_ept.h"
 
 namespace knhv {
 
@@ -57,6 +57,19 @@ struct VmxProbeCapabilityObservation {
     VmxProbeTimerCapability timer;
     VmxProbeAddressSample address;
 };
+
+struct VmxProbeVmcsPage {
+    u32 revision;
+    u32 abort_indicator;
+    u8 data[kEptPageSize - 2U * sizeof(u32)];
+};
+static_assert(sizeof(VmxProbeVmcsPage) == kEptPageSize);
+
+// prepare only a private page that is outside all probe guest and EPT mappings
+bool PrepareVmxProbeVmcsPage(const VmxProbeCapabilityObservation& observation,
+                             const VmxProbePageInventory& inventory,
+                             u64 vmcs_frame, VmxProbeVmcsPage& page);
+bool VerifyVmxProbeVmcsPage(const VmxProbeVmcsPage& page, u32 expected_revision);
 
 constexpr bool IsVmxProbePhysicalWidthValid(u32 bits) {
     return bits >= 32U && bits <= kEptMaxPhysicalAddressBits;

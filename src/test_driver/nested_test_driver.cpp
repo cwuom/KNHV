@@ -26,24 +26,29 @@ struct ProbeSelftestStorage {
     VmxProbePayloadPage payload[kVmxProbePayloadPageCount];
     VmxProbeGuestPageTables guest_tables;
     UCHAR ept_tables[kVmxProbeEptTableCount][PAGE_SIZE];
+    VmxProbeVmcsPage vmcs;
     VmxProbeEptImage image;
     VmxProbeRoundTrip trial;
     // registration is independent of the table image and shares the page owner's lifetime
     VmxProbePageInventory inventory;
     VmxProbeEptTableFrames frames;
+    u64 vmcs_frame;
     GuestAddressSpace space;
     bool nx_supported;
 };
 static_assert(PAGE_SIZE == kEptPageSize);
 static_assert(offsetof(ProbeSelftestStorage, guest_tables) == kVmxProbePayloadPageCount * PAGE_SIZE);
 static_assert(offsetof(ProbeSelftestStorage, ept_tables) == kVmxProbeGuestPageCount * PAGE_SIZE);
-static_assert(offsetof(ProbeSelftestStorage, image) == kResidentPageCount * PAGE_SIZE);
+static_assert(offsetof(ProbeSelftestStorage, vmcs) == kResidentPageCount * PAGE_SIZE);
+static_assert(offsetof(ProbeSelftestStorage, image) == (kResidentPageCount + 1U) * PAGE_SIZE);
 
 struct ResidentProbeSelftestResult {
     NTSTATUS ept;
     NTSTATUS guest;
     NTSTATUS combined;
     NTSTATUS payload;
+    NTSTATUS vmcs;
+    u32 vmcs_revision;
     VmxProbeAddressSample address;
 };
 
@@ -158,16 +163,29 @@ NTSTATUS PrepareResidentProbePayload(ProbeSelftestStorage& storage,
                ? STATUS_SUCCESS : STATUS_DATA_ERROR;
 }
 
+NTSTATUS PrepareResidentVmcsPage(ProbeSelftestStorage& storage,
+                                 const VmxProbeCapabilityObservation& observation) {
+    if (!IsVmxCapabilitySampleUsable(&observation.sample)) return STATUS_NOT_SUPPORTED;
+    // keep the VMCS address outside the inventory walked by the guest and EPT readers
+    storage.vmcs_frame = static_cast<u64>(MmGetPhysicalAddress(&storage.vmcs).QuadPart);
+    const u32 revision = static_cast<u32>(observation.sample.vmx_basic & kVmxBasicRevisionMask);
+    return PrepareVmxProbeVmcsPage(observation, storage.inventory, storage.vmcs_frame, storage.vmcs) &&
+           VerifyVmxProbeVmcsPage(storage.vmcs, revision) ? STATUS_SUCCESS : STATUS_DATA_ERROR;
+}
+
 ResidentProbeSelftestResult PrepareResidentProbe(ProbeSelftestStorage& storage,
                                                  const VmxProbeEptIdentity& identity,
-                                                 const VmxProbeAddressSample& address) {
+                                                 const VmxProbeCapabilityObservation& observation) {
     ResidentProbeSelftestResult result{STATUS_INVALID_DEVICE_STATE, STATUS_INVALID_DEVICE_STATE,
-        STATUS_INVALID_DEVICE_STATE, STATUS_INVALID_DEVICE_STATE, address};
+        STATUS_INVALID_DEVICE_STATE, STATUS_INVALID_DEVICE_STATE, STATUS_INVALID_DEVICE_STATE, 0,
+        observation.address};
     result.payload = PrepareResidentProbePayload(storage, identity, storage.trial);
     const auto space = PrepareVmxProbeGuestTables(storage.guest_tables);
     result.guest = VerifyVmxProbeGuestTranslations(space, storage.guest_tables)
                                ? STATUS_SUCCESS : STATUS_DATA_ERROR;
     result.ept = VerifyResidentProbeTables(storage, space, identity, storage.trial, result);
+    if (NT_SUCCESS(result.ept)) result.vmcs = PrepareResidentVmcsPage(storage, observation);
+    if (NT_SUCCESS(result.vmcs)) result.vmcs_revision = storage.vmcs.revision;
     return result;
 }
 
@@ -186,26 +204,32 @@ bool FreeResidentProbe(ProbeSelftestStorage& storage) {
     return true;
 }
 
-ResidentProbeSelftestResult RunResidentProbeSelftest(const VmxProbeAddressSample& address) {
+ResidentProbeSelftestResult RunResidentProbeSelftest(const VmxProbeCapabilityObservation& observation) {
+    const auto& address = observation.address;
     const VmxProbeEptIdentity identity{kSelfCheckSession, address.generation, address.logical_index};
     auto* storage = AllocateResidentProbe();
     if (storage == nullptr) {
         return {STATUS_INSUFFICIENT_RESOURCES, STATUS_INSUFFICIENT_RESOURCES,
-                STATUS_INSUFFICIENT_RESOURCES, STATUS_INSUFFICIENT_RESOURCES, address};
+                STATUS_INSUFFICIENT_RESOURCES, STATUS_INSUFFICIENT_RESOURCES,
+                STATUS_INSUFFICIENT_RESOURCES, 0, address};
     }
-    auto result = PrepareResidentProbe(*storage, identity, address);
+    auto result = PrepareResidentProbe(*storage, identity, observation);
     if (!FreeResidentProbe(*storage)) result.payload = STATUS_DEVICE_BUSY;
     return result;
 }
 
 void* PrepareSessionResidentProbe(const HvSessionKey& key) {
-    const auto address = CaptureVmxProbeCapabilityObservation(key.client_id).address;
+    const auto observation = CaptureVmxProbeCapabilityObservation(key.client_id);
+    const auto& address = observation.address;
     if (!IsVmxProbePhysicalWidthValid(address.physical_bits) ||
         address.nx != VmxProbeNxState::Supported) return nullptr;
     auto* storage = AllocateResidentProbe();
     if (storage == nullptr) return nullptr;
     const VmxProbeEptIdentity identity{key, address.generation, address.logical_index};
-    const auto result = PrepareResidentProbe(*storage, identity, address);
+    const auto result = PrepareResidentProbe(*storage, identity, observation);
+    KNHV_PASSIVE_PRINT("[KNHV] probe session VMCS page: client=%llu generation=%u "
+                       "status=0x%08lX revision=0x%08X\n", key.client_id, key.generation,
+                       static_cast<ULONG>(result.vmcs), result.vmcs_revision);
     if (NT_SUCCESS(result.ept) && NT_SUCCESS(result.guest) &&
         NT_SUCCESS(result.combined) && NT_SUCCESS(result.payload)) {
         return storage;
@@ -223,7 +247,7 @@ bool ReleaseSessionResidentProbe(void* backing) {
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver_object,
                                  PUNICODE_STRING registry_path) {
     const auto observation = CaptureVmxProbeCapabilityObservation(kSelfCheckGeneration);
-    const auto selftest = RunResidentProbeSelftest(observation.address);
+    const auto selftest = RunResidentProbeSelftest(observation);
     const u32 gaps = ClassifyVmxProbeCapabilityGaps(observation.sample, observation.timer,
         observation.address, kSelfCheckGeneration, observation.address.logical_index);
     KNHV_PASSIVE_PRINT("[KNHV] probe address observation: cpu=%u width=%u nx=%u\n",
@@ -250,6 +274,8 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver_object,
                        static_cast<ULONG>(selftest.payload),
                        NT_SUCCESS(selftest.payload) ? knhv::kVmxProbePayloadCodeBytes : 0U,
                        NT_SUCCESS(selftest.payload) ? knhv::kVmxProbePayloadMarkerCount : 0U);
+    KNHV_PASSIVE_PRINT("[KNHV] probe VMCS page prepared: status=0x%08lX revision=0x%08X\n",
+                       static_cast<ULONG>(selftest.vmcs), selftest.vmcs_revision);
     const KnHvResidentProbeLifecycle resident_lifecycle{
         PrepareSessionResidentProbe, ReleaseSessionResidentProbe};
     return knhv::KnHvInitializeControlDriverWithProbe(driver_object, registry_path,

@@ -1,6 +1,8 @@
 #include "knhv_vmx_probe_preflight.h"
 #include "knhv_vmx_msrs.h"
 
+#include <string.h>
+
 namespace knhv {
 namespace {
 
@@ -24,7 +26,7 @@ constexpr u64 kVmxBasicRegionSizeMask = 0x1FFFULL;
 constexpr u32 kVmxBasicMemoryTypeShift = 50U;
 constexpr u64 kVmxBasicMemoryTypeMask = 0xFULL;
 constexpr u64 kVmxRegionWriteBack = 6U;
-constexpr u64 kVmxRegionPageBytes = 4096U;
+constexpr u64 kVmxRegionPageBytes = sizeof(VmxProbeVmcsPage);
 constexpr u64 kVmcsRegionHeaderBytes = 2U * sizeof(u32);
 
 constexpr VmxControlSet kProbeControls{
@@ -49,6 +51,11 @@ bool SupportsProbeRegionFormat(u64 basic) {
     const u64 memory_type = (basic >> kVmxBasicMemoryTypeShift) & kVmxBasicMemoryTypeMask;
     return bytes >= kVmcsRegionHeaderBytes && bytes <= kVmxRegionPageBytes &&
            memory_type == kVmxRegionWriteBack && (basic & kVmxBasicPhysical32) == 0;
+}
+
+bool IsProbeVmcsFrameInRange(u64 frame, u64 extent) {
+    return frame != 0 && (frame & (kVmxRegionPageBytes - 1U)) == 0 &&
+           frame <= extent - kVmxRegionPageBytes;
 }
 
 VmxProbeAddressSample ReadProbeAddress(const VmxProbeCaptureSource& source,
@@ -171,6 +178,41 @@ VmxProbeCapabilityObservation CollectVmxProbeCapabilityObservation(
         (void)DecodeVmxProbeTimerCapability(sample, misc, observation.timer);
     }
     return observation;
+}
+
+bool PrepareVmxProbeVmcsPage(const VmxProbeCapabilityObservation& observation,
+                             const VmxProbePageInventory& inventory,
+                             u64 vmcs_frame, VmxProbeVmcsPage& page) {
+    const auto& sample = observation.sample;
+    const auto& address = observation.address;
+    const auto& identity = inventory.identity;
+    if (!IsVmxCapabilitySampleUsable(&sample) || !SupportsProbeRegionFormat(sample.vmx_basic) ||
+        sample.generation != address.generation || sample.generation != identity.generation ||
+        sample.logical_index != address.logical_index || sample.logical_index != identity.logical_index ||
+        identity.session.client_id == 0 || identity.session.generation == 0 ||
+        identity.session.reserved != 0 || !IsVmxProbePhysicalWidthValid(address.physical_bits) ||
+        inventory.count < kVmxProbeGuestPageCount + kVmxProbeEptTableCount ||
+        inventory.count > kVmxProbePageLimit) return false;
+
+    const u64 extent = 1ULL << address.physical_bits;
+    if (!IsProbeVmcsFrameInRange(vmcs_frame, extent)) return false;
+    for (u32 index = 0; index < inventory.count; ++index) {
+        const u64 frame = inventory.pages[index].backing_physical;
+        if (!IsProbeVmcsFrameInRange(frame, extent) || frame == vmcs_frame) return false;
+    }
+
+    memset(&page, 0, sizeof(page));
+    page.revision = static_cast<u32>(sample.vmx_basic & kVmxBasicRevisionMask);
+    return true;
+}
+
+bool VerifyVmxProbeVmcsPage(const VmxProbeVmcsPage& page, u32 expected_revision) {
+    if (expected_revision == 0 || expected_revision > kVmxBasicRevisionMask ||
+        page.revision != expected_revision || page.abort_indicator != 0) return false;
+    for (const u8 value : page.data) {
+        if (value != 0) return false;
+    }
+    return true;
 }
 
 VmxProbeAddressSample DecodeVmxProbeAddressSample(u32 max_extended_leaf,

@@ -3,6 +3,7 @@
 #include "knhv_vmx_msrs.h"
 #include "knhv_vmx_probe_preflight.h"
 
+#include <cstring>
 #include <vector>
 
 namespace knhv_tests {
@@ -127,6 +128,60 @@ void CheckRegionFormat(TestState& state) {
           refuses_region(kValidVmxBasic | (1ULL << 48)));
 }
 
+void CheckPreparedVmcsPage(TestState& state) {
+    CaptureFixture fixture;
+    auto observation = fixture.Collect();
+    VmxProbePageInventory inventory{};
+    inventory.identity = {{17, 4, 0}, kCpu.generation, kCpu.logical_index};
+    inventory.count = kVmxProbeGuestPageCount + kVmxProbeEptTableCount;
+    for (u32 index = 0; index < inventory.count; ++index) {
+        inventory.pages[index].backing_physical = (index + 1U) * kEptPageSize;
+    }
+    const u64 extent = 1ULL << observation.address.physical_bits;
+    VmxProbeVmcsPage page{};
+    std::memset(&page, 0xA5, sizeof(page));
+    const auto before = page;
+    const auto rejects = [&](u64 frame) {
+        return !PrepareVmxProbeVmcsPage(observation, inventory, frame, page) &&
+               std::memcmp(&page, &before, sizeof(page)) == 0;
+    };
+    Check(state, "VMCS preparation rejects zero, unaligned and out-of-width frames",
+          rejects(0) && rejects(extent - kEptPageSize + 1U) && rejects(extent));
+    bool rejects_all_aliases = true;
+    for (u32 index = 0; index < inventory.count; ++index) {
+        rejects_all_aliases = rejects(inventory.pages[index].backing_physical) &&
+                              rejects_all_aliases;
+    }
+    Check(state, "VMCS preparation refuses to overwrite any guest or EPT frame",
+          rejects_all_aliases);
+    ++observation.sample.logical_index;
+    const bool foreign_cpu = rejects(extent - kEptPageSize);
+    --observation.sample.logical_index;
+    ++observation.address.generation;
+    const bool stale_capture = rejects(extent - kEptPageSize);
+    --observation.address.generation;
+    Check(state, "VMCS preparation requires the same captured CPU and generation",
+          foreign_cpu && stale_capture);
+    fixture.basic &= ~kWriteBackVmxRegion;
+    observation = fixture.Collect();
+    Check(state, "VMCS preparation leaves the buffer untouched for unsupported region memory",
+          rejects(extent - kEptPageSize));
+    fixture.basic = kValidVmxBasic;
+    observation = fixture.Collect();
+    Check(state, "a private page at the end of the observed width gets a regular VMCS header",
+          PrepareVmxProbeVmcsPage(observation, inventory, extent - kEptPageSize, page) &&
+              VerifyVmxProbeVmcsPage(page, 1));
+    page.revision |= 1U << 31;
+    const bool shadow_rejected = !VerifyVmxProbeVmcsPage(page, 1);
+    page.revision = 1;
+    ++page.abort_indicator;
+    const bool aborted_rejected = !VerifyVmxProbeVmcsPage(page, 1);
+    page.abort_indicator = 0;
+    page.data[sizeof(page.data) - 1U] = 1;
+    Check(state, "VMCS readback catches shadow, abort and dirty tail data",
+          shadow_rejected && aborted_rejected && !VerifyVmxProbeVmcsPage(page, 1));
+}
+
 void CheckPositiveSamples(TestState& state) {
     CaptureFixture fixture;
     const auto native = fixture.Collect();
@@ -237,6 +292,7 @@ void CheckReadFailures(TestState& state) {
 void RunVmxProbeCaptureContract(TestState& state) {
     CheckPositiveSamples(state);
     CheckRegionFormat(state);
+    CheckPreparedVmcsPage(state);
     CheckCpuidLimits(state);
     CheckReadFailures(state);
 }
