@@ -13,6 +13,9 @@ enum LaunchRejectReason : long {
     LaunchRejectPl3SspMsrRead = 7,
     LaunchRejectPl3SspActive = 8,
     LaunchRejectFredActive = 9,
+    LaunchRejectXssMsrRead = 10,
+    LaunchRejectXssChanged = 11,
+    LaunchRejectXssSnapshotMismatch = 12,
 };
 
 namespace knhv {
@@ -23,6 +26,7 @@ constexpr uint32_t kLaunchUserCetMsr = 0x6A0;
 constexpr uint64_t kLaunchCetEnableMask = 7;
 constexpr uint32_t kLaunchPl3SspMsr = 0x6A7;
 constexpr uint64_t kLaunchFredEnableMask = 1ULL << 32;
+constexpr uint32_t kLaunchXssMsr = 0xDA0;
 
 struct LaunchRejection {
     LaunchRejectReason Reason = LaunchRejectNone;
@@ -65,6 +69,14 @@ inline LaunchRejection CheckLaunchFred(uint64_t cr4) {
     if ((cr4 & kLaunchFredEnableMask) != 0) {
         return {LaunchRejectFredActive, cr4, kLaunchFredEnableMask};
     }
+    return {};
+}
+
+inline LaunchRejection CheckLaunchXss(bool read, uint64_t current,
+                                      uint64_t host, uint64_t guest) {
+    if (!read) return {LaunchRejectXssMsrRead, current, kLaunchXssMsr};
+    if (current != host) return {LaunchRejectXssChanged, current, host};
+    if (guest != host) return {LaunchRejectXssSnapshotMismatch, guest, host};
     return {};
 }
 

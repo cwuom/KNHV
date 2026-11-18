@@ -10,7 +10,7 @@ extern "C" PDRIVER_OBJECT g_HvDriverObject = nullptr;
 
 static constexpr const char* kDriverContractTag =
     "KNHV-ALLCPU-SEQUENTIAL-TEARDOWN-RETRY-DIAG-CET-PL0-PRESERVE-SEGMENT-"
-    "VALIDATE-USER-PROBE-INTEL-WAITPKG-IRETQ-5WORD-STOP-GRACE";
+    "VALIDATE-USER-PROBE-INTEL-WAITPKG-IRETQ-5WORD-STOP-GRACE-XSS-CHECK";
 static constexpr ULONG kHvFatalBugCheck = 0x48564D58UL;
 static constexpr ULONG_PTR kHvFatalUnloadIncomplete = 0x554E4C44ULL;
 static constexpr ULONG_PTR kHvFatalUnloadCallbackState = 0x43425354ULL;

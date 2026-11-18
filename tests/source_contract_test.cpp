@@ -473,6 +473,25 @@ void CheckFeatureGates(const fs::path& root, TestState& state) {
               Contains(launchRejection, "LaunchRejectPtTraceActive") &&
               Contains(launch, "LaunchRejectArg0") &&
               Contains(launch, "cpuid7_ebx"));
+    Check(state, "initial XSS validation and launch rollback leave the MSR untouched",
+          ContainsInOrder(launch, {"vcpu->GuestXss = hostXss;",
+              "LaunchCheckXss", "ReadMsrSafe(MSR_IA32_XSS, &currentXss)",
+              "CheckLaunchXss", "RecordLaunchRejection", "LaunchCheckReady"}) &&
+              !Contains(launch, "WriteMsrSafe(MSR_IA32_XSS") &&
+              !Contains(launch, "__writemsr(MSR_IA32_XSS"));
+    Check(state, "launch marks control register recovery before either write",
+          ContainsInOrder(launch, {"vcpu->OriginalCr0 = localCr0;",
+              "vcpu->OriginalCr4 = localCr4;",
+              "restoreControlRegisters = true;",
+              "__writecr0(AdjustCr0(", "__writecr4(AdjustCr4(",
+              "__except (EXCEPTION_EXECUTE_HANDLER)", "if (restoreControlRegisters)",
+              "__writecr0(vcpu->OriginalCr0);", "__writecr4(vcpu->OriginalCr4);",
+              "InterlockedExchange(&vcpu->State, VcpuFailed);"}));
+    Check(state, "launch records VMX and VMCS ownership before tracing",
+          ContainsInOrder(launch, {"const u64 vmxonFlags = HvVmxOn",
+              "vmxActive = VmxOk(vmxonFlags);", "HvTraceEventPostVmxon",
+              "const u64 vmptrldFlags =", "&vcpu->VmcsCurrent,",
+              "VmcsCurrentStateActive", "HvTraceEventPostVmptrld"}));
 }
 
 void CheckTeardownContract(const fs::path& root, TestState& state) {

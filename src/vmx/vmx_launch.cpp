@@ -245,7 +245,7 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
     }
 
     volatile bool vmxActive = false;
-    volatile bool cr4Prepared = false;
+    volatile bool restoreControlRegisters = false;
     __try {
         InterlockedExchange(&vcpu->LaunchCheckStage, LaunchCheckCpuidAndCr);
         // Capture the executing logical processor's identity before touching
@@ -770,9 +770,10 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             return 0;
         }
         InterlockedExchange(&vcpu->LaunchCheckStage, LaunchCheckVmxon);
+        // an exception on the second write must restore the first register
+        restoreControlRegisters = true;
         __writecr0(AdjustCr0(vcpu->OriginalCr0));
         __writecr4(AdjustCr4(vcpu->OriginalCr4 | CR4_VMXE));
-        cr4Prepared = true;
 
         WriteHvTrace(vcpu, id, HvTraceEventPreVmxon);
         if (ShouldInjectFault(id, HvFaultBeforeVmxon)) {
@@ -784,8 +785,9 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             return 0;
         }
         const u64 vmxonFlags = HvVmxOn(&vcpu->VmxOnPhys);
+        vmxActive = VmxOk(vmxonFlags);
         WriteHvTrace(vcpu, id, HvTraceEventPostVmxon, vmxonFlags);
-        if (!VmxOk(vmxonFlags)) {
+        if (!vmxActive) {
             KNHV_VERBOSE_PRINT("[KNHV] CPU %u VMXON failed: flags=0x%llX cr0=0x%llX "
                              "cr4=0x%llX vmxon_pa=0x%llX\n", id, vmxonFlags,
                              __readcr0(), __readcr4(), vcpu->VmxOnPhys);
@@ -794,7 +796,6 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             InterlockedExchange(&vcpu->State, VcpuFailed);
             return 0;
         }
-        vmxActive = true;
         InterlockedExchange(&vcpu->LaunchStage, 2);
         InterlockedExchange(&vcpu->State, VcpuVmxOn);
 
@@ -828,13 +829,13 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
         const u64 vmptrldFlags = VmxOk(vmclearFlags)
                                      ? HvVmPtrLd(&vcpu->VmcsPhys)
                                      : vmclearFlags;
-        WriteHvTrace(vcpu, id, HvTraceEventPostVmptrld, vmptrldFlags);
         if (VmxOk(vmclearFlags) && VmxOk(vmptrldFlags)) {
             // publish ownership before the fault gate and every later setup
             // step so all VMX-root rollback paths can clear this VMCS
             InterlockedExchange(&vcpu->VmcsCurrent,
                                 VmcsCurrentStateActive);
         }
+        WriteHvTrace(vcpu, id, HvTraceEventPostVmptrld, vmptrldFlags);
         if (ShouldInjectFault(id, HvFaultAfterVmptrld)) {
             WriteHvTrace(vcpu, id, HvTraceEventContractFail,
                          HvFaultAfterVmptrld);
@@ -912,14 +913,13 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
         }
 
         InterlockedExchange(&vcpu->LaunchCheckStage, LaunchCheckXss);
-        // VMX does not virtualize IA32_XSS. This callback proceeds directly
-        // to VMLAUNCH, so guest XSS is installed only after the live state is
-        // captured and never survives a return to Windows in VMX root mode.
+        // first entry inherits the Windows XSS value checked for both snapshots
         if (g_XsavesEnabled) {
             u64 currentXss = 0;
-            if (!ReadMsrSafe(MSR_IA32_XSS, &currentXss) ||
-                currentXss != vcpu->HostXss ||
-                !WriteMsrSafe(MSR_IA32_XSS, vcpu->GuestXss)) {
+            const bool xssRead = ReadMsrSafe(MSR_IA32_XSS, &currentXss);
+            const auto rejection = knhv::CheckLaunchXss(
+                xssRead, currentXss, vcpu->HostXss, vcpu->GuestXss);
+            if (RecordLaunchRejection(vcpu, rejection)) {
                 WriteHvTrace(vcpu, id, HvTraceEventContractFail,
                              currentXss, vcpu->HostXss, vcpu->GuestXss);
                 KNHV_VERBOSE_PRINT("[KNHV] CPU %u IA32_XSS transition rejected: "
@@ -931,7 +931,6 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
                 }
                 HvVmxOff();
                 vmxActive = false;
-                (void)WriteMsrSafe(MSR_IA32_XSS, vcpu->HostXss);
                 __writecr0(vcpu->OriginalCr0);
                 __writecr4(vcpu->OriginalCr4);
                 InterlockedExchange(&vcpu->State, VcpuFailed);
@@ -955,8 +954,8 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
         PublishVmcsFailure(vcpu, HvVmcsFailureException,
                            static_cast<u64>(LaunchCheckException), 0);
         KNHV_VERBOSE_PRINT("[KNHV] CPU %u prepare raised an exception: vmx_active=%u "
-                         "cr4_prepared=%u\n", id, vmxActive ? 1U : 0U,
-                         cr4Prepared ? 1U : 0U);
+                         "restore_cr=%u\n", id, vmxActive ? 1U : 0U,
+                         restoreControlRegisters ? 1U : 0U);
         if (vmxActive) {
             if (!HvClearCurrentVmcsAndRecord()) {
                 HvFailVmcsClear();
@@ -964,10 +963,7 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             HvVmxOff();
             vmxActive = false;
         }
-        if (g_XsavesEnabled) {
-            (void)WriteMsrSafe(MSR_IA32_XSS, vcpu->HostXss);
-        }
-        if (cr4Prepared) {
+        if (restoreControlRegisters) {
             __writecr0(vcpu->OriginalCr0);
             __writecr4(vcpu->OriginalCr4);
         }
@@ -1064,9 +1060,6 @@ extern "C" void AbortHvLaunch(u64 Rflags) {
             HvFailVmcsClear();
         }
         HvVmxOff();
-    }
-    if (ownsVmx && g_XsavesEnabled) {
-        (void)WriteMsrSafe(MSR_IA32_XSS, vcpu->HostXss);
     }
     if (ownsVmx) {
         __writecr0(vcpu->OriginalCr0);

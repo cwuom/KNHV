@@ -82,6 +82,23 @@ void CheckPl3AndFredDiagnostics(TestState& state) {
           knhv::CheckLaunchFred(0xB50EF8).Reason == LaunchRejectNone);
 }
 
+void CheckLaunchXssDiagnostics(TestState& state) {
+    constexpr uint64_t saved = 0x1000;
+    constexpr uint64_t different = 0x1800;
+    CheckPublishedRejection(state, "XSS read failure records the MSR identity",
+                             knhv::CheckLaunchXss(false, 0, saved, saved),
+                             10, 0, 0xDA0);
+    CheckPublishedRejection(state, "XSS live drift records the live and saved values",
+                             knhv::CheckLaunchXss(true, different, saved, saved),
+                             11, different, saved);
+    CheckPublishedRejection(state, "XSS guest snapshot mismatch records both values",
+                             knhv::CheckLaunchXss(true, saved, saved, different),
+                             12, different, saved);
+    Check(state, "XSS matching snapshots allow first entry at zero or nonzero",
+          knhv::CheckLaunchXss(true, 0, 0, 0).Reason == LaunchRejectNone &&
+              knhv::CheckLaunchXss(true, saved, saved, saved).Reason == LaunchRejectNone);
+}
+
 void CheckPublication(TestState& state) {
     DiagnosticRecord record;
     record.LaunchRejectReason = 2;
@@ -108,6 +125,7 @@ void RunLaunchRejectionContract(TestState& state) {
     CheckWaitpkgDiagnostics(state);
     CheckUserCetDiagnostics(state);
     CheckPl3AndFredDiagnostics(state);
+    CheckLaunchXssDiagnostics(state);
     CheckPublication(state);
 }
 
