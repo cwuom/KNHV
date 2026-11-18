@@ -2,6 +2,7 @@
 
 #include "knhv_vmx_capability.h"
 #include "knhv_nested_runtime.h"
+#include "knhv_vmx_probe_preflight.h"
 #include "knhv_vmx_probe_timer.h"
 
 namespace knhv_tests {
@@ -196,6 +197,58 @@ void CheckControlEncoding(TestState& state) {
     tertiary.mandatory_one = 1;
     Check(state, "VMX tertiary capability rejects mandatory bits",
           !knhv::IsVmxControlCapabilityValid(&tertiary));
+}
+
+void CheckProbeCapabilityGaps(TestState& state) {
+    using namespace knhv;
+    auto sample = MakeSample(3);
+    VmxProbeTimerCapability timer{9, 3, 5};
+    const auto gaps = [&] { return ClassifyVmxProbeCapabilityGaps(sample, timer, 9, 3); };
+    Check(state, "probe preflight accepts matching EPT, timer and mode capabilities",
+          gaps() == 0);
+    Check(state, "missing samples report unavailable instead of hardware feature loss",
+          ClassifyVmxProbeCapabilityGaps({}, timer, 9, 3) == kVmxProbeGapSampleUnavailable);
+    Check(state, "probe preflight requires the selected CPU and sampling generation",
+          ClassifyVmxProbeCapabilityGaps(sample, timer, 9, 4) == kVmxProbeGapSampleIdentity &&
+              ClassifyVmxProbeCapabilityGaps(sample, timer, 10, 3) == kVmxProbeGapSampleIdentity);
+
+    sample.feature_control &= ~kVmxFeatureControlVmxonOutsideSmx;
+    Check(state, "probe preflight reports blocked firmware VMX control",
+          gaps() == kVmxProbeGapFeatureControl);
+    sample = MakeSample(3);
+    sample.primary_controls.allowed_one &= ~kVmxPrimaryActivateSecondary;
+    Check(state, "probe EPT needs the primary control that activates secondary controls",
+          gaps() == kVmxProbeGapEpt);
+    sample = MakeSample(3);
+    sample.ept_vpid_cap &= ~kVmxEptVpidCapEptWriteBack;
+    sample.ept_vpid_cap &= ~kVmxEptVpidCapInveptSingleContext;
+    Check(state, "preflight preserves independent EPT and single-context invalidation gaps",
+          gaps() == (kVmxProbeGapEpt | kVmxProbeGapSingleContextInvept));
+    sample = MakeSample(3);
+    sample.ept_vpid_cap &= ~kVmxEptVpidCapInveptAllContext;
+    Check(state, "the private probe preflight accepts single-context invalidation alone",
+          gaps() == 0);
+
+    sample.pin_controls.allowed_one &= ~kVmxPinActivatePreemptionTimer;
+    Check(state, "preflight distinguishes timer control from a missing timer sample",
+          gaps() == kVmxProbeGapTimerControl);
+    sample = MakeSample(3);
+    timer = {9, 4, 5};
+    Check(state, "preflight rejects a timer observation from another CPU",
+          gaps() == kVmxProbeGapTimerObservation);
+    timer = {8, 3, 5};
+    Check(state, "preflight rejects a timer observation from another generation",
+          gaps() == kVmxProbeGapTimerObservation);
+    timer = {9, 3, 32};
+    Check(state, "preflight rejects an invalid timer shift",
+          gaps() == kVmxProbeGapTimerObservation);
+    timer = {9, 3, 0};
+    sample.entry_controls.allowed_one &= ~(1U << 9);
+    Check(state, "preflight reports missing IA-32e guest entry separately",
+          gaps() == kVmxProbeGapGuestIa32e);
+    sample.exit_controls.allowed_one &= ~(1U << 9);
+    Check(state, "preflight also reports missing IA-32e host exit",
+          gaps() == (kVmxProbeGapGuestIa32e | kVmxProbeGapHostIa32e));
 }
 
 void CheckSampleContract(TestState& state) {
@@ -401,6 +454,7 @@ void RunVmxCapabilityModelContract(TestState& state) {
     CheckProbeTimerCapability(state);
     CheckProbeTimerBudget(state);
     CheckProbeTimerIdentity(state);
+    CheckProbeCapabilityGaps(state);
     CheckControlEncoding(state);
     CheckSampleContract(state);
     CheckControlDependencies(state);

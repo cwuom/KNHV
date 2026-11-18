@@ -1156,6 +1156,11 @@ void CheckVmxCapabilityContract(const fs::path& root, TestState& state) {
           Contains(cmake, "src/vmx/nested_capability_probe.cpp") &&
               Contains(cmake, "src/nested/nested_runtime.cpp") &&
               Contains(cmake, "src/include/knhv_nested_runtime.h"));
+    Check(state, "private probe preflight reports only selected capability prerequisites",
+          Contains(cmake, "src/vmx/vmx_probe_preflight.cpp") &&
+          ContainsInOrder(probe,
+              {"bool PublishNestedCapabilityObservation", "ClassifyVmxProbeCapabilityGaps(sample, timer, generation, index)",
+               "nested probe prerequisites: eligible=", "BuildNestedRuntimeProfile(", "&matrix, false"}));
 }
 
 void CheckInterruptContract(const fs::path& root, TestState& state) {

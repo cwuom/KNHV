@@ -205,6 +205,7 @@ set(SOURCES
         src/vmx/vmx_launch.cpp
         src/vmx/vmx_stop.cpp
         src/vmx/vmx_capability_model.cpp
+        src/vmx/vmx_probe_preflight.cpp
         src/time/vmx_probe_timer.cpp
         src/vmx/nested_capability_probe.cpp
         src/vmx/nested_vmx_decoder.cpp
@@ -542,6 +543,7 @@ if(KNHV_BUILD_TESTS)
             src/time/time_contract.cpp
             src/time/nested_tsc.cpp
             src/time/vmx_probe_timer.cpp
+            src/vmx/vmx_probe_preflight.cpp
             src/nested/vmcs02_model.cpp
             src/nested/vmcs_shadow_model.cpp
             src/iommu/iommu_model.cpp

@@ -1,4 +1,5 @@
 #include "vmm_internal.h"
+#include "knhv_vmx_probe_preflight.h"
 
 namespace {
 
@@ -224,6 +225,11 @@ bool PublishNestedCapabilityObservation() {
     u32 timer_sample_count = 0;
     u32 timer_min_shift = knhv::kVmxProbeTimerMaxRateShift;
     u32 timer_max_shift = 0;
+    const auto generation = static_cast<u64>(InterlockedCompareExchange64(
+        &g_NestedCapabilityGeneration, 0, 0));
+    u32 eligible_count = 0;
+    int first_eligible_cpu = -1;
+    u32 capability_gaps = 0;
     for (u32 index = 0; index < g_ProcessorCount; ++index) {
         if (!ShouldLaunchOnThisProcessor(index)) continue;
         if (sample_count >= expected) {
@@ -236,6 +242,12 @@ bool PublishNestedCapabilityObservation() {
         const auto& sample = vcpu.NestedCapabilitySample;
         samples[sample_count++] = sample;
         const auto& timer = vcpu.NestedProbeTimerCapability;
+        const u32 gaps = knhv::ClassifyVmxProbeCapabilityGaps(sample, timer, generation, index);
+        capability_gaps |= gaps;
+        if (gaps == 0) {
+            if (first_eligible_cpu < 0) first_eligible_cpu = static_cast<int>(index);
+            ++eligible_count;
+        }
         if (timer.generation == 0 || timer.generation != sample.generation ||
             timer.logical_index != index) continue;
         ++timer_sample_count;
@@ -243,6 +255,9 @@ bool PublishNestedCapabilityObservation() {
         if (timer.rate_shift > timer_max_shift) timer_max_shift = timer.rate_shift;
     }
 
+    KNHV_PASSIVE_PRINT(
+        "[KNHV] nested probe prerequisites: eligible=%u/%u first_cpu=%d gaps=0x%03X generation=%llu\n",
+        eligible_count, expected, first_eligible_cpu, capability_gaps, generation);
     knhv::VmxCapabilityMatrix matrix = {};
     const bool matrix_built = knhv::BuildVmxCapabilityMatrix(
         samples, sample_count, expected, &matrix);
