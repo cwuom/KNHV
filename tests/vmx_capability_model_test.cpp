@@ -39,7 +39,8 @@ knhv::VmxCapabilitySample MakeSample(std::uint32_t index) {
     sample.processor_number = index;
     sample.status = knhv::kVmxCapabilitySampleCollected;
     sample.generation = 9;
-    sample.vmx_basic = 1 | knhv::kVmxBasicTrueControls;
+    sample.vmx_basic = 1 | knhv::kVmxBasicTrueControls |
+                       (4096ULL << 32) | (6ULL << 50);
     sample.feature_control = knhv::kVmxFeatureControlLock |
                              knhv::kVmxFeatureControlVmxonOutsideSmx;
     sample.ept_vpid_cap = knhv::kVmxEptVpidCapBasicEpt |

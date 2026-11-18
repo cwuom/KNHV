@@ -19,6 +19,7 @@ constexpr u32 kVmxProbeGapPhysicalWidth = 1U << 10;
 constexpr u32 kVmxProbeGapNxObservation = 1U << 11;
 constexpr u32 kVmxProbeGapNxUnsupported = 1U << 12;
 constexpr u32 kVmxProbeGapControlProfile = 1U << 13;
+constexpr u32 kVmxProbeGapRegionFormat = 1U << 14;
 
 enum class VmxProbeNxState : u32 { Unknown, Unsupported, Supported };
 constexpr u32 kVmxProbeExtendedBaseLeaf = 0x80000000U;

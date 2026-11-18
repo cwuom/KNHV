@@ -18,6 +18,14 @@ constexpr u32 kCpuidNx = 1U << 20;
 constexpr u32 kCpuidVmx = 1U << 5;
 constexpr u32 kCpuidMsr = 1U << 5;
 constexpr u32 kCpuidHypervisorPresent = 1U << 31;
+constexpr u64 kVmxBasicPhysical32 = 1ULL << 48;
+constexpr u32 kVmxBasicRegionSizeShift = 32U;
+constexpr u64 kVmxBasicRegionSizeMask = 0x1FFFULL;
+constexpr u32 kVmxBasicMemoryTypeShift = 50U;
+constexpr u64 kVmxBasicMemoryTypeMask = 0xFULL;
+constexpr u64 kVmxRegionWriteBack = 6U;
+constexpr u64 kVmxRegionPageBytes = 4096U;
+constexpr u64 kVmcsRegionHeaderBytes = 2U * sizeof(u32);
 
 constexpr VmxControlSet kProbeControls{
     sizeof(VmxControlSet), kVmxCapabilityContractVersion,
@@ -34,6 +42,14 @@ constexpr u32 kExitReservedDefaultOnes = 0x00036DFBU;
 constexpr u32 kEntryReservedDefaultOnes = 0x000011FBU;
 constexpr u32 kControlPrerequisiteGaps = kVmxProbeGapFeatureControl | kVmxProbeGapEpt |
     kVmxProbeGapTimerControl | kVmxProbeGapGuestIa32e | kVmxProbeGapHostIa32e;
+
+bool SupportsProbeRegionFormat(u64 basic) {
+    // the isolated IA-32e profile uses one write-back page per VMX region
+    const u64 bytes = (basic >> kVmxBasicRegionSizeShift) & kVmxBasicRegionSizeMask;
+    const u64 memory_type = (basic >> kVmxBasicMemoryTypeShift) & kVmxBasicMemoryTypeMask;
+    return bytes >= kVmcsRegionHeaderBytes && bytes <= kVmxRegionPageBytes &&
+           memory_type == kVmxRegionWriteBack && (basic & kVmxBasicPhysical32) == 0;
+}
 
 VmxProbeAddressSample ReadProbeAddress(const VmxProbeCaptureSource& source,
                                        const VmxProbeCaptureCpu& cpu) {
@@ -206,6 +222,7 @@ u32 ClassifyVmxProbeCapabilityGaps(const VmxCapabilitySample& sample,
     }
 
     u32 gaps = 0;
+    if (!SupportsProbeRegionFormat(sample.vmx_basic)) gaps |= kVmxProbeGapRegionFormat;
     if ((features & kVmxFeatureControlReady) == 0) gaps |= kVmxProbeGapFeatureControl;
     if ((features & kVmxFeatureEpt) == 0) gaps |= kVmxProbeGapEpt;
     if ((sample.ept_vpid_cap & kRequiredEptInvalidation) != kRequiredEptInvalidation) {

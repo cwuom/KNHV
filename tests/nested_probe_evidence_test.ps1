@@ -482,7 +482,7 @@ foreach ($case in @(
     @{ name = 'different CPU'; find = 'cpu=17 generation'; with = 'cpu=18 generation'; reason = 'CPU or generation' }
     @{ name = 'wrong generation'; find = 'generation=1'; with = 'generation=2'; reason = 'CPU or generation' }
     @{ name = 'invalid timer shift'; find = 'shift=0'; with = 'shift=32'; reason = 'VMX control fields' }
-    @{ name = 'unknown gap bit'; find = 'gaps=0x0000'; with = 'gaps=0x4000'; reason = 'VMX control fields' }
+    @{ name = 'unknown gap bit'; find = 'gaps=0x0000'; with = 'gaps=0x8000'; reason = 'VMX control fields' }
     @{ name = 'invalid sample flags'; find = 'sample=0x01'; with = 'sample=0x03'; reason = 'VMX control fields' }
     @{ name = 'unsampled timer reported ready'; find = 'timer=1'; with = 'timer=0'; reason = 'timer capability' }
     @{ name = 'sample failure reported ready'; find = 'sample=0x01'; with = 'sample=0x02'; reason = 'unavailable VMX sample' }
@@ -501,6 +501,10 @@ Invoke-Case 'VMX evidence fails when the fixed control combination is unsupporte
     param($fixture)
     $fixture.logs.kd = $fixture.logs.kd.Replace('gaps=0x0000', 'gaps=0x2000')
 } -Vmx -Reason '0x2000'
+Invoke-Case 'VMX evidence fails when the region format is unsupported' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('gaps=0x0000', 'gaps=0x4000')
+} -Vmx -Reason '0x4000'
 Invoke-Case 'VMX evidence retains an explicit feature-control gap with no timer sample' 'fail' 1 {
     param($fixture)
     $fixture.logs.kd = $fixture.logs.kd.Replace('timer=1 shift=0 gaps=0x0000',

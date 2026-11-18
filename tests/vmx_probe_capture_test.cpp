@@ -14,6 +14,10 @@ constexpr VmxProbeCaptureCpu kCpu{9, 3, 2, 1};
 constexpr u32 kVmxFeatureBit = 1U << 5;
 constexpr u32 kMsrFeatureBit = 1U << 5;
 constexpr u32 kOuterHypervisorBit = 1U << 31;
+constexpr u64 kSinglePageVmxRegion = 4096ULL << 32;
+constexpr u64 kWriteBackVmxRegion = 6ULL << 50;
+constexpr u64 kValidVmxBasic = 1 | kVmxBasicTrueControls |
+                              kSinglePageVmxRegion | kWriteBackVmxRegion;
 
 struct CaptureFixture {
     u32 maximum_basic_leaf = 1;
@@ -21,7 +25,7 @@ struct CaptureFixture {
     u32 feature_ecx = kVmxFeatureBit;
     u32 feature_edx = kMsrFeatureBit;
     bool intel = true;
-    u64 basic = 1 | kVmxBasicTrueControls;
+    u64 basic = kValidVmxBasic;
     u64 feature_control = kVmxFeatureControlLock | kVmxFeatureControlVmxonOutsideSmx;
     u64 primary = 0xFFFFFFFFU;
     u64 secondary = kVmxSecondaryEnableEpt | kVmxSecondaryEnableVpid;
@@ -100,6 +104,27 @@ struct CaptureFixture {
 u32 Gaps(const VmxProbeCapabilityObservation& observation) {
     return ClassifyVmxProbeCapabilityGaps(observation.sample, observation.timer,
         observation.address, kCpu.generation, kCpu.logical_index);
+}
+
+void CheckRegionFormat(TestState& state) {
+    CaptureFixture fixture;
+    // this bit is also part of the WinDbg capture format
+    constexpr u32 region_gap = 0x4000U;
+    const auto refuses_region = [&](u64 basic) {
+        fixture.basic = basic;
+        const auto observation = fixture.Collect();
+        return observation.sample.status == kVmxCapabilitySampleCollected &&
+               Gaps(observation) == region_gap;
+    };
+    const u64 no_size = kValidVmxBasic & ~kSinglePageVmxRegion;
+    Check(state, "isolated preflight rejects a VMX region smaller than its header",
+          refuses_region(no_size) && refuses_region(no_size | (7ULL << 32)));
+    Check(state, "isolated preflight rejects a VMX region larger than its page",
+          refuses_region(kValidVmxBasic | (1ULL << 32)));
+    Check(state, "isolated preflight rejects VMX regions requiring non-write-back memory",
+          refuses_region(kValidVmxBasic & ~kWriteBackVmxRegion));
+    Check(state, "isolated IA-32e preflight rejects the legacy 32-bit VMX pointer format",
+          refuses_region(kValidVmxBasic | (1ULL << 48)));
 }
 
 void CheckPositiveSamples(TestState& state) {
@@ -211,6 +236,7 @@ void CheckReadFailures(TestState& state) {
 
 void RunVmxProbeCaptureContract(TestState& state) {
     CheckPositiveSamples(state);
+    CheckRegionFormat(state);
     CheckCpuidLimits(state);
     CheckReadFailures(state);
 }

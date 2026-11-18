@@ -173,7 +173,7 @@ function Read-KdVmxCapabilityObservation([string[]]$Lines, [Collections.IDiction
     $shift = [int]$match.Groups[5].Value
     $gaps = [Convert]::ToInt32($match.Groups[6].Value, 16)
     # these bounds follow the isolated driver status, timer and preflight contracts
-    $knownGapMask = 0x3FFF
+    $knownGapMask = 0x7FFF
     if ($status -notin @(0x01, 0x02, 0x04, 0x10) -or $shift -gt 31 -or $gaps -gt $knownGapMask) {
         throw 'invalid WinDbg VMX control fields'
     }
@@ -328,8 +328,8 @@ try {
             if ($vmx.sample_status -ne 0x01) {
                 throw ('VMX capability sample was unavailable (status 0x{0:X2})' -f $vmx.sample_status)
             }
-            # preserve explicit control gaps even when a dependent observation is missing
-            $unsupportedGapMask = 0x31BC
+            # preserve explicit capability gaps even when a dependent observation is missing
+            $unsupportedGapMask = 0x71BC
             if ($vmx.gaps -band $unsupportedGapMask) {
                 $report.verdict = 'fail'
                 throw ('VMX probe capability requirements were not met (gaps=0x{0:X4})' -f $vmx.gaps)
