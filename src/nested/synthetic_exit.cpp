@@ -85,12 +85,15 @@ NestedExecutionStatus ReflectSyntheticExit(NestedVcpu& vcpu, const NestedVmcs12&
 
 bool IsReflectRequestValid(const HvSyntheticExitV2In& request) {
     const auto& packet = request.packet;
+    constexpr u32 unsupported_flags = kNestedExitPacketFlagHostOwned |
+        kNestedExitPacketFlagEntryFailure | kNestedExitPacketFlagHasEptpId |
+        kNestedExitPacketFlagHasVpidId;
     return request.operation == SyntheticExitOperation::Reflect && request.sequence != 0 &&
            packet.size == sizeof(packet) && packet.version == kNestedExitPacketVersion &&
            packet.l1_generation != 0 &&
            packet.l0_generation == 0 && packet.vcpu_id == 0 &&
            packet.vmcs12_id == 0 && packet.vmcs02_id == 0 &&
-           (packet.flags & (kNestedExitPacketFlagHostOwned | kNestedExitPacketFlagEntryFailure)) == 0;
+           (packet.flags & unsupported_flags) == 0;
 }
 
 }  // namespace

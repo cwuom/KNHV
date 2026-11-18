@@ -3,6 +3,7 @@
 
 #include "knhv_nested_execution.h"
 #include "knhv_synthetic_exit.h"
+#include "knhv_vmx_arch.h"
 
 namespace knhv_tests {
 namespace {
@@ -391,6 +392,39 @@ void CheckDeviceRejectsUnboundVpid(TestState& state) {
               Readback(fixture, knhv::kVmcsFieldVpid, 1));
 }
 
+void CheckDeviceRejectsUnboundExitIds(TestState& state) {
+    for (const bool uses_vpid : {false, true}) {
+        NestedFixture fixture;
+        const bool started = Launch(fixture, kOwnerEpoch);
+        const auto generation = fixture.cpu.generation;
+        const auto request = DeviceEptRequest(generation, 1);
+        auto unbound = request;
+        if (uses_vpid) {
+            unbound.packet.flags |= knhv::kNestedExitPacketFlagHasVpidId;
+            unbound.packet.vpid_id = 7;
+        } else {
+            unbound.packet.flags |= knhv::kNestedExitPacketFlagHasEptpId;
+        }
+        knhv::HvSyntheticExitV2Out response = {};
+        knhv::InterruptState interrupt = {};
+        u64 last_sequence = 0;
+        knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                     interrupt, unbound, response);
+        Check(state, uses_vpid ? "device rejects VPID metadata without a lease"
+                               : "device rejects an EPTP index without an EPTP list",
+              started && response.status == NestedExecutionStatus::InvalidParameter &&
+                  last_sequence == 0 && fixture.cpu.generation == generation &&
+                  fixture.cpu.l2_running != 0 &&
+                  Readback(fixture, knhv::kVmcsFieldGuestPhysicalAddress, 0));
+
+        knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                     interrupt, request, response);
+        Check(state, "corrected exit metadata can reuse the original sequence",
+              response.status == NestedExecutionStatus::Success && last_sequence == 1 &&
+                  Readback(fixture, knhv::kVmcsFieldGuestPhysicalAddress, request.packet.guest_physical));
+    }
+}
+
 void CheckDeviceGuestExecutionState(TestState& state) {
     NestedFixture fixture;
     const bool started = Launch(fixture, kOwnerEpoch);
@@ -429,6 +463,43 @@ void CheckDeviceGuestExecutionState(TestState& state) {
               next_guest.guest_rflags == request.packet.guest_rflags &&
               fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::EnterL2 &&
               fixture.Exit() && Readback(fixture, knhv::kVmcsFieldGuestRsp, 0));
+}
+
+void CheckPartialGuestEventState(TestState& state) {
+    NestedFixture fixture;
+    const bool started = PrepareEntry(fixture, kOwnerEpoch) &&
+        fixture.WriteField(knhv::kVmcsFieldGuestRflags, 0x202).status == knhv::HvStatus::Success &&
+        fixture.WriteField(knhv::kVmcsFieldGuestInterruptibilityInfo, knhv::kVmcsGuestBlockBySti)
+            .status == knhv::HvStatus::Success &&
+        fixture.Run(knhv::VmxOpcode::Vmlaunch).action == knhv::NestedAction::EnterL2;
+    const auto generation = fixture.cpu.generation;
+    auto request = DeviceEptRequest(generation, 1);
+    request.packet.flags |= knhv::kNestedExitPacketFlagHasGuestExecutionState;
+    request.packet.guest_rip = 0x1200;
+    request.packet.guest_rsp = 0x2100;
+    request.packet.guest_rflags = 2;
+    knhv::HvSyntheticExitV2Out response = {};
+    knhv::InterruptState interrupt = {};
+    u64 last_sequence = 0;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                 interrupt, request, response);
+    Check(state, "an IF update inconsistent with retained STI blocking leaves the exit uncommitted",
+          started && response.status == NestedExecutionStatus::InvalidParameter &&
+              last_sequence == 0 && fixture.cpu.generation == generation &&
+              fixture.cpu.l2_running != 0 && Readback(fixture, knhv::kVmcsFieldGuestRip, 0x1000) &&
+              Readback(fixture, knhv::kVmcsFieldGuestRsp, 0x2000) &&
+              Readback(fixture, knhv::kVmcsFieldGuestRflags, 0x202) &&
+              Readback(fixture, knhv::kVmcsFieldGuestInterruptibilityInfo, knhv::kVmcsGuestBlockBySti));
+
+    request.packet.flags |= knhv::kNestedExitPacketFlagHasGuestEventState;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                 interrupt, request, response);
+    Check(state, "explicitly clearing STI blocking lets the same sequence commit and resume",
+          response.status == NestedExecutionStatus::Success && last_sequence == 1 &&
+              Readback(fixture, knhv::kVmcsFieldGuestRip, request.packet.guest_rip) &&
+              Readback(fixture, knhv::kVmcsFieldGuestRflags, 2) &&
+              Readback(fixture, knhv::kVmcsFieldGuestInterruptibilityInfo, 0) &&
+              fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::EnterL2);
 }
 
 void CheckLegacyExitConsumesEntryEvent(TestState& state) {
@@ -659,7 +730,9 @@ void RunSyntheticReflectionContract(TestState& state) {
     CheckDeviceExitIsolation(state);
     CheckDeviceCurrentSlotAndSequenceExhaustion(state);
     CheckDeviceRejectsUnboundVpid(state);
+    CheckDeviceRejectsUnboundExitIds(state);
     CheckDeviceGuestExecutionState(state);
+    CheckPartialGuestEventState(state);
     CheckLegacyExitConsumesEntryEvent(state);
     CheckDeviceExitConsumesEntryEvent(state);
     CheckDeviceRejectsMalformedGuestEvents(state);

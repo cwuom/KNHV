@@ -1,5 +1,7 @@
 #include "nested_internal.h"
 
+#include "knhv_vmx_arch.h"
+
 namespace knhv {
 namespace nested_internal {
 namespace {
@@ -373,7 +375,13 @@ bool StoreVmcs12GuestExecutionState(NestedVmcs12& vmcs, u64 rip, u64 rsp, u64 rf
     if (rip_rule == nullptr || rsp_rule == nullptr || rflags_rule == nullptr) return false;
     const auto* blocking_rule = FindFieldRule(kVmcsFieldGuestInterruptibilityInfo);
     const auto* debug_rule = FindFieldRule(kVmcsFieldGuestPendingDebugExceptions);
-    if (events != nullptr && (blocking_rule == nullptr || debug_rule == nullptr)) {
+    if (blocking_rule == nullptr || debug_rule == nullptr) return false;
+
+    // a partial exit snapshot still has to agree with the event state it preserves
+    const Vmcs12GuestEventFields merged = events != nullptr ? *events : Vmcs12GuestEventFields{
+        vmcs.fields[FieldIndex(blocking_rule)], vmcs.fields[FieldIndex(debug_rule)]};
+    if (!IsSyntheticVmcsGuestEventEncodingValid(rflags, merged.interruptibility,
+                                                merged.pending_debug)) {
         return false;
     }
     WriteStoredField(vmcs, *rip_rule, rip);
