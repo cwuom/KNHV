@@ -14,7 +14,7 @@ using namespace knhv;
 constexpr ULONG kProbeReadbackTag = 0x5250454BU;
 constexpr u32 kResidentPageCount = kVmxProbeGuestPageCount + kVmxProbeEptTableCount;
 constexpr VmxProbeEptIdentity kSelfCheckIdentity{{1, 1, 0}, 1, 0};
-constexpr u32 kSelfCheckPayloadTicket = 1U;
+constexpr VmxProbeRoundRequest kSelfCheckPayloadRequest{kSelfCheckIdentity, 1, 1};
 constexpr auto kCodePageIndex = kVmxProbeCodeGpa / kEptPageSize - 1U;
 constexpr auto kResultPageIndex = kVmxProbeResultGpa / kEptPageSize - 1U;
 
@@ -105,8 +105,9 @@ NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
 NTSTATUS PrepareResidentProbePayload(ProbeSelftestStorage& storage) {
     auto& code = storage.payload[kCodePageIndex];
     auto& result = storage.payload[kResultPageIndex];
-    return PrepareVmxProbePayload(kSelfCheckPayloadTicket, code, result) &&
-           VerifyVmxProbePreparedPayload(kSelfCheckPayloadTicket, code, result)
+    VmxProbeRoundTrip trial;
+    return PrepareVmxProbePayload(kSelfCheckPayloadRequest.ticket, code, result) &&
+           trial.Begin(kSelfCheckPayloadRequest, code, result)
                ? STATUS_SUCCESS : STATUS_DATA_ERROR;
 }
 

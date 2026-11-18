@@ -26,6 +26,7 @@ int wmain(int argc, wchar_t** argv) {
     RunTargetEvidenceSnapshotGateContract(state);
     RunEptTimeModelContract(state);
     RunVmxProbeEptContract(state);
+    RunVmxProbeRoundTripContract(state);
     RunEptCpuAckContract(state);
     RunEpt12WalkContract(state);
     RunNestedTscModelContract(state);

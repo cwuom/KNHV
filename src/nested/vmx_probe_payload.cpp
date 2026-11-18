@@ -1,5 +1,8 @@
 #include "knhv_vmx_probe_payload.h"
 
+#include "knhv_exit.h"
+#include "knhv_vmx_capability.h"
+
 #include <string.h>
 
 namespace knhv {
@@ -20,6 +23,25 @@ static_assert(kVmxProbeResultGpa + kEptPageSize - kVmxProbeCodeGpa <= 0x7FFFFFFF
 bool HasValidPayloadArguments(u32 ticket, const VmxProbePayloadPage& code,
                                const VmxProbePayloadPage& result) {
     return ticket != 0 && ticket != ~u32{0} && &code != &result;
+}
+
+bool MatchesProbeIdentity(const VmxProbeEptIdentity& actual,
+                          const VmxProbeEptIdentity& expected) {
+    return actual.session.client_id == expected.session.client_id &&
+           actual.session.generation == expected.session.generation &&
+           actual.session.reserved == expected.session.reserved &&
+           actual.generation == expected.generation &&
+           actual.logical_index == expected.logical_index;
+}
+
+bool MatchesResultPage(const VmxProbePayloadPage& result, u32 first, u32 second) {
+    u32 slots[kVmxProbePayloadMarkerCount];
+    memcpy(slots, result, sizeof(slots));
+    if (slots[0] != first || slots[1] != second) return false;
+    for (u32 offset = sizeof(slots); offset < kEptPageSize; ++offset) {
+        if (result[offset] != 0) return false;
+    }
+    return true;
 }
 
 void EncodeProbePayload(u32 ticket, u8 (&bytes)[kVmxProbePayloadCodeBytes]) {
@@ -64,10 +86,47 @@ bool VerifyVmxProbePreparedPayload(u32 ticket, const VmxProbePayloadPage& code,
     for (u32 offset = kVmxProbePayloadCodeBytes; offset < kEptPageSize; ++offset) {
         if (code[offset] != kBreakpointPadding) return false;
     }
-    for (const auto byte : result) {
-        if (byte != 0) return false;
-    }
+    return MatchesResultPage(result, 0, 0);
+}
+
+bool VmxProbeRoundTrip::Begin(const VmxProbeRoundRequest& request,
+                              const VmxProbePayloadPage& code,
+                              const VmxProbePayloadPage& result) {
+    const auto& identity = request.identity;
+    if (phase_ != Phase::Empty || request.launch_sequence == 0 ||
+        request.launch_sequence == ~u64{0} || identity.generation == 0 ||
+        identity.session.client_id == 0 || identity.session.generation == 0 ||
+        identity.session.reserved != 0 || identity.logical_index >= kVmxCapabilityMaxProcessors ||
+        !VerifyVmxProbePreparedPayload(request.ticket, code, result)) return false;
+
+    request_ = request;
+    result_ = &result;
+    phase_ = Phase::Launch;
     return true;
+}
+
+VmxProbeRoundDecision VmxProbeRoundTrip::Observe(const VmxProbeRoundExit& observation) {
+    if (phase_ != Phase::Launch && phase_ != Phase::Resume) return {};
+    const bool resuming = phase_ == Phase::Resume;
+    const auto* result = result_;
+    // any unexpected observation consumes the active trial and leaves no continuation
+    phase_ = Phase::Terminal;
+    result_ = nullptr;
+
+    const u64 entry_sequence = request_.launch_sequence + (resuming ? 1U : 0U);
+    const u64 entry_rip = kVmxProbeCodeGpa + (resuming ? kRoundBytes : 0U);
+    const auto entry = resuming ? VmxProbeRoundEntry::Resume : VmxProbeRoundEntry::Launch;
+    if (result == nullptr || !MatchesProbeIdentity(observation.identity, request_.identity) ||
+        observation.entry != entry || observation.entry_sequence != entry_sequence ||
+        observation.entry_rip != entry_rip || observation.guest_rip != entry_rip + kStoreBytes ||
+        observation.raw_reason != static_cast<u32>(ExitReason::Cpuid) ||
+        observation.instruction_bytes != kCpuidBytes ||
+        !MatchesResultPage(*result, request_.ticket, resuming ? ~request_.ticket : 0U)) return {};
+
+    if (resuming) return {VmxProbeRoundAction::Complete, 0};
+    result_ = result;
+    phase_ = Phase::Resume;
+    return {VmxProbeRoundAction::Resume, entry_rip + kRoundBytes};
 }
 
 }  // namespace knhv

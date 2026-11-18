@@ -478,6 +478,7 @@ if(KNHV_BUILD_TESTS)
     add_executable(KNHV_ContractTests
             tests/vmx_contract_test.cpp
             tests/vmx_probe_ept_test.cpp
+            tests/vmx_probe_round_trip_test.cpp
             tests/test_support.cpp
             tests/source_contract_test.cpp
             tests/runtime_contract_test.cpp
