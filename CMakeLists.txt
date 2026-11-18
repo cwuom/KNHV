@@ -411,6 +411,7 @@ if(KNHV_BUILD_NESTED_DRIVERS)
             src/test_driver/nested_test_driver.cpp
             src/vmx/vmx_probe_preflight.cpp
             src/vmx/vmx_probe_address_capture.cpp
+            src/time/vmx_probe_timer.cpp
             src/ept/vmx_probe_ept.cpp
             src/nested/vmx_probe_guest.cpp
             src/nested/vmx_probe_payload.cpp

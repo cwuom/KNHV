@@ -1,6 +1,7 @@
 #pragma once
 
 #include "knhv_vmx_probe_guest.h"
+#include "knhv_vmx_probe_timer.h"
 
 namespace knhv {
 
@@ -17,7 +18,7 @@ bool VerifyVmxProbePreparedPayload(u32 ticket, const VmxProbePayloadPage& code,
                                   const VmxProbePayloadPage& result);
 
 enum class VmxProbeRoundEntry : u32 { Launch, Resume };
-enum class VmxProbeRoundAction : u32 { Reject, Resume, Complete, AwaitResume };
+enum class VmxProbeRoundAction : u32 { Reject, Resume, Complete, AwaitResume, Launch };
 
 struct VmxProbeRoundRequest {
     VmxProbeEptIdentity identity;
@@ -26,6 +27,8 @@ struct VmxProbeRoundRequest {
     // one physical TSC window covers both entries of the trial
     u64 start_tsc;
     u64 deadline_tsc;
+    // the timer capability sample has its own generation
+    u64 capability_generation;
 };
 
 struct VmxProbeRoundExit {
@@ -40,15 +43,17 @@ struct VmxProbeRoundExit {
     u64 observed_tsc;
 };
 
-struct VmxProbeResumeRequest {
+struct VmxProbeEntryRequest {
     VmxProbeEptIdentity identity;
     u64 entry_sequence;
     u64 now_tsc;
+    VmxProbeRoundEntry entry;
 };
 
 struct VmxProbeRoundDecision {
     VmxProbeRoundAction action;
     u64 next_rip;
+    VmxProbeTimerPlan timer;
 };
 
 // one owner serializes the trial and keeps the pages through hardware exit
@@ -63,8 +68,9 @@ public:
                const VmxProbePayloadPage& result);
     VmxProbeRoundDecision Observe(const VmxProbeRoundExit& observation);
 
-    // sample time immediately before committing the matching resume
-    VmxProbeRoundDecision AuthorizeResume(const VmxProbeResumeRequest& request);
+    // sample time on the owner CPU and use the permit immediately in the same trial
+    VmxProbeRoundDecision AuthorizeEntry(const VmxProbeEntryRequest& request,
+                                         const VmxProbeTimerCapability& capability);
 
     // retire this instance even without an exit observation
     // the owner still retains the pages until hardware recovery completes
@@ -73,10 +79,13 @@ public:
 private:
     bool IsWithinTimeWindow(u64 now_tsc) const noexcept;
 
-    enum class Phase : u32 { Empty, Launch, ResumeReady, ResumeAuthorized, Terminal };
+    enum class Phase : u32 {
+        Empty, LaunchReady, LaunchAuthorized, ResumeReady, ResumeAuthorized, Terminal
+    };
     Phase phase_ = Phase::Empty;
     VmxProbeRoundRequest request_ = {};
     u64 last_tsc_ = 0;
+    u32 timer_rate_shift_ = 0;
     const VmxProbePayloadPage* result_ = nullptr;
 };
 

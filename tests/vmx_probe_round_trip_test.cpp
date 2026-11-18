@@ -10,10 +10,12 @@ namespace {
 
 using namespace knhv;
 
-constexpr VmxProbeRoundRequest kRun{{{123, 5, 0}, 91, 2}, 17, 0xA123B456U, 100, 200};
+constexpr VmxProbeRoundRequest kRun{{{123, 5, 0}, 91, 2}, 17, 0xA123B456U, 100, 200, 9};
+constexpr VmxProbeTimerCapability kTimer{9, 2, 3};
+constexpr VmxProbeEntryRequest kLaunchRequest{kRun.identity, 17, 110, VmxProbeRoundEntry::Launch};
 constexpr VmxProbeRoundExit kLaunchExit{
     kRun.identity, 17, 0x1000, 0x100A, VmxProbeRoundEntry::Launch, 10, 2, 130};
-constexpr VmxProbeResumeRequest kResumeRequest{kRun.identity, 18, 140};
+constexpr VmxProbeEntryRequest kResumeRequest{kRun.identity, 18, 140, VmxProbeRoundEntry::Resume};
 constexpr VmxProbeRoundExit kResumeExit{
     kRun.identity, 18, 0x100C, 0x1016, VmxProbeRoundEntry::Resume, 10, 2, 160};
 
@@ -26,14 +28,25 @@ struct ProbeRun {
         return PrepareVmxProbePayload(kRun.ticket, code, result);
     }
 
+    bool Start() {
+        return Prepare() && trip.Begin(kRun, code, result) &&
+               trip.AuthorizeEntry(kLaunchRequest, kTimer).action == VmxProbeRoundAction::Launch;
+    }
+
     void WriteSlots(u32 first, u32 second) {
         const u32 slots[] = {first, second};
         memcpy(result, slots, sizeof(slots));
     }
 };
 
+bool HasNoEntryPermit(const VmxProbeRoundDecision& decision) {
+    return decision.next_rip == 0 && decision.timer.initial_count == 0 &&
+           decision.timer.bounded_tsc_ticks == 0 && decision.timer.required_pin_controls == 0 &&
+           decision.timer.request.entry_sequence == 0;
+}
+
 bool Rejected(const VmxProbeRoundDecision& decision) {
-    return decision.action == VmxProbeRoundAction::Reject && decision.next_rip == 0;
+    return decision.action == VmxProbeRoundAction::Reject && HasNoEntryPermit(decision);
 }
 
 void CheckRoundTrip(TestState& state) {
@@ -43,35 +56,59 @@ void CheckRoundTrip(TestState& state) {
     Check(state, "the round trip binds the prepared result page once",
           run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
               !run.trip.Begin(kRun, run.code, run.result));
+    const auto launch = run.trip.AuthorizeEntry(kLaunchRequest, kTimer);
+    Check(state, "launch authorizes the first RIP and a countdown within the remaining budget",
+          launch.action == VmxProbeRoundAction::Launch && launch.next_rip == 0x1000 &&
+              launch.timer.request.session_id == kRun.identity.session.client_id &&
+              launch.timer.request.logical_index == kRun.identity.logical_index &&
+              launch.timer.request.capability_generation == kRun.capability_generation &&
+              launch.timer.request.entry_sequence == kLaunchRequest.entry_sequence &&
+              launch.timer.request.budget_tsc_ticks == 90 && launch.timer.initial_count == 11 &&
+              launch.timer.bounded_tsc_ticks == 88 &&
+              launch.timer.required_pin_controls == kVmxPinActivatePreemptionTimer);
+    Check(state, "launch authorization can only be issued once",
+          Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer)));
     Check(state, "resume cannot be authorized before the first exit is observed",
-          Rejected(run.trip.AuthorizeResume(kResumeRequest)));
+          Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer)));
     run.WriteSlots(kRun.ticket, 0);
     const auto first = run.trip.Observe(kLaunchExit);
     Check(state, "the exact first exit awaits authorization without disclosing a continuation",
-          first.action == VmxProbeRoundAction::AwaitResume && first.next_rip == 0);
-    const auto permit = run.trip.AuthorizeResume(kResumeRequest);
-    Check(state, "authorization returns the exact continuation once",
+          first.action == VmxProbeRoundAction::AwaitResume && HasNoEntryPermit(first));
+    const auto permit = run.trip.AuthorizeEntry(kResumeRequest, kTimer);
+    Check(state, "resume authorization uses the same deadline and can only be issued once",
           permit.action == VmxProbeRoundAction::Resume && permit.next_rip == 0x100C &&
-              Rejected(run.trip.AuthorizeResume(kResumeRequest)));
+              permit.timer.request.entry_sequence == kResumeRequest.entry_sequence &&
+              permit.timer.request.budget_tsc_ticks == 60 && permit.timer.initial_count == 7 &&
+              permit.timer.bounded_tsc_ticks == 56 &&
+              Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer)));
     run.WriteSlots(kRun.ticket, ~kRun.ticket);
     const auto second = run.trip.Observe(kResumeExit);
     Check(state, "the matching resumed CPUID exits without authorizing another resume",
-          second.action == VmxProbeRoundAction::Complete && second.next_rip == 0);
+          second.action == VmxProbeRoundAction::Complete && HasNoEntryPermit(second));
     Check(state, "completion consumes the run and rejects replay or rearming",
           Rejected(run.trip.Observe(kResumeExit)) && run.Prepare() &&
               !run.trip.Begin(kRun, run.code, run.result));
 }
 
-void CheckUnauthorizedResumeExit(TestState& state) {
+void CheckUnauthorizedLaunchExit(TestState& state) {
     ProbeRun run;
     const bool armed = run.Prepare() && run.trip.Begin(kRun, run.code, run.result);
+    run.WriteSlots(kRun.ticket, 0);
+    Check(state, "a matching first exit without launch authorization is rejected",
+          armed && Rejected(run.trip.Observe(kLaunchExit)) &&
+              run.Prepare() && Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer)));
+}
+
+void CheckUnauthorizedResumeExit(TestState& state) {
+    ProbeRun run;
+    const bool armed = run.Start();
     run.WriteSlots(kRun.ticket, 0);
     const auto first = run.trip.Observe(kLaunchExit);
     run.WriteSlots(kRun.ticket, ~kRun.ticket);
     Check(state, "a matching second exit without resume authorization is rejected",
           armed && first.action == VmxProbeRoundAction::AwaitResume &&
               Rejected(run.trip.Observe(kResumeExit)) &&
-              Rejected(run.trip.AuthorizeResume(kResumeRequest)));
+              Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer)));
 }
 
 void CheckBeginRejections(TestState& state) {
@@ -92,12 +129,16 @@ void CheckBeginRejections(TestState& state) {
     request.deadline_tsc = request.start_tsc;
     Check(state, "an empty probe time window cannot start a round trip",
           !run.trip.Begin(request, run.code, run.result));
+    request = kRun;
+    request.capability_generation = 0;
+    Check(state, "the round trip requires a bound timer capability generation",
+          !run.trip.Begin(request, run.code, run.result));
 }
 
 void CheckLaunchRejections(TestState& state) {
     const auto rejects = [](const VmxProbeRoundExit& observation, u32 first, u32 second) {
         ProbeRun run;
-        if (!run.Prepare() || !run.trip.Begin(kRun, run.code, run.result)) return false;
+        if (!run.Start()) return false;
         run.WriteSlots(first, second);
         if (!Rejected(run.trip.Observe(observation))) return false;
         run.WriteSlots(kRun.ticket, 0);
@@ -132,18 +173,18 @@ void CheckLaunchRejections(TestState& state) {
     bad.observed_tsc = kRun.deadline_tsc;
     Check(state, "a first exit at the deadline cannot authorize probe resume",
           rejects(bad, kRun.ticket, 0));
-    bad.observed_tsc = kRun.start_tsc - 1U;
-    Check(state, "an exit observation before the trial started is rejected",
+    bad.observed_tsc = kLaunchRequest.now_tsc - 1U;
+    Check(state, "a first exit timestamp must not precede launch authorization",
           rejects(bad, kRun.ticket, 0));
 }
 
 void CheckResumeRejections(TestState& state) {
     const auto rejects = [](const VmxProbeRoundExit& observation, u32 first, u32 second) {
         ProbeRun run;
-        if (!run.Prepare() || !run.trip.Begin(kRun, run.code, run.result)) return false;
+        if (!run.Start()) return false;
         run.WriteSlots(kRun.ticket, 0);
         if (run.trip.Observe(kLaunchExit).action != VmxProbeRoundAction::AwaitResume ||
-            run.trip.AuthorizeResume(kResumeRequest).action != VmxProbeRoundAction::Resume) {
+            run.trip.AuthorizeEntry(kResumeRequest, kTimer).action != VmxProbeRoundAction::Resume) {
             return false;
         }
         run.WriteSlots(first, second);
@@ -175,16 +216,16 @@ void CheckResumeRejections(TestState& state) {
 }
 
 void CheckResumeAuthorizationRejections(TestState& state) {
-    const auto rejects = [](const VmxProbeResumeRequest& request, u32 first_marker,
+    const auto rejects = [](const VmxProbeEntryRequest& request, u32 first_marker,
                             u32 second_marker = 0) {
         ProbeRun run;
-        if (!run.Prepare() || !run.trip.Begin(kRun, run.code, run.result)) return false;
+        if (!run.Start()) return false;
         run.WriteSlots(kRun.ticket, 0);
         if (run.trip.Observe(kLaunchExit).action != VmxProbeRoundAction::AwaitResume) return false;
         run.WriteSlots(first_marker, second_marker);
-        if (!Rejected(run.trip.AuthorizeResume(request))) return false;
+        if (!Rejected(run.trip.AuthorizeEntry(request, kTimer))) return false;
         run.WriteSlots(kRun.ticket, 0);
-        return Rejected(run.trip.AuthorizeResume(kResumeRequest));
+        return Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer));
     };
     auto bad = kResumeRequest;
     bad.now_tsc = kRun.deadline_tsc;
@@ -208,6 +249,60 @@ void CheckResumeAuthorizationRejections(TestState& state) {
           rejects(kResumeRequest, kRun.ticket, ~kRun.ticket));
 }
 
+void CheckLaunchAuthorizationRejections(TestState& state) {
+    const auto rejects = [](const VmxProbeEntryRequest& entry,
+                            const VmxProbeTimerCapability& timer, u8 result_byte = 0) {
+        ProbeRun run;
+        if (!run.Prepare() || !run.trip.Begin(kRun, run.code, run.result)) return false;
+        run.result[0] = result_byte;
+        if (!Rejected(run.trip.AuthorizeEntry(entry, timer))) return false;
+        return run.Prepare() && Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer));
+    };
+    auto wrong_cpu = kTimer;
+    ++wrong_cpu.logical_index;
+    Check(state, "a timer sample from another CPU cannot authorize launch",
+          rejects(kLaunchRequest, wrong_cpu));
+    auto stale_sample = kTimer;
+    --stale_sample.generation;
+    Check(state, "a stale timer generation is rejected even when the EPT generation matches",
+          rejects(kLaunchRequest, stale_sample));
+    auto wrong_stage = kLaunchRequest;
+    wrong_stage.entry = VmxProbeRoundEntry::Resume;
+    Check(state, "a resume request cannot consume the launch ordinal",
+          rejects(wrong_stage, kTimer));
+    auto early = kLaunchRequest;
+    early.now_tsc = kRun.start_tsc - 1U;
+    Check(state, "launch authorization cannot precede the trial start", rejects(early, kTimer));
+    Check(state, "launch authorization requires a clean result page",
+          rejects(kLaunchRequest, kTimer, 1));
+}
+
+void CheckResumeBudgetExhaustion(TestState& state) {
+    ProbeRun run;
+    const bool armed = run.Start();
+    run.WriteSlots(kRun.ticket, 0);
+    const auto first = run.trip.Observe(kLaunchExit);
+    auto late = kResumeRequest;
+    late.now_tsc = kRun.deadline_tsc - ((1ULL << kTimer.rate_shift) - 1U);
+    Check(state, "a positive budget below one timer quantum cannot authorize resume",
+          armed && first.action == VmxProbeRoundAction::AwaitResume &&
+              Rejected(run.trip.AuthorizeEntry(late, kTimer)) &&
+              Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer)));
+}
+
+void CheckResumeTimerRateChange(TestState& state) {
+    ProbeRun run;
+    const bool armed = run.Start();
+    run.WriteSlots(kRun.ticket, 0);
+    const auto first = run.trip.Observe(kLaunchExit);
+    auto changed_rate = kTimer;
+    --changed_rate.rate_shift;
+    Check(state, "a changed timer rate within the same capability generation aborts resume",
+          armed && first.action == VmxProbeRoundAction::AwaitResume &&
+              Rejected(run.trip.AuthorizeEntry(kResumeRequest, changed_rate)) &&
+              Rejected(run.trip.AuthorizeEntry(kResumeRequest, kTimer)));
+}
+
 void CheckRoundTripAbort(TestState& state) {
     auto run = std::make_unique<ProbeRun>();
     run->trip.Abort();
@@ -215,7 +310,7 @@ void CheckRoundTripAbort(TestState& state) {
           run->Prepare() && !run->trip.Begin(kRun, run->code, run->result));
 
     run = std::make_unique<ProbeRun>();
-    const bool launch_armed = run->Prepare() && run->trip.Begin(kRun, run->code, run->result);
+    const bool launch_armed = run->Start();
     run->trip.Abort();
     run->trip.Abort();
     run->WriteSlots(kRun.ticket, 0);
@@ -225,10 +320,10 @@ void CheckRoundTripAbort(TestState& state) {
           run->Prepare() && !run->trip.Begin(kRun, run->code, run->result));
 
     run = std::make_unique<ProbeRun>();
-    const bool resume_armed = run->Prepare() && run->trip.Begin(kRun, run->code, run->result);
+    const bool resume_armed = run->Start();
     run->WriteSlots(kRun.ticket, 0);
     const auto launch_exit = run->trip.Observe(kLaunchExit);
-    const auto authorization = run->trip.AuthorizeResume(kResumeRequest);
+    const auto authorization = run->trip.AuthorizeEntry(kResumeRequest, kTimer);
     run->trip.Abort();
     run->WriteSlots(kRun.ticket, ~kRun.ticket);
     Check(state, "aborting between entries rejects a matching delayed resume observation",
@@ -237,24 +332,28 @@ void CheckRoundTripAbort(TestState& state) {
               Rejected(run->trip.Observe(kResumeExit)));
 
     run = std::make_unique<ProbeRun>();
-    const bool ready_armed = run->Prepare() && run->trip.Begin(kRun, run->code, run->result);
+    const bool ready_armed = run->Start();
     run->WriteSlots(kRun.ticket, 0);
     const auto ready = run->trip.Observe(kLaunchExit);
     run->trip.Abort();
     Check(state, "cancelling a ready trial suppresses resume authorization",
           ready_armed && ready.action == VmxProbeRoundAction::AwaitResume &&
-              Rejected(run->trip.AuthorizeResume(kResumeRequest)));
+              Rejected(run->trip.AuthorizeEntry(kResumeRequest, kTimer)));
 }
 
 }  // namespace
 
 void RunVmxProbeRoundTripContract(TestState& state) {
     CheckRoundTrip(state);
+    CheckUnauthorizedLaunchExit(state);
     CheckUnauthorizedResumeExit(state);
     CheckBeginRejections(state);
     CheckLaunchRejections(state);
     CheckResumeRejections(state);
     CheckResumeAuthorizationRejections(state);
+    CheckLaunchAuthorizationRejections(state);
+    CheckResumeBudgetExhaustion(state);
+    CheckResumeTimerRateChange(state);
     CheckRoundTripAbort(state);
 }
 
