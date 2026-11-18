@@ -173,8 +173,10 @@ void VmxProbeRoundTrip::Abort() noexcept {
 }
 
 bool VmxProbeRoundTrip::AcknowledgeRecovery(const VmxProbeHardwareBinding& binding,
+                                            u64 last_entry_sequence,
                                             VmxProbeRecoveryStep step) {
     if (phase_ != Phase::Terminal || hardware_.vmcs_id == 0 ||
+        last_entry_sequence != last_authorized_entry_sequence_ ||
         !MatchesProbeIdentity(binding.identity, hardware_.identity) ||
         binding.launch_sequence != hardware_.launch_sequence ||
         binding.vmcs_id != hardware_.vmcs_id || binding.ept_pointer != hardware_.ept_pointer ||
@@ -233,6 +235,7 @@ VmxProbeRoundDecision VmxProbeRoundTrip::AuthorizeEntry(
 
     phase_ = resuming ? Phase::ResumeAuthorized : Phase::LaunchAuthorized;
     last_tsc_ = request.now_tsc;
+    last_authorized_entry_sequence_ = entry_sequence;
     timer_rate_shift_ = capability.rate_shift;
     const auto action = resuming ? VmxProbeRoundAction::Resume : VmxProbeRoundAction::Launch;
     return {action, kVmxProbeCodeGpa + (resuming ? kRoundBytes : 0U), timer};

@@ -475,11 +475,11 @@ void CheckHardwareRecovery(TestState& state) {
     const bool retained = run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
                           run.Retain();
     Check(state, "recovery cannot be acknowledged while entry is still available",
-          retained && !run.trip.AcknowledgeRecovery(kHardware, Step::HostQuiescent));
+          retained && !run.trip.AcknowledgeRecovery(kHardware, 0, Step::HostQuiescent));
     run.trip.Abort();
     Check(state, "a retained trial without an exit remains pinned after cancellation",
           !run.trip.TryReleasePages() && Rejected(run.trip.AuthorizeEntry(kLaunchRequest, kTimer)) &&
-              !run.trip.AcknowledgeRecovery(kHardware, Step::EptInvalidated));
+              !run.trip.AcknowledgeRecovery(kHardware, 0, Step::EptInvalidated));
     auto wrong_cpu = kHardware;
     ++wrong_cpu.identity.logical_index;
     auto stale_mapping = kHardware;
@@ -487,28 +487,88 @@ void CheckHardwareRecovery(TestState& state) {
     auto stale_sequence = kHardware;
     --stale_sequence.launch_sequence;
     Check(state, "recovery requires the original CPU, mapping generation and trial",
-          !run.trip.AcknowledgeRecovery(wrong_cpu, Step::HostQuiescent) &&
-              !run.trip.AcknowledgeRecovery(stale_mapping, Step::HostQuiescent) &&
-              !run.trip.AcknowledgeRecovery(stale_sequence, Step::HostQuiescent) &&
-              run.trip.AcknowledgeRecovery(kHardware, Step::HostQuiescent) &&
-              !run.trip.AcknowledgeRecovery(kHardware, Step::HostQuiescent) &&
+          !run.trip.AcknowledgeRecovery(wrong_cpu, 0, Step::HostQuiescent) &&
+              !run.trip.AcknowledgeRecovery(stale_mapping, 0, Step::HostQuiescent) &&
+              !run.trip.AcknowledgeRecovery(stale_sequence, 0, Step::HostQuiescent) &&
+              run.trip.AcknowledgeRecovery(kHardware, 0, Step::HostQuiescent) &&
+              !run.trip.AcknowledgeRecovery(kHardware, 0, Step::HostQuiescent) &&
               !run.trip.TryReleasePages());
     auto other_vmcs = kHardware;
     ++other_vmcs.vmcs_id;
     auto other_eptp = kHardware;
     other_eptp.ept_pointer += kEptPageSize;
     Check(state, "clearing another VMCS or invalidating another EPTP cannot release this probe",
-          !run.trip.AcknowledgeRecovery(other_vmcs, Step::VmcsCleared) &&
-              run.trip.AcknowledgeRecovery(kHardware, Step::VmcsCleared) &&
-              !run.trip.AcknowledgeRecovery(other_eptp, Step::EptInvalidated) &&
+          !run.trip.AcknowledgeRecovery(other_vmcs, 0, Step::VmcsCleared) &&
+              run.trip.AcknowledgeRecovery(kHardware, 0, Step::VmcsCleared) &&
+              !run.trip.AcknowledgeRecovery(other_eptp, 0, Step::EptInvalidated) &&
               !run.trip.TryReleasePages());
     Check(state, "invalidation alone does not release pages while references may remain",
-          run.trip.AcknowledgeRecovery(kHardware, Step::EptInvalidated) &&
+          run.trip.AcknowledgeRecovery(kHardware, 0, Step::EptInvalidated) &&
               !run.trip.TryReleasePages());
     Check(state, "complete recovery releases pages exactly once",
-          run.trip.AcknowledgeRecovery(kHardware, Step::ReferencesDrained) &&
+          run.trip.AcknowledgeRecovery(kHardware, 0, Step::ReferencesDrained) &&
               run.trip.TryReleasePages() && !run.trip.TryReleasePages() &&
-              !run.trip.AcknowledgeRecovery(kHardware, Step::ReferencesDrained));
+              !run.trip.AcknowledgeRecovery(kHardware, 0, Step::ReferencesDrained));
+}
+
+bool ConfirmRecoveryForEntry(ProbeRun& run, u64 current_entry, u64 stale_entry) {
+    using Step = VmxProbeRecoveryStep;
+    const Step recovery[] = {
+        Step::HostQuiescent, Step::VmcsCleared, Step::EptInvalidated, Step::ReferencesDrained};
+    for (const auto step : recovery) {
+        if (run.trip.TryReleasePages() ||
+            run.trip.AcknowledgeRecovery(kHardware, stale_entry, step) ||
+            !run.trip.AcknowledgeRecovery(kHardware, current_entry, step)) {
+            return false;
+        }
+    }
+    return run.trip.TryReleasePages() && !run.trip.TryReleasePages();
+}
+
+void CheckRecoveryAfterResume(TestState& state) {
+    for (const bool complete : {false, true}) {
+        ProbeRun run;
+        const bool launched = run.Start();
+        run.WriteSlots(kRun.ticket, 0);
+        const bool observed = run.trip.Observe(kLaunchExit).action == VmxProbeRoundAction::AwaitResume;
+        const bool resumed =
+            run.trip.AuthorizeEntry(kResumeRequest, kTimer).action == VmxProbeRoundAction::Resume;
+        bool terminal = true;
+        if (complete) {
+            run.WriteSlots(kRun.ticket, ~kRun.ticket);
+            terminal = run.trip.Observe(kResumeExit).action == VmxProbeRoundAction::Complete;
+        } else {
+            run.trip.Abort();
+        }
+        Check(state, complete
+              ? "normal completion requires recovery for the resumed entry"
+              : "cancellation after resume rejects first-entry recovery receipts",
+              launched && observed && resumed && terminal &&
+                  ConfirmRecoveryForEntry(run, kResumeRequest.entry_sequence,
+                                          kLaunchRequest.entry_sequence));
+    }
+}
+
+void CheckRecoveryWithoutResumePermit(TestState& state) {
+    ProbeRun run;
+    const bool launched = run.Start();
+    run.WriteSlots(kRun.ticket, 0);
+    const bool observed = run.trip.Observe(kLaunchExit).action == VmxProbeRoundAction::AwaitResume;
+    auto expired_resume = kResumeRequest;
+    expired_resume.now_tsc = kRun.deadline_tsc;
+    Check(state, "a rejected resume keeps the launch entry as the recovery binding",
+          launched && observed && Rejected(run.trip.AuthorizeEntry(expired_resume, kTimer)) &&
+              ConfirmRecoveryForEntry(run, kLaunchRequest.entry_sequence,
+                                      kResumeRequest.entry_sequence));
+}
+
+void CheckRecoveryWithoutLaunchPermit(TestState& state) {
+    ProbeRun run;
+    const bool retained = run.Prepare() && run.trip.Begin(kRun, run.code, run.result) &&
+                          run.Retain();
+    run.trip.Abort();
+    Check(state, "retained pages without an entry permit still require recovery for sequence zero",
+          retained && ConfirmRecoveryForEntry(run, 0, kLaunchRequest.entry_sequence));
 }
 
 }  // namespace
@@ -532,6 +592,9 @@ void RunVmxProbeRoundTripContract(TestState& state) {
     CheckResidentPagingBinding(state);
     CheckHardwareBinding(state);
     CheckHardwareRecovery(state);
+    CheckRecoveryAfterResume(state);
+    CheckRecoveryWithoutResumePermit(state);
+    CheckRecoveryWithoutLaunchPermit(state);
 }
 
 }  // namespace knhv_tests

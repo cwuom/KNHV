@@ -111,8 +111,10 @@ public:
     // the owner still retains the pages until hardware recovery completes
     void Abort() noexcept;
 
-    // the serialized owner supplies completed steps for this binding after retiring the trial
-    bool AcknowledgeRecovery(const VmxProbeHardwareBinding& binding, VmxProbeRecoveryStep step);
+    // after retirement the owner reports each completed step for the last issued entry permit
+    // use sequence zero if pages were retained before any permit was issued
+    bool AcknowledgeRecovery(const VmxProbeHardwareBinding& binding, u64 last_entry_sequence,
+                             VmxProbeRecoveryStep step);
     bool TryReleasePages();
 
 private:
@@ -125,6 +127,7 @@ private:
     Phase phase_ = Phase::Empty;
     VmxProbeRoundRequest request_ = {};
     u64 last_tsc_ = 0;
+    u64 last_authorized_entry_sequence_ = 0;
     u32 timer_rate_shift_ = 0;
     const VmxProbePayloadPage* launch_code_ = nullptr;
     const VmxProbePayloadPage* result_ = nullptr;
