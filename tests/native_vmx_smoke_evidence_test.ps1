@@ -483,6 +483,16 @@ Invoke-Case 'a bound stop exception stays a failure without a Stopped record' 1 
     $round.logs.kd = $round.logs.kd.Replace(
         '[KNHV] Stopped.', '[KNHV] CPU 7 stop callback exception; abandoned')
 } -VerifyLoadedImage -ExpectedReason '*WinDbg records a driver failure*'
+Invoke-Case 'a stop exception after Stopped does not belong to the loaded image' 2 {
+    param($f)
+    $f.rounds[1].logs.kd += $nl + '10: kd> g [KNHV] CPU 7 stop callback exception; abandoned'
+} -VerifyLoadedImage -ExpectedReason '*WinDbg records a driver failure*after Stopped*'
+Invoke-Case 'a quarantine after Stopped without Unloading is also unbound' 2 {
+    param($f)
+    $round = $f.rounds[1]
+    $round.logs.kd = $round.logs.kd.Replace('[KNHV] Unloading...' + $nl, '')
+    $round.logs.kd += $nl + '[KNHV] parked CPU quarantined; driver image pinned'
+} -VerifyLoadedImage -ExpectedReason '*WinDbg records a driver failure*after Stopped*'
 Invoke-Case 'a later probe exit does not hide the bound startup failure' 1 {
     param($f)
     $f.rounds = @(@{ id = '01'; exit_codes = @{ start = 0; probe = 1 }; logs = @{

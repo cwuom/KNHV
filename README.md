@@ -449,8 +449,9 @@ WinDbg 停止回调计数须至少达到同轮探针终值。同核重试的计�
 此模式把报告范围标为 `native-vmx-smoke-with-loaded-pe-fields`。
 通过时两轮均须有 `Image Type: MEMORY`，且核对基址、映像大小、
 COFF 时间戳和 PE 校验和。严格模式也用同轮加载记录确认启动后的失败归属，
-允许失败日志在正常卸载前结束。加载证据缺失或冲突时返回 `blocked`，
-并保留原始失败原因。已绑定的启动失败可在映像未就绪时返回 `fail`。
+允许失败日志在正常卸载前结束。若记录了 `Stopped.`，WinDbg 的失败事件
+必须出现在此记录之前。证据缺失或冲突时返回 `blocked`，并保留原始失败
+原因。已绑定的启动失败可在映像未就绪时返回 `fail`。
 SYS 的 SHA-256 来自归档文件，驻留证据覆盖上述头字段。
 [WinDbg 内核输出示例](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/ndis-extensions--ndiskd-dll-)
 

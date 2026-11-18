@@ -421,10 +421,11 @@ function Confirm-FailedRoundIdentity([hashtable]$Logs, [hashtable]$Failure,
     if (!$hasRuntime -and $Failure.phase -ceq 'start') { return $Failure.reason }
     if (!$text) { throw 'WinDbg log is required to bind the post-start failure' }
     $lines = $text -split '\r?\n'
+    $unload = Find-KdRecord $lines 'Unloading...' '' -AllowMissing
+    $stopped = Find-KdRecord $lines 'Stopped.' '' -AllowMissing
     $end = $lines.Count
     # a failed round may end before either shutdown marker exists
-    foreach ($marker in @('Unloading...', 'Stopped.')) {
-        $index = Find-KdRecord $lines $marker '' -AllowMissing
+    foreach ($index in @($unload, $stopped)) {
         if ($null -ne $index -and $index -lt $end) { $end = $index }
     }
     if (!$hasRuntime) {
@@ -443,6 +444,9 @@ function Confirm-FailedRoundIdentity([hashtable]$Logs, [hashtable]$Failure,
     if ($Failure.ContainsKey('offset')) {
         $failureLine = ($text.Substring(0, $Failure.offset) -split '\r?\n').Count - 1
         if ($failureLine -le $runtime) { throw 'WinDbg failure precedes the confirmed startup record' }
+        if ($null -ne $stopped -and $failureLine -ge $stopped) {
+            throw 'WinDbg failure appears after Stopped. in the same capture'
+        }
         $end = [Math]::Min($end, $failureLine)
     }
     Assert-KdImageEvidence $lines ($runtime + 1) $end $ImagePath $ExpectedPe
