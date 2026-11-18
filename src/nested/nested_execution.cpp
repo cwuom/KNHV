@@ -43,6 +43,26 @@ bool IsGenerationMatch(const NestedExecutionContext* context,
            context->generation == expected_generation;
 }
 
+bool MatchesCurrentVmcs12(const Vmcs02Image& image, const Vmcs12Model& vmcs12,
+                           const NestedCapabilities& capabilities,
+                           const Vmcs02Policy& policy) {
+    Vmcs02Image expected = {};
+    return BuildVmcs02Model(&vmcs12, &capabilities, &policy, &expected) ==
+               Vmcs02BuildStatus::Success &&
+           image.pin_controls == expected.pin_controls &&
+           image.primary_controls == expected.primary_controls &&
+           image.secondary_controls == expected.secondary_controls &&
+           image.exit_controls == expected.exit_controls &&
+           image.entry_controls == expected.entry_controls &&
+           image.exception_bitmap == expected.exception_bitmap &&
+           image.guest_cr0 == expected.guest_cr0 &&
+           image.guest_cr3 == expected.guest_cr3 &&
+           image.guest_cr4 == expected.guest_cr4 &&
+           image.guest_rip == expected.guest_rip &&
+           image.guest_rsp == expected.guest_rsp &&
+           image.guest_rflags == expected.guest_rflags;
+}
+
 }  // namespace
 
 bool IsNestedExecutionContextValid(const NestedExecutionContext* context) {
@@ -114,9 +134,8 @@ NestedExecutionStatus PrepareNestedExecution(
         vmcs02 == nullptr || time_state == nullptr ||
         interrupt_state == nullptr || vmcs12_id == 0 || vmcs02_id == 0 ||
         vmcs12_id == vmcs02_id ||
-        !IsVmcs12ModelValid(vmcs12, capabilities) ||
         !IsVmcs02ImageValid(vmcs02, capabilities, policy) ||
-        vmcs02->generation != policy->generation ||
+        !MatchesCurrentVmcs12(*vmcs02, *vmcs12, *capabilities, *policy) ||
         !IsNestedTimeStateValid(time_state) ||
         !IsInterruptStateValid(interrupt_state) ||
         time_state->generation != policy->generation ||
@@ -124,6 +143,7 @@ NestedExecutionStatus PrepareNestedExecution(
         return NestedExecutionStatus::InvalidParameter;
     }
 
+    NestedExecutionContext staged = *context;
     const bool ept_enabled =
         (vmcs12->secondary_controls & kNestedSecondaryEnableEpt) != 0;
     if (ept_enabled) {
@@ -132,8 +152,8 @@ NestedExecutionStatus PrepareNestedExecution(
                                           capabilities)) {
             return NestedExecutionStatus::InvalidParameter;
         }
-        context->flags |= kNestedExecutionFlagEptBound;
-        context->ept_generation = ept_binding->generation;
+        staged.flags |= kNestedExecutionFlagEptBound;
+        staged.ept_generation = ept_binding->generation;
     } else if (ept_binding != nullptr) {
         return NestedExecutionStatus::InvalidParameter;
     }
@@ -146,25 +166,26 @@ NestedExecutionStatus PrepareNestedExecution(
                                             capabilities)) {
             return NestedExecutionStatus::InvalidParameter;
         }
-        context->flags |= kNestedExecutionFlagVpidBound;
-        context->vpid_generation = vpid_binding->generation;
-        context->l1_vpid = vpid_binding->l1_vpid;
-        context->l0_vpid = vpid_binding->l0_vpid;
+        staged.flags |= kNestedExecutionFlagVpidBound;
+        staged.vpid_generation = vpid_binding->generation;
+        staged.l1_vpid = vpid_binding->l1_vpid;
+        staged.l0_vpid = vpid_binding->l0_vpid;
     } else if (vpid_lease != nullptr || vpid_binding != nullptr) {
         return NestedExecutionStatus::InvalidParameter;
     }
 
-    context->state = static_cast<u32>(NestedExecutionState::Prepared);
-    context->flags |= kNestedExecutionFlagTimeBound |
-                      kNestedExecutionFlagInterruptBound;
-    context->generation = policy->generation;
-    context->vmcs12_id = vmcs12_id;
-    context->vmcs02_id = vmcs02_id;
-    context->time_generation = time_state->generation;
-    context->interrupt_generation = interrupt_state->generation;
-    return IsNestedExecutionContextValid(context)
-               ? NestedExecutionStatus::Success
-               : NestedExecutionStatus::InvalidParameter;
+    staged.state = static_cast<u32>(NestedExecutionState::Prepared);
+    staged.flags |= kNestedExecutionFlagTimeBound | kNestedExecutionFlagInterruptBound;
+    staged.generation = policy->generation;
+    staged.vmcs12_id = vmcs12_id;
+    staged.vmcs02_id = vmcs02_id;
+    staged.time_generation = time_state->generation;
+    staged.interrupt_generation = interrupt_state->generation;
+    if (!IsNestedExecutionContextValid(&staged)) {
+        return NestedExecutionStatus::InvalidParameter;
+    }
+    *context = staged;
+    return NestedExecutionStatus::Success;
 }
 
 NestedExecutionStatus BeginNestedExecution(NestedExecutionContext* context,

@@ -2,6 +2,8 @@
 
 #include "knhv_nested_execution.h"
 
+#include <cstring>
+
 namespace knhv_tests {
 namespace {
 
@@ -180,11 +182,103 @@ void CheckFailures(TestState& state) {
                   knhv::NestedExecutionStatus::InvalidParameter);
 }
 
+struct ExecutionFixture {
+    knhv::NestedCapabilities capabilities = {};
+    knhv::Vmcs12Model vmcs12 = {};
+    knhv::Vmcs02Policy policy = {};
+    knhv::Vmcs02EptBinding ept_binding = {};
+    knhv::Vmcs02Image image = {};
+    knhv::VpidLease lease = {};
+    knhv::Vmcs02VpidBinding vpid_binding = {};
+    knhv::NestedTimeState time_state = {};
+    knhv::InterruptState interrupt_state = {};
+
+    ExecutionFixture() {
+        MakeExecutionInputs(capabilities, vmcs12, policy, ept_binding, image,
+                            lease, vpid_binding, time_state, interrupt_state);
+    }
+
+    knhv::NestedExecutionStatus Prepare(knhv::NestedExecutionContext& context) {
+        return knhv::PrepareNestedExecution(
+            &vmcs12, &capabilities, &policy, &image, &ept_binding, &lease,
+            &vpid_binding, &time_state, &interrupt_state, 0x12, 0x34,
+            &context);
+    }
+};
+
+bool HasOnlyContextHeader(const knhv::NestedExecutionContext& context) {
+    knhv::NestedExecutionContext expected = {};
+    expected.size = sizeof(expected);
+    expected.version = knhv::kNestedExecutionContractVersion;
+    return std::memcmp(&context, &expected, sizeof(expected)) == 0;
+}
+
+void CheckGuestSnapshotMismatch(TestState& state) {
+    ExecutionFixture fixture;
+    knhv::NestedExecutionContext context = {};
+    const bool prepared = fixture.Prepare(context) ==
+                          knhv::NestedExecutionStatus::Success;
+    fixture.vmcs12.guest_rip = 0x101000;
+    Check(state, "nested execution rejects a changed guest RIP at the same generation",
+          prepared &&
+              fixture.Prepare(context) ==
+                  knhv::NestedExecutionStatus::InvalidParameter &&
+              HasOnlyContextHeader(context));
+}
+
+void CheckControlSnapshotMismatch(TestState& state) {
+    ExecutionFixture fixture;
+    knhv::NestedExecutionContext context = {};
+    const bool prepared = fixture.Prepare(context) ==
+                          knhv::NestedExecutionStatus::Success;
+    fixture.vmcs12.exception_bitmap = 1U << 14;
+    Check(state, "nested execution rejects a changed exception bitmap at the same generation",
+          prepared &&
+              fixture.Prepare(context) ==
+                  knhv::NestedExecutionStatus::InvalidParameter &&
+              HasOnlyContextHeader(context));
+}
+
+void CheckLateBindingFailureAndRecovery(TestState& state) {
+    ExecutionFixture fixture;
+    knhv::NestedExecutionContext context = {};
+    const bool prepared = fixture.Prepare(context) ==
+                          knhv::NestedExecutionStatus::Success;
+    fixture.vpid_binding.generation = fixture.policy.generation + 1;
+    Check(state, "nested execution late VPID failure clears prior and staged bindings",
+          prepared &&
+              fixture.Prepare(context) ==
+                  knhv::NestedExecutionStatus::InvalidParameter &&
+              HasOnlyContextHeader(context) &&
+              (context.flags & knhv::kNestedExecutionFlagEptBound) == 0 &&
+              context.ept_generation == 0);
+    Check(state, "nested execution cannot start after a failed preparation",
+          knhv::BeginNestedExecution(&context, fixture.policy.generation) !=
+              knhv::NestedExecutionStatus::Success);
+
+    fixture.vpid_binding.generation = fixture.policy.generation;
+    Check(state, "nested execution reuses a failed context after restoring its binding",
+          fixture.Prepare(context) == knhv::NestedExecutionStatus::Success &&
+              context.state == static_cast<knhv::u32>(
+                                   knhv::NestedExecutionState::Prepared) &&
+              context.ept_generation == fixture.policy.generation &&
+              context.vpid_generation == fixture.policy.generation &&
+              knhv::BeginNestedExecution(&context,
+                                          fixture.policy.generation) ==
+                  knhv::NestedExecutionStatus::Success &&
+              context.state == static_cast<knhv::u32>(
+                                   knhv::NestedExecutionState::Running) &&
+              knhv::IsNestedExecutionContextValid(&context));
+}
+
 }  // namespace
 
 void RunNestedExecutionContract(TestState& state) {
     CheckLifecycle(state);
     CheckFailures(state);
+    CheckGuestSnapshotMismatch(state);
+    CheckControlSnapshotMismatch(state);
+    CheckLateBindingFailureAndRecovery(state);
 }
 
 }  // namespace knhv_tests

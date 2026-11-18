@@ -304,12 +304,104 @@ void CheckVmcs02InputBoundaries(TestState& state) {
                                    policy.generation + 1U, &mapped_vpid));
 }
 
+bool HasOnlyFailureHeader(const knhv::Vmcs02Image& image,
+                           knhv::Vmcs02BuildStatus status) {
+    return image.size == sizeof(image) && image.version == knhv::kVmcs02ModelVersion &&
+           image.status == static_cast<knhv::u32>(status) &&
+           image.pin_controls == 0 && image.primary_controls == 0 &&
+           image.secondary_controls == 0 && image.entry_controls == 0 &&
+           image.exit_controls == 0 && image.exception_bitmap == 0 &&
+           image.guest_cr0 == 0 && image.guest_cr3 == 0 && image.guest_cr4 == 0 &&
+           image.guest_rip == 0 && image.guest_rsp == 0 && image.guest_rflags == 0 &&
+           image.host_cr0 == 0 && image.host_cr3 == 0 && image.host_cr4 == 0 &&
+           image.host_rsp == 0 && image.host_rip == 0 && image.ept_pointer == 0 &&
+           image.io_bitmap_a == 0 && image.io_bitmap_b == 0 && image.msr_bitmap == 0 &&
+           image.generation == 0;
+}
+
+void CheckVmcs02CleanFailures(TestState& state) {
+    using knhv::Vmcs02BuildStatus;
+    knhv::NestedCapabilities capabilities = {};
+    knhv::InitializeNestedCapabilities(&capabilities);
+    const auto vmcs12 = MakeVmcs12(capabilities);
+    const auto policy = MakePolicy();
+    const auto binding = MakeEptBinding(vmcs12, policy);
+    knhv::Vmcs02Image image = {};
+    const auto rebuild = [&] {
+        return knhv::BuildVmcs02ModelWithEpt(&vmcs12, &capabilities, &policy,
+                                            &binding, &image) == Vmcs02BuildStatus::Success;
+    };
+    auto bad_host = policy;
+    bad_host.host_rsp = 1ULL << 63;
+    Check(state, "VMCS02 late host-state failure clears a reused image",
+          rebuild() &&
+              knhv::BuildVmcs02Model(&vmcs12, &capabilities, &bad_host, &image) ==
+                  Vmcs02BuildStatus::AddressInvalid &&
+              HasOnlyFailureHeader(image, Vmcs02BuildStatus::AddressInvalid));
+
+    Check(state, "VMCS02 missing EPT binding returns only a failure header",
+          rebuild() &&
+              knhv::BuildVmcs02ModelWithEpt(&vmcs12, &capabilities, &policy,
+                                            nullptr, &image) ==
+                  Vmcs02BuildStatus::AddressInvalid &&
+              HasOnlyFailureHeader(image, Vmcs02BuildStatus::AddressInvalid));
+    auto wrong_binding = binding;
+    wrong_binding.generation++;
+    Check(state, "VMCS02 stale EPT binding leaves no executable state",
+          rebuild() &&
+              knhv::BuildVmcs02ModelWithEpt(&vmcs12, &capabilities, &policy,
+                                            &wrong_binding, &image) ==
+                  Vmcs02BuildStatus::GenerationMismatch &&
+              HasOnlyFailureHeader(image, Vmcs02BuildStatus::GenerationMismatch));
+    wrong_binding = binding;
+    wrong_binding.l1_ept_pointer += knhv::kNestedPageSize;
+    Check(state, "VMCS02 unrelated EPT binding clears the staged image",
+          rebuild() &&
+              knhv::BuildVmcs02ModelWithEpt(&vmcs12, &capabilities, &policy,
+                                            &wrong_binding, &image) ==
+                  Vmcs02BuildStatus::EptCompositionRequired &&
+              HasOnlyFailureHeader(image, Vmcs02BuildStatus::EptCompositionRequired));
+    Check(state, "VMCS02 retry can rebuild a complete image after refusal",
+          rebuild() && knhv::IsVmcs02ImageValid(&image, &capabilities, &policy) &&
+              image.guest_rip == vmcs12.guest_rip &&
+              image.ept_pointer == binding.composed_ept_pointer);
+}
+
+void CheckVmcs02ImagePolicy(TestState& state) {
+    knhv::NestedCapabilities capabilities = {};
+    knhv::InitializeNestedCapabilities(&capabilities);
+    const auto vmcs12 = MakeVmcs12(capabilities);
+    const auto policy = MakePolicy();
+    knhv::Vmcs02Image image = {};
+    Check(state, "VMCS02 policy comparison starts with a valid image",
+          knhv::BuildVmcs02Model(&vmcs12, &capabilities, &policy, &image) ==
+              knhv::Vmcs02BuildStatus::Success &&
+              knhv::IsVmcs02ImageValid(&image, &capabilities, &policy));
+    knhv::u64 knhv::Vmcs02Image::* const l0_fields[] = {
+        &knhv::Vmcs02Image::host_cr0, &knhv::Vmcs02Image::host_cr3,
+        &knhv::Vmcs02Image::host_cr4, &knhv::Vmcs02Image::host_rsp,
+        &knhv::Vmcs02Image::host_rip, &knhv::Vmcs02Image::io_bitmap_a,
+        &knhv::Vmcs02Image::io_bitmap_b, &knhv::Vmcs02Image::msr_bitmap,
+    };
+    for (const auto field : l0_fields) {
+        auto changed = image;
+        changed.*field ^= 0x1000U;
+        Check(state, "VMCS02 validator refuses a different L0 policy field",
+              !knhv::IsVmcs02ImageValid(&changed, &capabilities, &policy));
+    }
+    image.guest_rflags = 0;
+    Check(state, "VMCS02 validator rejects a cleared required guest RFLAGS bit",
+          !knhv::IsVmcs02ImageValid(&image, &capabilities, &policy));
+}
+
 }  // namespace
 
 void RunVmcs02ModelContract(TestState& state) {
     CheckVmcs02Build(state);
     CheckVmcs02Failures(state);
     CheckVmcs02InputBoundaries(state);
+    CheckVmcs02CleanFailures(state);
+    CheckVmcs02ImagePolicy(state);
 }
 
 }  // namespace knhv_tests

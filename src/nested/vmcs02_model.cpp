@@ -105,6 +105,37 @@ bool IsPolicyContractValid(const Vmcs02Policy* policy) {
             policy->forbidden_entry_controls) == 0;
 }
 
+bool IsL0PolicyStateValid(const Vmcs02Policy& policy,
+                         const NestedCapabilities& capabilities) {
+    const u32 physical_bits = capabilities.max_physical_address_bits;
+    const u32 linear_bits = capabilities.linear_address_bits;
+    return IsPhysical(policy.host_cr3, physical_bits) &&
+           IsCanonical(policy.host_rip, linear_bits) &&
+           IsCanonical(policy.host_rsp, linear_bits) &&
+           IsFixedCrValid(policy.host_cr0, capabilities.cr0_fixed0,
+                          capabilities.cr0_fixed1) &&
+           IsFixedCrValid(policy.host_cr4, capabilities.cr4_fixed0,
+                          capabilities.cr4_fixed1) &&
+           IsAddressSetValid(policy.io_bitmap_a, physical_bits) &&
+           IsAddressSetValid(policy.io_bitmap_b, physical_bits) &&
+           IsAddressSetValid(policy.msr_bitmap, physical_bits);
+}
+
+bool MatchesL0PolicyState(const Vmcs02Image& image, const Vmcs02Policy& policy) {
+    return image.host_cr0 == policy.host_cr0 && image.host_cr3 == policy.host_cr3 &&
+           image.host_cr4 == policy.host_cr4 && image.host_rsp == policy.host_rsp &&
+           image.host_rip == policy.host_rip && image.io_bitmap_a == policy.io_bitmap_a &&
+           image.io_bitmap_b == policy.io_bitmap_b && image.msr_bitmap == policy.msr_bitmap;
+}
+
+Vmcs02BuildStatus ClearImageForFailure(Vmcs02Image& image, Vmcs02BuildStatus status) {
+    image = {};
+    image.size = sizeof(image);
+    image.version = kVmcs02ModelVersion;
+    image.status = static_cast<u32>(status);
+    return status;
+}
+
 bool ControlMatches(u32 value, u32 required, u32 forbidden, u32 allowed0,
                     u32 allowed1) {
     u32 adjusted = 0;
@@ -233,117 +264,91 @@ Vmcs02BuildStatus BuildVmcs02Model(const Vmcs12Model* vmcs12,
                                     const Vmcs02Policy* policy,
                                     Vmcs02Image* image) {
     if (image == nullptr) return Vmcs02BuildStatus::InvalidParameter;
-    *image = {};
-    image->size = sizeof(*image);
-    image->version = kVmcs02ModelVersion;
-    if (vmcs12 == nullptr || capabilities == nullptr || policy == nullptr) {
-        image->status = static_cast<u32>(
-            Vmcs02BuildStatus::InvalidParameter);
-        return static_cast<Vmcs02BuildStatus>(image->status);
-    }
-    if (!IsCapabilitiesContractValid(capabilities) ||
+    if (vmcs12 == nullptr || capabilities == nullptr || policy == nullptr ||
+        !IsCapabilitiesContractValid(capabilities) ||
         !IsPolicyContractValid(policy)) {
-        image->status = static_cast<u32>(Vmcs02BuildStatus::InvalidParameter);
-        return Vmcs02BuildStatus::InvalidParameter;
+        return ClearImageForFailure(*image, Vmcs02BuildStatus::InvalidParameter);
     }
     if (!IsVmcs12ModelValid(vmcs12, capabilities)) {
-        image->status = static_cast<u32>(Vmcs02BuildStatus::Vmcs12Invalid);
-        return Vmcs02BuildStatus::Vmcs12Invalid;
+        return ClearImageForFailure(*image, Vmcs02BuildStatus::Vmcs12Invalid);
     }
+    Vmcs02Image staged = {};
     if (!AdjustControl(vmcs12->pin_controls, policy->required_pin_controls,
                        policy->forbidden_pin_controls,
                        capabilities->pin_allowed0, capabilities->pin_allowed1,
-                       &image->pin_controls) ||
+                       &staged.pin_controls) ||
         !AdjustControl(vmcs12->primary_controls,
                        policy->required_primary_controls,
                        policy->forbidden_primary_controls,
                        capabilities->primary_allowed0,
                        capabilities->primary_allowed1,
-                       &image->primary_controls) ||
+                       &staged.primary_controls) ||
         !AdjustControl(vmcs12->secondary_controls,
                        policy->required_secondary_controls,
                        policy->forbidden_secondary_controls,
                        capabilities->secondary_allowed0,
                        capabilities->secondary_allowed1,
-                       &image->secondary_controls) ||
+                       &staged.secondary_controls) ||
         !AdjustControl(vmcs12->exit_controls, policy->required_exit_controls,
                        policy->forbidden_exit_controls,
                        capabilities->exit_allowed0, capabilities->exit_allowed1,
-                       &image->exit_controls) ||
+                       &staged.exit_controls) ||
         !AdjustControl(vmcs12->entry_controls,
                        policy->required_entry_controls,
                        policy->forbidden_entry_controls,
                        capabilities->entry_allowed0,
                        capabilities->entry_allowed1,
-                       &image->entry_controls)) {
-        image->status = static_cast<u32>(Vmcs02BuildStatus::ControlConflict);
-        return Vmcs02BuildStatus::ControlConflict;
+                       &staged.entry_controls)) {
+        return ClearImageForFailure(*image, Vmcs02BuildStatus::ControlConflict);
     }
-    if (image->secondary_controls != 0 &&
-        (image->primary_controls & kVmcs02PrimaryActivateSecondary) == 0) {
+    if (staged.secondary_controls != 0 &&
+        (staged.primary_controls & kVmcs02PrimaryActivateSecondary) == 0) {
         if ((capabilities->primary_allowed1 &
              kVmcs02PrimaryActivateSecondary) == 0 ||
             (policy->forbidden_primary_controls &
              kVmcs02PrimaryActivateSecondary) != 0) {
-            image->status = static_cast<u32>(
-                Vmcs02BuildStatus::CapabilityMismatch);
-            return Vmcs02BuildStatus::CapabilityMismatch;
+            return ClearImageForFailure(*image, Vmcs02BuildStatus::CapabilityMismatch);
         }
-        image->primary_controls |= kVmcs02PrimaryActivateSecondary;
+        staged.primary_controls |= kVmcs02PrimaryActivateSecondary;
     }
     const bool ept_enabled =
-        (image->secondary_controls & kNestedSecondaryEnableEpt) != 0;
+        (staged.secondary_controls & kNestedSecondaryEnableEpt) != 0;
     if (ept_enabled) {
         // vmcs02 must use an l0-owned composed ept02 pointer
         if (policy->ept_pointer == 0) {
-            image->status = static_cast<u32>(
-                Vmcs02BuildStatus::EptCompositionRequired);
-            return Vmcs02BuildStatus::EptCompositionRequired;
+            return ClearImageForFailure(*image, Vmcs02BuildStatus::EptCompositionRequired);
         }
         if (!ValidateEptPointer(policy->ept_pointer,
                                 capabilities->max_physical_address_bits)) {
-            image->status = static_cast<u32>(Vmcs02BuildStatus::AddressInvalid);
-            return Vmcs02BuildStatus::AddressInvalid;
+            return ClearImageForFailure(*image, Vmcs02BuildStatus::AddressInvalid);
         }
-        image->ept_pointer = policy->ept_pointer;
+        staged.ept_pointer = policy->ept_pointer;
     } else if (policy->ept_pointer != 0) {
-        image->status = static_cast<u32>(Vmcs02BuildStatus::ControlConflict);
-        return Vmcs02BuildStatus::ControlConflict;
+        return ClearImageForFailure(*image, Vmcs02BuildStatus::ControlConflict);
     }
-    if (!IsPhysical(policy->host_cr3,
-                    capabilities->max_physical_address_bits) ||
-        !IsCanonical(policy->host_rip, capabilities->linear_address_bits) ||
-        !IsCanonical(policy->host_rsp, capabilities->linear_address_bits) ||
-        !IsFixedCrValid(policy->host_cr0, capabilities->cr0_fixed0,
-                        capabilities->cr0_fixed1) ||
-        !IsFixedCrValid(policy->host_cr4, capabilities->cr4_fixed0,
-                        capabilities->cr4_fixed1) ||
-        !IsAddressSetValid(policy->io_bitmap_a,
-                           capabilities->max_physical_address_bits) ||
-        !IsAddressSetValid(policy->io_bitmap_b,
-                           capabilities->max_physical_address_bits) ||
-        !IsAddressSetValid(policy->msr_bitmap,
-                           capabilities->max_physical_address_bits)) {
-        image->status = static_cast<u32>(Vmcs02BuildStatus::AddressInvalid);
-        return Vmcs02BuildStatus::AddressInvalid;
+    if (!IsL0PolicyStateValid(*policy, *capabilities)) {
+        return ClearImageForFailure(*image, Vmcs02BuildStatus::AddressInvalid);
     }
-    image->exception_bitmap = vmcs12->exception_bitmap;
-    image->guest_cr0 = vmcs12->guest_cr0;
-    image->guest_cr3 = vmcs12->guest_cr3;
-    image->guest_cr4 = vmcs12->guest_cr4;
-    image->guest_rip = vmcs12->guest_rip;
-    image->guest_rsp = vmcs12->guest_rsp;
-    image->guest_rflags = vmcs12->guest_rflags;
-    image->host_cr0 = policy->host_cr0;
-    image->host_cr3 = policy->host_cr3;
-    image->host_cr4 = policy->host_cr4;
-    image->host_rsp = policy->host_rsp;
-    image->host_rip = policy->host_rip;
-    image->io_bitmap_a = policy->io_bitmap_a;
-    image->io_bitmap_b = policy->io_bitmap_b;
-    image->msr_bitmap = policy->msr_bitmap;
-    image->generation = policy->generation;
-    image->status = static_cast<u32>(Vmcs02BuildStatus::Success);
+    staged.size = sizeof(staged);
+    staged.version = kVmcs02ModelVersion;
+    staged.status = static_cast<u32>(Vmcs02BuildStatus::Success);
+    staged.exception_bitmap = vmcs12->exception_bitmap;
+    staged.guest_cr0 = vmcs12->guest_cr0;
+    staged.guest_cr3 = vmcs12->guest_cr3;
+    staged.guest_cr4 = vmcs12->guest_cr4;
+    staged.guest_rip = vmcs12->guest_rip;
+    staged.guest_rsp = vmcs12->guest_rsp;
+    staged.guest_rflags = vmcs12->guest_rflags;
+    staged.host_cr0 = policy->host_cr0;
+    staged.host_cr3 = policy->host_cr3;
+    staged.host_cr4 = policy->host_cr4;
+    staged.host_rsp = policy->host_rsp;
+    staged.host_rip = policy->host_rip;
+    staged.io_bitmap_a = policy->io_bitmap_a;
+    staged.io_bitmap_b = policy->io_bitmap_b;
+    staged.msr_bitmap = policy->msr_bitmap;
+    staged.generation = policy->generation;
+    *image = staged;
     return Vmcs02BuildStatus::Success;
 }
 
@@ -391,28 +396,23 @@ Vmcs02BuildStatus BuildVmcs02ModelWithEpt(
     const Vmcs12Model* vmcs12, const NestedCapabilities* capabilities,
     const Vmcs02Policy* policy, const Vmcs02EptBinding* binding,
     Vmcs02Image* image) {
-    const Vmcs02BuildStatus base_status =
-        BuildVmcs02Model(vmcs12, capabilities, policy, image);
-    if (base_status != Vmcs02BuildStatus::Success || image == nullptr) {
-        return base_status;
+    if (image == nullptr) return Vmcs02BuildStatus::InvalidParameter;
+    Vmcs02Image staged = {};
+    const auto base_status = BuildVmcs02Model(vmcs12, capabilities, policy, &staged);
+    if (base_status != Vmcs02BuildStatus::Success) {
+        return ClearImageForFailure(*image, base_status);
     }
-    if (!IsVmcs02EptBindingValid(binding, capabilities)) {
-        image->status = static_cast<u32>(Vmcs02BuildStatus::AddressInvalid);
-        return Vmcs02BuildStatus::AddressInvalid;
+    if (binding == nullptr || !IsVmcs02EptBindingValid(binding, capabilities)) {
+        return ClearImageForFailure(*image, Vmcs02BuildStatus::AddressInvalid);
     }
     if (policy == nullptr || binding->generation != policy->generation) {
-        image->status = static_cast<u32>(Vmcs02BuildStatus::GenerationMismatch);
-        return Vmcs02BuildStatus::GenerationMismatch;
+        return ClearImageForFailure(*image, Vmcs02BuildStatus::GenerationMismatch);
     }
     if (!IsVmcs02EptBindingCompatible(vmcs12, policy, binding,
                                       capabilities)) {
-        image->status = static_cast<u32>(
-            Vmcs02BuildStatus::EptCompositionRequired);
-        return Vmcs02BuildStatus::EptCompositionRequired;
+        return ClearImageForFailure(*image, Vmcs02BuildStatus::EptCompositionRequired);
     }
-    image->ept_pointer = binding->composed_ept_pointer;
-    image->generation = binding->generation;
-    image->status = static_cast<u32>(Vmcs02BuildStatus::Success);
+    *image = staged;
     return Vmcs02BuildStatus::Success;
 }
 
@@ -546,21 +546,16 @@ bool IsVmcs02ImageValid(const Vmcs02Image* image,
         image->status != static_cast<u32>(Vmcs02BuildStatus::Success) ||
         image->reserved != 0 || image->reserved2 != 0 ||
         image->generation != policy->generation ||
+        !IsL0PolicyStateValid(*policy, *capabilities) ||
+        !MatchesL0PolicyState(*image, *policy) ||
         !IsFixedCrValid(image->guest_cr0, capabilities->cr0_fixed0,
                         capabilities->cr0_fixed1) ||
         !IsFixedCrValid(image->guest_cr4, capabilities->cr4_fixed0,
                         capabilities->cr4_fixed1) ||
-        !IsFixedCrValid(image->host_cr0, capabilities->cr0_fixed0,
-                        capabilities->cr0_fixed1) ||
-        !IsFixedCrValid(image->host_cr4, capabilities->cr4_fixed0,
-                        capabilities->cr4_fixed1) ||
         !IsCanonical(image->guest_rip, capabilities->linear_address_bits) ||
         !IsCanonical(image->guest_rsp, capabilities->linear_address_bits) ||
-        !IsCanonical(image->host_rip, capabilities->linear_address_bits) ||
-        !IsCanonical(image->host_rsp, capabilities->linear_address_bits) ||
+        (image->guest_rflags & 2ULL) == 0 ||
         !IsPhysical(image->guest_cr3,
-                    capabilities->max_physical_address_bits) ||
-        !IsPhysical(image->host_cr3,
                     capabilities->max_physical_address_bits) ||
         !ControlMatches(image->pin_controls,
                         policy->required_pin_controls,
