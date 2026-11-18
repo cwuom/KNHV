@@ -366,8 +366,8 @@ NestedResult EmulateVmptrst(NestedVcpu* vcpu,
     }
     if (!nested_internal::IsLinearRangeCanonical(
             vcpu, instruction.destination, sizeof(current)) ||
-        !nested_internal::WriteLinear(vcpu->memory, instruction.destination,
-                                      &current, sizeof(current))) {
+        !nested_internal::WriteLinearU64(vcpu->memory, instruction.destination,
+                                        current)) {
         return nested_internal::MakeVmfail(
             vcpu, HvStatus::VmfailInvalid, kErrorInvalidOperand, length);
     }
@@ -392,8 +392,8 @@ NestedResult EmulateVmread(NestedVcpu* vcpu,
     }
     if (!nested_internal::IsLinearRangeCanonical(
             vcpu, instruction.destination, sizeof(value)) ||
-        !nested_internal::WriteLinear(vcpu->memory, instruction.destination,
-                                      &value, sizeof(value))) {
+        !nested_internal::WriteLinearU64(vcpu->memory, instruction.destination,
+                                        value)) {
         return nested_internal::MakeVmfail(
             vcpu, HvStatus::VmfailInvalid, kErrorInvalidOperand, length);
     }

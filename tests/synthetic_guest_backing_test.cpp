@@ -109,6 +109,71 @@ void CheckOperandFault(TestState& state) {
               !result.fault.updates_cr2 && translation.page_size == 0);
 }
 
+void CheckSplitWrites(TestState& state, knhv::SyntheticGuestBacking& backing,
+                      knhv::NestedVcpu& vcpu) {
+    const auto& memory = vcpu.memory;
+    const knhv::u64 destination = knhv::kNestedPageSize - sizeof(knhv::u32);
+    const knhv::u64 second_page = 3ULL * knhv::kNestedPageSize;
+    const knhv::u32 low_marker = 0xA5A5A5A5U;
+    const knhv::u32 high_marker = 0x5A5A5A5AU;
+    const auto current_vmcs = vcpu.current_vmcs_gpa;
+    const auto instruction_error = vcpu.instruction_error;
+    auto& leaf = backing.tables[knhv::kSyntheticPagingLevels - 1U][1];
+    const auto writable_leaf = leaf;
+    knhv::VmxInstruction instruction = {};
+    instruction.version = knhv::kNestedModelVersion;
+    instruction.size = sizeof(instruction);
+    instruction.instruction_length = 3U;
+    instruction.destination = destination;
+
+    const auto has_result = [&](knhv::u32 expected_low, knhv::u32 expected_high) {
+        knhv::u32 low = 0;
+        knhv::u32 high = 0;
+        return memory.read(memory.context, destination, &low, sizeof(low)) &&
+               memory.read(memory.context, second_page, &high, sizeof(high)) &&
+               low == expected_low && high == expected_high;
+    };
+    const auto check_rejected = [&](std::string_view name, knhv::u64 denied_leaf) {
+        const bool seeded =
+            memory.write(memory.context, destination, &low_marker,
+                         sizeof(low_marker)) &&
+            memory.write(memory.context, second_page, &high_marker,
+                         sizeof(high_marker));
+        leaf = denied_leaf;
+        const auto failed = knhv::DispatchNestedInstruction(&vcpu, &instruction);
+        leaf = writable_leaf;
+        Check(state, name,
+              seeded && failed.status == knhv::HvStatus::VmfailInvalid &&
+                  (failed.rflags & 0x41ULL) == 1U &&
+                  vcpu.current_vmcs_gpa == current_vmcs &&
+                  vcpu.instruction_error == instruction_error &&
+                  has_result(low_marker, high_marker));
+    };
+    instruction.opcode = knhv::VmxOpcode::Vmptrst;
+    check_rejected("synthetic VMPTRST leaves both halves intact on readonly page",
+                   writable_leaf & ~2ULL);
+    Check(state, "synthetic VMPTRST stores across noncontiguous GPA pages",
+          knhv::DispatchNestedInstruction(&vcpu, &instruction).status ==
+              knhv::HvStatus::Success &&
+              has_result(static_cast<knhv::u32>(current_vmcs), 0U));
+
+    instruction.opcode = knhv::VmxOpcode::Vmread;
+    instruction.encoding = knhv::kVmcsFieldGuestRip;
+    const knhv::u64 guest_rip = 0x00001234ABCD7890ULL;
+    Check(state, "synthetic VMREAD can query the current VMCS RIP",
+          knhv::WriteNestedVmcsField(&vcpu, instruction.encoding, guest_rip));
+    check_rejected("synthetic VMREAD leaves both halves intact on missing page",
+                   writable_leaf & ~1ULL);
+    check_rejected("synthetic VMREAD leaves both halves intact on private backing",
+                   (writable_leaf & ~second_page) |
+                       knhv::kSyntheticGuestDataBytes);
+    Check(state, "synthetic VMREAD stores both halves of a split result",
+          knhv::DispatchNestedInstruction(&vcpu, &instruction).status ==
+              knhv::HvStatus::Success &&
+              has_result(static_cast<knhv::u32>(guest_rip),
+                         static_cast<knhv::u32>(guest_rip >> 32U)));
+}
+
 void CheckLegacyDispatch(TestState& state) {
     auto backing = std::make_unique<knhv::SyntheticGuestBacking>();
     auto vcpu = std::make_unique<knhv::NestedVcpu>();
@@ -161,6 +226,7 @@ void CheckLegacyDispatch(TestState& state) {
               invoke(knhv::VmxOpcode::Vmptrld, split_operand).status ==
                   knhv::HvStatus::Success &&
               vcpu->current_vmcs_gpa == region_low);
+    CheckSplitWrites(state, *backing, *vcpu);
     Check(state, "synthetic VMXOFF still completes after an operand failure",
           invoke(knhv::VmxOpcode::Vmxoff).status == knhv::HvStatus::Success &&
               vcpu->vmxon_active == 0);

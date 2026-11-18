@@ -32,8 +32,7 @@ bool IsPhysicalAddress(u64 value, u32 address_bits);
 bool IsAlignedPage(u64 value);
 bool ReadLinear(const NestedMemory& memory, u64 linear, void* buffer,
                 u32 length, u32 access);
-bool WriteLinear(const NestedMemory& memory, u64 linear, const void* buffer,
-                 u32 length);
+bool WriteLinearU64(const NestedMemory& memory, u64 linear, u64 value);
 bool TranslateLinear(const NestedMemory& memory, u64 linear, u32 access,
                      u64* guest_physical);
 
