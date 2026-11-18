@@ -2,11 +2,16 @@
 
 #include "knhv_vmx_capability.h"
 
+#include <string.h>
+
 namespace knhv {
 namespace {
 
 constexpr u32 kRoleCount = static_cast<u32>(VmxProbePageRole::Control) + 1U;
 constexpr u32 kFourLevelGuestAddressBits = 48U;
+constexpr u32 kTableIndexBits = 9U;
+constexpr u32 kTableWindowShift = kEptPageShift + kTableIndexBits;
+constexpr u32 kLeafMemoryTypeShift = 3U;
 
 bool MatchesIdentity(const VmxProbeEptIdentity& actual,
                      const VmxProbeEptIdentity& expected) {
@@ -43,6 +48,32 @@ bool AliasesPreviousPage(const VmxProbePageInventory& inventory, u32 index) {
         }
     }
     return false;
+}
+
+bool OwnsControlFrame(const VmxProbePageInventory& inventory, u64 physical) {
+    for (u32 index = 0; index < inventory.count; ++index) {
+        const auto& page = inventory.pages[index];
+        if (page.role == VmxProbePageRole::Control &&
+            page.backing_physical == physical) return true;
+    }
+    return false;
+}
+
+bool HasOwnedTableFrames(const VmxProbePageInventory& inventory,
+                          const VmxProbeEptTableFrames& frames, u64 root) {
+    if (frames.physical[0] != root) return false;
+    for (u32 level = 0; level < kVmxProbeEptTableCount; ++level) {
+        const u64 frame = frames.physical[level];
+        if (!OwnsControlFrame(inventory, frame)) return false;
+        for (u32 previous = 0; previous < level; ++previous) {
+            if (frames.physical[previous] == frame) return false;
+        }
+    }
+    return true;
+}
+
+u32 TableIndex(u64 gpa, u32 shift) {
+    return static_cast<u32>((gpa >> shift) & (kVmxProbeEptEntriesPerTable - 1U));
 }
 
 }  // namespace
@@ -92,6 +123,46 @@ bool BuildVmxProbeEptPlan(const VmxProbePageInventory& inventory,
     staged.identity = expected;
     staged.eptp = eptp;
     plan = staged;
+    return true;
+}
+
+bool BuildVmxProbeEptImage(const VmxProbePageInventory& inventory,
+                           const VmxProbeEptIdentity& expected,
+                           const EptpConfig& eptp, u32 physical_bits,
+                           const VmxProbeEptTableFrames& frames,
+                           VmxProbeEptImage& image) {
+    const auto requested = expected;
+    const auto destinations = frames;
+    memset(&image, 0, sizeof(image));
+
+    VmxProbeEptPlan plan = {};
+    u64 encoded_eptp = 0;
+    if (!BuildVmxProbeEptPlan(inventory, requested, eptp, physical_bits, plan) ||
+        !HasOwnedTableFrames(inventory, destinations, plan.eptp.root_physical) ||
+        !BuildEptPointer(&plan.eptp, &encoded_eptp)) return false;
+
+    // one leaf table covers only one aligned window of 4 KiB mappings
+    const u64 first_gpa = plan.mappings[0].guest_physical;
+    const u64 window = first_gpa >> kTableWindowShift;
+    for (u32 index = 0; index < plan.count; ++index) {
+        if ((plan.mappings[index].guest_physical >> kTableWindowShift) != window) return false;
+    }
+
+    constexpr u32 leaf_table = kVmxProbeEptTableCount - 1U;
+    for (u32 level = 0; level < leaf_table; ++level) {
+        const u32 shift = kEptPageShift + kTableIndexBits * (leaf_table - level);
+        image.entries[level][TableIndex(first_gpa, shift)] =
+            destinations.physical[level + 1U] | kEptPermissionKnownMask;
+    }
+    for (u32 index = 0; index < plan.count; ++index) {
+        const auto& mapping = plan.mappings[index];
+        image.entries[leaf_table][TableIndex(mapping.guest_physical, kEptPageShift)] =
+            mapping.host_physical | mapping.permissions |
+            (static_cast<u64>(mapping.memory_type) << kLeafMemoryTypeShift);
+    }
+    image.identity = plan.identity;
+    image.frames = destinations;
+    image.ept_pointer = encoded_eptp;
     return true;
 }
 

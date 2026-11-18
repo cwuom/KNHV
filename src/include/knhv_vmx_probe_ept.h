@@ -7,6 +7,8 @@ namespace knhv {
 constexpr u32 kVmxProbeGuestTablePages = 4U;
 constexpr u32 kVmxProbeGuestPageCount = 3U + kVmxProbeGuestTablePages;
 constexpr u32 kVmxProbePageLimit = 16U;
+constexpr u32 kVmxProbeEptTableCount = 4U;
+constexpr u32 kVmxProbeEptEntriesPerTable = kEptPageSize / sizeof(u64);
 
 enum class VmxProbePageRole : u32 { Code, Stack, Result, GuestTable, Control };
 
@@ -35,11 +37,31 @@ struct VmxProbeEptPlan {
     EptMapping mappings[kVmxProbeGuestPageCount];
 };
 
+struct VmxProbeEptTableFrames {
+    u64 physical[kVmxProbeEptTableCount];
+};
+
+struct VmxProbeEptImage {
+    VmxProbeEptIdentity identity;
+    VmxProbeEptTableFrames frames;
+    u64 ept_pointer;
+    // each row is the content for its corresponding frame
+    u64 entries[kVmxProbeEptTableCount][kVmxProbeEptEntriesPerTable];
+};
+
 // keep the private resident inventory stable until this preparation completes
 // the hardware caller must retain those page references through exit and invalidation
 bool BuildVmxProbeEptPlan(const VmxProbePageInventory& inventory,
                           const VmxProbeEptIdentity& expected,
                           const EptpConfig& eptp, u32 physical_bits,
                           VmxProbeEptPlan& plan);
+
+// use a private scratch image that has not been published to a processor
+// frames are supplied in root-to-leaf order and must belong to the inventory
+bool BuildVmxProbeEptImage(const VmxProbePageInventory& inventory,
+                           const VmxProbeEptIdentity& expected,
+                           const EptpConfig& eptp, u32 physical_bits,
+                           const VmxProbeEptTableFrames& frames,
+                           VmxProbeEptImage& image);
 
 }  // namespace knhv

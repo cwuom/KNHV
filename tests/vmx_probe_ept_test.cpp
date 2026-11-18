@@ -1,6 +1,9 @@
 #include "test_support.h"
 
 #include "knhv_vmx_probe_ept.h"
+#include "knhv_ept12_walk.h"
+
+#include <memory>
 
 namespace knhv_tests {
 namespace {
@@ -144,12 +147,124 @@ void CheckInvalidInventory(TestState& state) {
           knhv::BuildVmxProbeEptPlan(inventory, kIdentity, MakeEptp(), 52U, plan));
 }
 
+constexpr knhv::u64 kImageWindow = (1ULL << 39U) | (2ULL << 30U) | (3ULL << 21U);
+constexpr knhv::VmxProbeEptTableFrames kTableFrames{{kControlRoot, 0x27000, 0x19000, 0x40000}};
+constexpr knhv::u64 kCodeGpa = kImageWindow + 0x1000;
+constexpr knhv::u64 kStackGpa = kImageWindow + 0x2000;
+
+knhv::VmxProbePageInventory MakeImageInventory() {
+    auto inventory = MakeInventory();
+    for (knhv::u32 index = 0; index < knhv::kVmxProbeGuestPageCount; ++index) {
+        inventory.pages[index].guest_physical += kImageWindow;
+    }
+    inventory.pages[inventory.count++] = {0, kTableFrames.physical[1], VmxProbePageRole::Control};
+    inventory.pages[inventory.count++] = {0, kTableFrames.physical[3], VmxProbePageRole::Control};
+    return inventory;
+}
+
+bool ReadImageEntry(void* context, knhv::u64 physical, void* destination, knhv::u32 size) {
+    if (context == nullptr || destination == nullptr || size != sizeof(knhv::u64) ||
+        (physical % sizeof(knhv::u64)) != 0) return false;
+    const auto& image = *static_cast<const knhv::VmxProbeEptImage*>(context);
+    for (knhv::u32 level = 0; level < knhv::kVmxProbeEptTableCount; ++level) {
+        const auto base = image.frames.physical[level];
+        if (physical < base || physical - base >= knhv::kEptPageSize) continue;
+        *static_cast<knhv::u64*>(destination) =
+            image.entries[level][(physical - base) / sizeof(knhv::u64)];
+        return true;
+    }
+    return false;
+}
+
+knhv::Ept12WalkResult WalkImage(knhv::VmxProbeEptImage& image, knhv::u64 gpa, knhv::u32 access) {
+    const knhv::Ept12WalkRequest request{
+        image.ept_pointer, gpa, knhv::kVmxEptVpidCapBasicEpt, kPhysicalBits, access, 0};
+    const knhv::Ept12Memory memory{&image, ReadImageEntry};
+    return knhv::WalkEpt12(&request, &memory);
+}
+
+void CheckTreeImage(TestState& state) {
+    using knhv::Ept12WalkKind;
+    auto image = std::make_unique<knhv::VmxProbeEptImage>();
+    const auto inventory = MakeImageInventory();
+    const bool ready = knhv::BuildVmxProbeEptImage(
+        inventory, kIdentity, MakeEptp(), kPhysicalBits, kTableFrames, *image);
+    Check(state, "probe EPT image binds an owned root to the current session",
+          ready && image->ept_pointer != 0 &&
+              image->identity.generation == kIdentity.generation &&
+              image->frames.physical[3] == kTableFrames.physical[3]);
+    const auto code = WalkImage(*image, kCodeGpa + 0x123, knhv::kEptPermissionExecute);
+    Check(state, "the walker decodes a private four-level probe image to its intended leaf",
+          code.kind == Ept12WalkKind::Mapping && code.path_count == 4 &&
+              code.dependency_count == 4 && code.page_size == knhv::kEptPageSize &&
+              code.l1_gpa == inventory.pages[0].backing_physical + 0x123 &&
+              code.dependency_pages[0] == kTableFrames.physical[0] &&
+              code.dependency_pages[2] == kTableFrames.physical[2] &&
+              code.memory_type == knhv::kEptMemoryTypeWb && !code.ad_enabled);
+    Check(state, "encoded probe leaves enforce W^X through the walker",
+          WalkImage(*image, kCodeGpa, knhv::kEptPermissionWrite).kind == Ept12WalkKind::Violation &&
+              WalkImage(*image, kStackGpa, knhv::kEptPermissionWrite).kind == Ept12WalkKind::Mapping &&
+              WalkImage(*image, kStackGpa, knhv::kEptPermissionExecute).kind == Ept12WalkKind::Violation);
+    Check(state, "probe image preserves holes and leaves the adjacent window unmapped",
+          WalkImage(*image, kImageWindow, knhv::kEptPermissionRead).kind == Ept12WalkKind::Violation &&
+              WalkImage(*image, kCodeGpa + (1ULL << 21U), knhv::kEptPermissionRead).kind ==
+                  Ept12WalkKind::Violation);
+    Check(state, "the control root has no identity mapping in the probe image",
+          WalkImage(*image, kControlRoot, knhv::kEptPermissionRead).kind == Ept12WalkKind::Violation);
+    for (knhv::u32 index = 0; index < knhv::kVmxProbeGuestPageCount; ++index) {
+        const auto& page = inventory.pages[index];
+        const auto first = WalkImage(*image, page.guest_physical, knhv::kEptPermissionRead);
+        const auto last = WalkImage(*image, page.guest_physical + knhv::kEptPageSize - 1U,
+                                    knhv::kEptPermissionRead);
+        Check(state, "every probe leaf resolves both ends of its owned 4 KiB page",
+              first.kind == Ept12WalkKind::Mapping && last.kind == Ept12WalkKind::Mapping &&
+                  first.l1_gpa == page.backing_physical &&
+                  last.l1_gpa == page.backing_physical + knhv::kEptPageSize - 1U &&
+                  first.page_size == knhv::kEptPageSize && last.page_size == knhv::kEptPageSize);
+    }
+}
+
+void CheckTreeImageRejections(TestState& state) {
+    auto image = std::make_unique<knhv::VmxProbeEptImage>();
+    auto inventory = MakeImageInventory();
+    auto frames = kTableFrames;
+    const auto rejects = [&] {
+        image->ept_pointer = kControlRoot;
+        image->entries[0][1] = ~0ULL;
+        image->entries[3][1] = ~0ULL;
+        return !knhv::BuildVmxProbeEptImage(
+                   inventory, kIdentity, MakeEptp(), kPhysicalBits, frames, *image) &&
+               image->ept_pointer == 0 && image->entries[0][1] == 0 &&
+               image->entries[3][1] == 0;
+    };
+    frames.physical[3] = 0x41000;
+    Check(state, "an unowned table frame cannot receive the image", rejects());
+    frames = kTableFrames;
+    frames.physical[1] = inventory.pages[0].backing_physical;
+    Check(state, "an executable payload page cannot become a table frame", rejects());
+    frames = kTableFrames;
+    frames.physical[3] = frames.physical[2];
+    Check(state, "EPT table levels require distinct frames", rejects());
+    frames = kTableFrames;
+    frames.physical[0] = kTableFrames.physical[3];
+    frames.physical[3] = kControlRoot;
+    Check(state, "the first table frame must be the EPTP root", rejects());
+    frames = kTableFrames;
+    inventory.pages[2].guest_physical += 1ULL << 21U;
+    Check(state, "pages in a second table window require independent preparation", rejects());
+    inventory = MakeImageInventory();
+    ++inventory.identity.generation;
+    Check(state, "changing the owned-page generation clears the previous image", rejects());
+}
+
 }  // namespace
 
 void RunVmxProbeEptContract(TestState& state) {
     CheckPermissions(state);
     CheckOwnersAndControls(state);
     CheckInvalidInventory(state);
+    CheckTreeImage(state);
+    CheckTreeImageRejections(state);
 }
 
 }  // namespace knhv_tests
