@@ -188,11 +188,19 @@ function Invoke-ClockCase([scriptblock]$ChangeClock = {}, [scriptblock]$ChangeRu
     return Invoke-Case $clockPlan $clockRows -RequireClockEvidence
 }
 
-$report = Invoke-Case (New-Plan) @(New-Observations 30 100 105 110)
+$boundaryPlan = New-Plan
+$boundaryPlan.note = '"status": {"minimum_pairs":30}'
+$boundaryPlan['metadata key'] = @{ origin = 'fixture' }
+$report = Invoke-Case $boundaryPlan @(New-Observations 30 100 105 110) -ChangePlanJson {
+    param($json)
+    $json.Insert(1, '"\/Date(0)\/":1,"\/Date(1)\/":2,')
+}
 Check 'two valid baselines separately meet the inclusive limit' (
     $report.code -eq 0 -and $report.report.verdict -eq 'pass' -and
     $report.report.comparisons.Count -eq 2 -and
     @($report.report.comparisons | Where-Object verdict -eq 'pass').Count -eq 2)
+Check 'key-like text and distinct date-shaped metadata keys remain valid' (
+    $report.code -eq 0 -and $report.report.verdict -ceq 'pass')
 
 $report = Invoke-Case (New-Plan) @(New-Observations 30 100.1 105.2 110.11)
 Check 'a decimal value exactly on the limit passes' (
@@ -547,15 +555,6 @@ $report = Invoke-Case $duplicatePlan @(New-Observations 30 100 105 109) -ChangeP
 }
 Check 'date-shaped names compare as decoded keys' (
     $report.code -eq 2 -and $report.report.reason -like '*duplicate JSON*plan.json*')
-
-$duplicatePlan.note = '"status": {"minimum_pairs":30}'
-$duplicatePlan['metadata key'] = @{ origin = 'fixture' }
-$report = Invoke-Case $duplicatePlan @(New-Observations 30 100 105 109) -ChangePlanJson {
-    param($json)
-    $json.Insert(1, '"\/Date(0)\/":1,"\/Date(1)\/":2,')
-}
-Check 'key-like text and distinct date-shaped metadata keys remain valid' (
-    $report.code -eq 0 -and $report.report.verdict -ceq 'pass')
 
 Write-Host "Performance gate tests: $($checks.passed) passed, $($checks.failed) failed"
 if ($checks.failed -ne 0) { exit 1 }
