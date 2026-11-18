@@ -739,6 +739,11 @@ bool CheckSlotOperands(HANDLE device, knhv::u64& request_id,
            result.action == knhv::NestedAction::ResumeL1;
 }
 
+void PrintSessionForEvidence(const knhv::HvSessionKey& session, unsigned phase) {
+    std::printf("probe session: client=%llu generation=%u phase=%u\n",
+                static_cast<unsigned long long>(session.client_id), session.generation, phase);
+}
+
 bool CheckReclaimedSessionSlots(const wchar_t* device_name, knhv::u64& request_id) {
     constexpr unsigned expected_slots = 4U;
     knhv::u64 last_client = 0;
@@ -753,6 +758,7 @@ bool CheckReclaimedSessionSlots(const wchar_t* device_name, knhv::u64& request_i
                 response.client_id <= last_client || response.generation == 0) break;
             last_client = response.client_id;
             const knhv::HvSessionKey key{response.client_id, response.generation, 0};
+            PrintSessionForEvidence(key, round + 1U);
             if (!CheckSlotOperands(device, request_id, key)) break;
         }
         knhv::HvRegisterClientOut overflow = {};
@@ -876,6 +882,7 @@ int wmain(int argc, wchar_t** argv) {
         session.client_id = registration.client_id;
         session.generation = registration.generation;
         session_registered = true;
+        PrintSessionForEvidence(session, 0);
 
         knhv::HvSessionStatusOut session_status = {};
         if (!QuerySession(device, request_id++, session, &session_status)) {

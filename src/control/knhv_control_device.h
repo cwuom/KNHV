@@ -13,7 +13,7 @@ constexpr u32 kMaxClientSessions = kSyntheticGuestSlots;
 struct KnHvResidentProbeLifecycle {
     void* (*prepare)(const HvSessionKey& key);
     // release only backing unexposed to hardware and do not wait under the session lock
-    void (*release)(void* backing);
+    bool (*release)(void* backing);
 };
 
 struct KnHvClientSession {
@@ -47,6 +47,7 @@ struct KnHvDeviceExtension {
     NestedRuntimeProfile nested_runtime;
     SyntheticGuestPages* synthetic_guest_pages;
     KnHvResidentProbeLifecycle resident_lifecycle;
+    ResidentProbeReleaseLog resident_releases;
     KnHvClientSession sessions[kMaxClientSessions];
 };
 

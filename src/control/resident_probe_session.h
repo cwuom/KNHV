@@ -15,4 +15,27 @@ constexpr ResidentProbeCompletion DecideResidentProbeCompletion(
         ? ResidentProbeCompletion::Publish : ResidentProbeCompletion::Discard;
 }
 
+enum class ResidentProbeReleasePath : u32 { Explicit = 1, Cleanup, Unload, Discarded };
+constexpr u32 kResidentProbeReleaseCapacity = 32;
+
+struct ResidentProbeRelease {
+    HvSessionKey key;
+    ResidentProbeReleasePath path;
+    bool released;
+};
+
+struct ResidentProbeReleaseLog {
+    u32 count;
+    bool overflow;
+    ResidentProbeRelease records[kResidentProbeReleaseCapacity];
+
+    void Record(const ResidentProbeRelease& release) {
+        if (count == kResidentProbeReleaseCapacity) {
+            overflow = true;
+            return;
+        }
+        records[count++] = release;
+    }
+};
+
 }  // namespace knhv

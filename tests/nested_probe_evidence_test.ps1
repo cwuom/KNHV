@@ -71,6 +71,25 @@ function New-ProbeLog([string[]]$Markers) {
     ) -join "`r`n") + "`r`n"
 }
 
+function Add-ResidentSessionFixture($Fixture) {
+    $client = 0
+    foreach ($mode in @('v1', 'v2')) {
+        $markers = if ($mode -eq 'v1') { $v1Markers } else { $v2Markers }
+        $records = @()
+        foreach ($phase in @(0, 1, 1, 1, 1, 2, 2, 2, 2)) {
+            ++$client
+            $source = if ($phase -eq 0) { 1 } else { 2 }
+            $key = "client=$client generation=9"
+            $records += "probe session: $key phase=$phase"
+            $Fixture.logs.kd += "[KNHV] probe session backing: $key prepared=1`r`n"
+            $Fixture.logs.kd += "[KNHV] probe session release: $key source=$source released=1`r`n"
+        }
+        $Fixture.logs[$mode] = ($records -join "`r`n") + "`r`n" +
+            (New-ProbeLog ($markers + 'PASS  closing a file returns all session slots'))
+    }
+    $Fixture.logs.kd += "[KNHV] probe session release summary: records=18 overflow=0`r`n"
+}
+
 function New-Fixture {
     return @{
         capture = @{
@@ -110,12 +129,13 @@ function New-Fixture {
 
 function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
                      [scriptblock]$Mutate = {}, [switch]$Paging, [switch]$Resident,
-                     [switch]$Vmx, [string]$Reason = '') {
+                     [switch]$Vmx, [switch]$SessionLifecycle, [string]$Reason = '') {
     $fixture = New-Fixture
-    if ($Resident -or $Vmx) {
+    if ($Resident -or $Vmx -or $SessionLifecycle) {
         $fixture.logs.kd = "$kdAddress`r`n$($fixture.logs.kd)$kdPayload`r`n"
     }
     if ($Vmx) { $fixture.logs.kd += "$kdControl`r`n" }
+    if ($SessionLifecycle) { Add-ResidentSessionFixture $fixture }
     [void](& $Mutate $fixture)
     ++$script:caseSequence
     $directory = Join-Path $FixtureDirectory "case-$script:caseSequence-$fixtureRun"
@@ -126,7 +146,9 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
         default { [Text.UTF8Encoding]::new($false, $true) }
     }
     $files = $logFiles
-    if ($Paging -or $Resident -or $Vmx) { $files = $files + @{ kd = 'windbg.txt' } }
+    if ($Paging -or $Resident -or $Vmx -or $SessionLifecycle) {
+        $files = $files + @{ kd = 'windbg.txt' }
+    }
     foreach ($role in $files.Keys) {
         if ($fixture.missing_log -eq $role) {
             $fixture.capture.log_sha256[$role] = 'e' * 64
@@ -160,13 +182,19 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
         if ($Paging) { $arguments.RequirePagingSelftests = $true }
         if ($Resident) { $arguments.RequireResidentSelftests = $true }
         if ($Vmx) { $arguments.RequireVmxCapabilityObservation = $true }
+        if ($SessionLifecycle) { $arguments.RequireResidentSessionLifecycle = $true }
         $output = & $tool @arguments | Out-String
         $code = $LASTEXITCODE
         $report = ConvertFrom-Json -InputObject $output
         $matches = $code -eq $ExitCode -and $report.verdict -ceq $Verdict -and
             (!$Reason -or $report.reason.Contains($Reason))
         if ($matches -and $Verdict -eq 'pass') {
-            if ($Resident -or $Vmx) {
+            if ($SessionLifecycle) {
+                $matches = $report.scope -ceq 'isolated-software-contract-with-resident-session-lifecycle' -and
+                    $report.resident_session_lifecycle.sessions -eq 18 -and
+                    $report.resident_session_lifecycle.released -eq 18 -and
+                    $report.log_sha256.kd -ceq $fixture.capture.log_sha256.kd
+            } elseif ($Resident -or $Vmx) {
                 $scope = if ($Vmx) { 'isolated-software-contract-with-vmx-capability-observation' }
                          else { 'isolated-software-contract-with-resident-selftests' }
                 $matches = $report.scope -ceq $scope -and
@@ -540,6 +568,53 @@ Invoke-Case 'VMX evidence still fails independent paging errors if NX is unknown
         Replace('gaps=0x0000', 'gaps=0x0800').
         Replace($kdMarkers[2], '[KNHV] probe combined walk: status=0xC000003E tables=0 leaves=0')
 } -Vmx -Reason 'WinDbg self-test failed'
+
+Invoke-Case 'session lifecycle accepts paired V1 and V2 prepare and release records' 'pass' 0 -SessionLifecycle
+Invoke-Case 'session lifecycle blocks an older probe without session identities' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.v1 = New-ProbeLog $v1Markers
+} -SessionLifecycle -Reason 'session'
+Invoke-Case 'session lifecycle blocks a duplicate release under the right count' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('release: client=2 ', 'release: client=1 ')
+} -SessionLifecycle -Reason 'duplicate'
+Invoke-Case 'session lifecycle blocks a release for another generation' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('release: client=2 generation=9', 'release: client=2 generation=10')
+} -SessionLifecycle -Reason 'release identity'
+Invoke-Case 'session lifecycle blocks an extra malformed release record' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd += "[KNHV] probe session release client=2 generation=9 source=2 released=1`r`n"
+} -SessionLifecycle -Reason 'invalid resident session record identity'
+Invoke-Case 'session lifecycle blocks an extra malformed preparation record' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd += "[KNHV] probe session backing client=2 generation=9 prepared=1`r`n"
+} -SessionLifecycle -Reason 'invalid resident session record identity'
+Invoke-Case 'session lifecycle blocks keys reused across the V1 and V2 logs' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.v2 = $fixture.logs.v2.Replace('client=10 generation=9', 'client=1 generation=9')
+} -SessionLifecycle -Reason 'duplicate'
+Invoke-Case 'session lifecycle blocks an overflowed release capture' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('overflow=0', 'overflow=1')
+} -SessionLifecycle -Reason 'overflow'
+Invoke-Case 'session lifecycle keeps a failed preparation separate from software success' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('backing: client=1 generation=9 prepared=1',
+                                               'backing: client=1 generation=9 prepared=0').
+        Replace("[KNHV] probe session release: client=1 generation=9 source=1 released=1`r`n", '').
+        Replace('records=18', 'records=17')
+} -SessionLifecycle -Reason 'preparation failed'
+Invoke-Case 'session lifecycle reports an explicit pool release failure' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('client=1 generation=9 source=1 released=1',
+                                               'client=1 generation=9 source=1 released=0')
+} -SessionLifecycle -Reason 'release failed'
+Invoke-Case 'session lifecycle detects a slot carried into driver unload' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('client=2 generation=9 source=2 released=1',
+                                               'client=2 generation=9 source=3 released=1')
+} -SessionLifecycle -Reason 'release path'
 
 Write-Host "Probe evidence tests: $($checks.passed) passed, $($checks.failed) failed"
 if ($checks.failed -ne 0) { exit 1 }

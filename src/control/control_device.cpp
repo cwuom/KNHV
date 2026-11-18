@@ -152,23 +152,27 @@ bool InitializeNestedSession(KnHvDeviceExtension& extension, KnHvClientSession* 
     return true;
 }
 
-void ResetClientSession(const KnHvDeviceExtension& extension, KnHvClientSession* session) {
+void ResetClientSession(KnHvDeviceExtension& extension, KnHvClientSession* session,
+                        ResidentProbeReleasePath path) {
     if (session->resident_probe != nullptr) {
-        extension.resident_lifecycle.release(session->resident_probe);
+        const HvSessionKey key{session->status.client_id, session->status.generation, 0};
+        const bool released = extension.resident_lifecycle.release(session->resident_probe);
+        extension.resident_releases.Record({key, path, released});
     }
     ResetSyntheticGuestBacking(session->guest_memory);
     RtlZeroMemory(session, sizeof(*session));
 }
 
-void ReleaseClientSession(KnHvDeviceExtension& extension, KnHvClientSession* session) {
-    ResetClientSession(extension, session);
+void ReleaseClientSession(KnHvDeviceExtension& extension, KnHvClientSession* session,
+                          ResidentProbeReleasePath path = ResidentProbeReleasePath::Discarded) {
+    ResetClientSession(extension, session, path);
     if (extension.active_sessions != 0) --extension.active_sessions;
 }
 
 void ReleaseAllSessions(KnHvDeviceExtension* extension) {
     if (extension == nullptr) return;
     for (u32 index = 0; index < kMaxClientSessions; ++index) {
-        ResetClientSession(*extension, &extension->sessions[index]);
+        ResetClientSession(*extension, &extension->sessions[index], ResidentProbeReleasePath::Unload);
     }
     extension->active_sessions = 0;
 }
@@ -183,7 +187,7 @@ void ReleaseSessionsForFile(KnHvDeviceExtension* extension,
             // the registration still holds this slot until its preparation finishes
             session->state = KnHvClientSessionState::Cancelled;
         } else if (session->state == KnHvClientSessionState::Published) {
-            ReleaseClientSession(*extension, session);
+            ReleaseClientSession(*extension, session, ResidentProbeReleasePath::Cleanup);
         }
     }
 }
@@ -206,11 +210,17 @@ bool CompleteResidentProbeRegistration(KnHvDeviceExtension& extension,
         staged = nullptr;
     }
     KeReleaseSpinLock(&extension.state_lock, old_irql);
-    if (staged != nullptr) extension.resident_lifecycle.release(staged);
-    if (completion == ResidentProbeCompletion::Cancel) {
+    const bool has_staged_page = staged != nullptr;
+    const bool released = has_staged_page && extension.resident_lifecycle.release(staged);
+    if (has_staged_page || completion == ResidentProbeCompletion::Cancel) {
         // keep the cancelled slot occupied until its private allocation has been freed
         KeAcquireSpinLock(&extension.state_lock, &old_irql);
-        ReleaseClientSession(extension, &session);
+        if (has_staged_page) {
+            extension.resident_releases.Record({key, ResidentProbeReleasePath::Discarded, released});
+        }
+        if (completion == ResidentProbeCompletion::Cancel) {
+            ReleaseClientSession(extension, &session);
+        }
         KeReleaseSpinLock(&extension.state_lock, old_irql);
     }
     if (published) {
@@ -224,6 +234,19 @@ void FreeSyntheticGuestPages(KnHvDeviceExtension& extension) {
     auto* pages = extension.synthetic_guest_pages;
     extension.synthetic_guest_pages = nullptr;
     if (pages != nullptr) ExFreePoolWithTag(pages, kSyntheticGuestPageTag);
+}
+
+void PrintResidentProbeReleases(const KnHvDeviceExtension& extension) {
+    if (extension.resident_lifecycle.prepare == nullptr) return;
+    const auto& releases = extension.resident_releases;
+    for (u32 index = 0; index < releases.count; ++index) {
+        const auto& record = releases.records[index];
+        KNHV_PASSIVE_PRINT("[KNHV] probe session release: client=%llu generation=%u source=%u released=%u\n",
+                           record.key.client_id, record.key.generation,
+                           static_cast<u32>(record.path), record.released ? 1U : 0U);
+    }
+    KNHV_PASSIVE_PRINT("[KNHV] probe session release summary: records=%u overflow=%u\n",
+                       releases.count, releases.overflow ? 1U : 0U);
 }
 
 bool IsKnownTestProvider(const HvProviderRegistration& registration) {
@@ -676,7 +699,7 @@ NTSTATUS HandleReleaseSession(KnHvDeviceExtension* extension,
         KeReleaseSpinLock(&extension->state_lock, old_irql);
         return SetIrpResult(irp, STATUS_INVALID_HANDLE, 0);
     }
-    ReleaseClientSession(*extension, session);
+    ReleaseClientSession(*extension, session, ResidentProbeReleasePath::Explicit);
     KeReleaseSpinLock(&extension->state_lock, old_irql);
     return SetIrpResult(irp, STATUS_SUCCESS, 0);
 }
@@ -907,6 +930,7 @@ extern "C" void KnHvUnloadControlDriver(PDRIVER_OBJECT driver_object) {
         extension->initialized = 0;
         ReleaseAllSessions(extension);
         FreeSyntheticGuestPages(*extension);
+        PrintResidentProbeReleases(*extension);
     }
     if (extension != nullptr && extension->dos_name.Buffer != nullptr) {
         IoDeleteSymbolicLink(&extension->dos_name);

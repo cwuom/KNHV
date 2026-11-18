@@ -214,8 +214,8 @@ void* PrepareSessionResidentProbe(const HvSessionKey& key) {
     return nullptr;
 }
 
-void ReleaseSessionResidentProbe(void* backing) {
-    (void)FreeResidentProbe(*static_cast<ProbeSelftestStorage*>(backing));
+bool ReleaseSessionResidentProbe(void* backing) {
+    return FreeResidentProbe(*static_cast<ProbeSelftestStorage*>(backing));
 }
 
 }  // namespace

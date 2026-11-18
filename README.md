@@ -297,6 +297,12 @@ CPU index and publishes the capability sample, timer rate, and gap mask under
 on the sampled CPU. Physical VM entry, recovery, and third-party coexistence
 require separate evidence.
 
+使用支持会话生命周期记录的候选时，加入 `-RequireResidentSessionLifecycle`。
+校验需要两份完整 R3 输出以及卸载后的 WinDbg 记录。V1 和 V2 各有一个主会话
+和两轮各四个关闭回收会话。脚本按 `client/generation` 核对每个会话的准备与
+实际池归还。主会话须显式释放，四槽检查中的会话须由文件关闭归还。
+记录缺失、重复或溢出会阻止验收。该范围覆盖隔离软件会话的驻留页生命周期。
+
 ### 🧪 原生 VHD 两轮启停证据
 
 在目标机按原生测试包步骤完成两轮启动、全核探针和停止。保留

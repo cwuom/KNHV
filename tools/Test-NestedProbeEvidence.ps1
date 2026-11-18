@@ -6,11 +6,14 @@ param(
     [Parameter(Mandatory)][string]$ServiceName,
     [switch]$RequirePagingSelftests,
     [switch]$RequireResidentSelftests,
-    [switch]$RequireVmxCapabilityObservation
+    [switch]$RequireVmxCapabilityObservation,
+    [switch]$RequireResidentSessionLifecycle
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$kdRecordPrefix = '^[ \t]*(?:[0-9]+:[ \t]*kd>[ \t]*(?:g[ \t]+)?)?\[KNHV\][ \t]+'
+$sessionKeyFields = 'client=([1-9][0-9]{0,19})[ \t]+generation=([1-9][0-9]{0,9})'
 
 function Read-CaptureArtifact([string]$Directory, [string]$Name) {
     $file = Get-Item -LiteralPath (Join-Path $Directory $Name)
@@ -112,8 +115,7 @@ function Test-StoppedServiceSucceeded([string]$Text, [string]$Name) {
 }
 
 function Read-KdSelftestRecord([string[]]$Lines, [string]$Name, [string]$Fields) {
-    $prefix = '^[ \t]*(?:[0-9]+:[ \t]*kd>[ \t]*(?:g[ \t]+)?)?\[KNHV\][ \t]+'
-    $marker = $prefix + [regex]::Escape($Name)
+    $marker = $kdRecordPrefix + [regex]::Escape($Name)
     $candidates = @($Lines -cmatch ($marker + '(?=[: \t]|$)'))
     if ($candidates.Count -ne 1) {
         throw "expected one WinDbg self-test record: $Name"
@@ -216,6 +218,96 @@ function Test-KdPayloadSelftest([string[]]$Lines) {
            $match.Groups[2].Value -ceq '26' -and $match.Groups[3].Value -ceq '2'
 }
 
+function Read-ResidentSessionKey([Text.RegularExpressions.Match]$Match) {
+    $client = [uint64]0
+    $generation = [uint32]0
+    if (!$Match.Success -or ![uint64]::TryParse($Match.Groups[1].Value, [ref]$client) -or
+        ![uint32]::TryParse($Match.Groups[2].Value, [ref]$generation)) {
+        throw 'invalid resident session record identity'
+    }
+    return "$client/$generation"
+}
+
+function Read-ProbeSessionKeys([hashtable]$Logs) {
+    $sessions = @{}
+    $clients = @{}
+    foreach ($mode in @('v1', 'v2')) {
+        $lines = @($Logs[$mode] -split '\r?\n' | ForEach-Object Trim)
+        if (@($lines -ceq 'PASS  closing a file returns all session slots').Count -ne 1) {
+            throw "missing $mode session slot check"
+        }
+        $counts = @(0, 0, 0)
+        foreach ($line in @($lines -cmatch '^probe session(?=[: \t]|$)')) {
+            $match = [regex]::Match($line, '^probe session:[ \t]*' + $sessionKeyFields +
+                '[ \t]+phase=([012])$')
+            $key = Read-ResidentSessionKey $match
+            $client = $match.Groups[1].Value
+            if ($clients.ContainsKey($client)) { throw 'duplicate R3 session identity' }
+            $phase = [int]$match.Groups[3].Value
+            $clients[$client] = $true
+            $sessions[$key] = if ($phase -eq 0) { 1 } else { 2 }
+            ++$counts[$phase]
+        }
+        if ($counts[0] -ne 1 -or $counts[1] -ne 4 -or $counts[2] -ne 4) {
+            throw "incomplete $mode session phases"
+        }
+    }
+    return $sessions
+}
+
+function Read-KdSessionRecords([string[]]$Lines, [string]$Name, [string]$Fields) {
+    $records = @{}
+    $marker = $kdRecordPrefix + [regex]::Escape($Name)
+    foreach ($line in @($Lines -cmatch ($marker + '(?=[: \t]|$)'))) {
+        if ($Name -ceq 'probe session release' -and
+            $line -cmatch ($marker + ' summary(?=[: \t]|$)')) { continue }
+        $match = [regex]::Match($line, $marker + ':[ \t]*' + $sessionKeyFields +
+            '[ \t]+' + $Fields + '[ \t]*$')
+        $key = Read-ResidentSessionKey $match
+        if ($records.ContainsKey($key)) { throw "duplicate WinDbg $Name identity" }
+        $records[$key] = $match
+    }
+    return $records
+}
+
+function Read-ResidentSessionLifecycle([hashtable]$Logs, [string[]]$KdLines) {
+    $sessions = Read-ProbeSessionKeys $Logs
+    $prepared = Read-KdSessionRecords $KdLines 'probe session backing' 'prepared=([01])'
+    $releases = Read-KdSessionRecords $KdLines 'probe session release' 'source=([1-4])[ \t]+released=([01])'
+    $summary = Read-KdSelftestRecord $KdLines 'probe session release summary' 'records=(0|[1-9][0-9]?)[ \t]+overflow=([01])'
+    if ($summary.Groups[2].Value -ne '0') { throw 'resident session release log overflow' }
+    if ([int]$summary.Groups[1].Value -ne $releases.Count -or $releases.Count -gt 32) {
+        throw 'incomplete resident session release summary'
+    }
+    if ($prepared.Count -ne $sessions.Count) { throw 'incomplete resident session preparation records' }
+    foreach ($key in $releases.Keys) {
+        if (!$sessions.ContainsKey($key) -or !$prepared.ContainsKey($key) -or
+            $prepared[$key].Groups[3].Value -eq '0') {
+            throw "unexpected resident session release identity: $key"
+        }
+    }
+    $result = [ordered]@{ sessions = $sessions.Count; prepared = 0; released = 0; failures = @() }
+    foreach ($key in $sessions.Keys) {
+        if (!$prepared.ContainsKey($key)) { throw "missing resident session preparation identity: $key" }
+        if ($prepared[$key].Groups[3].Value -eq '0') {
+            $result.failures += "session preparation failed: $key"
+            continue
+        }
+        ++$result.prepared
+        if (!$releases.ContainsKey($key)) { throw "missing resident session release identity: $key" }
+        $release = $releases[$key]
+        if ($release.Groups[4].Value -eq '0') {
+            $result.failures += "session pool release failed: $key"
+            continue
+        }
+        ++$result.released
+        if ([int]$release.Groups[3].Value -ne $sessions[$key]) {
+            $result.failures += "unexpected session release path: $key"
+        }
+    }
+    return $result
+}
+
 $report = [ordered]@{
     schema = 'knhv-isolated-probe-evidence-1'
     scope = 'isolated-software-contract'
@@ -224,7 +316,8 @@ $report = [ordered]@{
     capture_sha256 = $null
     log_sha256 = [ordered]@{}
 }
-$needsResident = $RequireResidentSelftests -or $RequireVmxCapabilityObservation
+$needsResident = $RequireResidentSelftests -or $RequireVmxCapabilityObservation -or
+    $RequireResidentSessionLifecycle
 $needsWinDbg = $RequirePagingSelftests -or $needsResident
 if ($needsResident) {
     $report.scope = 'isolated-software-contract-with-resident-selftests'
@@ -235,6 +328,10 @@ if ($needsResident) {
 if ($RequireVmxCapabilityObservation) {
     $report.scope = 'isolated-software-contract-with-vmx-capability-observation'
     $report.vmx_capability_observation = $null
+}
+if ($RequireResidentSessionLifecycle) {
+    $report.scope = 'isolated-software-contract-with-resident-session-lifecycle'
+    $report.resident_session_lifecycle = $null
 }
 try {
     $shaPattern = '\A[0-9a-fA-F]{64}\z'
@@ -344,6 +441,15 @@ try {
                 throw 'physical address width or NX was unavailable in WinDbg address observation'
             }
             $report.reason = 'capture logs match the isolated probe and resident self-tests'
+        }
+        if ($RequireResidentSessionLifecycle) {
+            $lifecycle = Read-ResidentSessionLifecycle $logs $kdLines
+            $report.resident_session_lifecycle = $lifecycle
+            if ($lifecycle.failures.Count -ne 0) {
+                $report.verdict = 'fail'
+                throw ($lifecycle.failures -join ', ')
+            }
+            $report.reason = 'capture matches the R3 sessions, resident preparations and pool releases'
         }
     }
     $report.verdict = 'pass'

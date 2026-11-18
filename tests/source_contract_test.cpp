@@ -30,6 +30,26 @@ void CheckResidentProbeCompletion(TestState& state) {
               DecideResidentProbeCompletion(State::Published, true, true) == Action::Discard);
 }
 
+void CheckResidentProbeReleaseLog(TestState& state) {
+    using namespace knhv;
+    ResidentProbeReleaseLog evidence = {};
+    evidence.Record({{1, 9, 0}, ResidentProbeReleasePath::Explicit, true});
+    for (u32 index = 1; index < kResidentProbeReleaseCapacity; ++index) {
+        evidence.Record({{index + 1U, 9, 0}, ResidentProbeReleasePath::Cleanup, false});
+    }
+    const auto& first = evidence.records[0];
+    const auto& last = evidence.records[kResidentProbeReleaseCapacity - 1U];
+    Check(state, "resident release log preserves actual results through its full capacity",
+          evidence.count == kResidentProbeReleaseCapacity && !evidence.overflow &&
+              first.key.client_id == 1 && first.released &&
+              last.key.client_id == kResidentProbeReleaseCapacity &&
+              last.path == ResidentProbeReleasePath::Cleanup && !last.released);
+    evidence.Record({{99, 9, 0}, ResidentProbeReleasePath::Unload, true});
+    Check(state, "resident release log marks overflow without overwriting evidence",
+          evidence.count == kResidentProbeReleaseCapacity && evidence.overflow &&
+              first.key.client_id == 1 && last.key.client_id == kResidentProbeReleaseCapacity);
+}
+
 void CheckLineLimits(const fs::path& root, TestState& state) {
     const std::array<fs::path, 6> roots = {
         root / "src", root / "tests", root / "tools",
@@ -267,6 +287,20 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
           ContainsInOrder(control,
               {"void ResetClientSession", "session->resident_probe", "resident_lifecycle.release",
                "RtlZeroMemory(session, sizeof(*session))"}));
+    Check(state, "isolated release evidence records the actual pool result before clearing its session",
+          ContainsInOrder(control,
+              {"void ResetClientSession", "const HvSessionKey key{session->status.client_id",
+               "const bool released = extension.resident_lifecycle.release",
+               "resident_releases.Record({key, path, released})", "RtlZeroMemory(session"}) &&
+          ContainsInOrder(test_driver,
+              {"bool FreeResidentProbe", "storage.trial.TryReleasePages()",
+               "ExFreePoolWithTag(pool, kProbeReadbackTag)", "return true;",
+               "bool ReleaseSessionResidentProbe", "return FreeResidentProbe("}));
+    Check(state, "isolated release evidence is emitted only after the device is drained",
+          ContainsInOrder(control,
+              {"void KnHvUnloadControlDriver", "IoReleaseRemoveLockAndWait",
+               "ReleaseAllSessions(extension)", "FreeSyntheticGuestPages(*extension)",
+               "PrintResidentProbeReleases(*extension)", "IoDeleteDevice(device)"}));
     Check(state, "isolated IOCTL observes operand failures inside its session lock",
           ContainsInOrder(control,
               {"const VmxInstruction instruction = input->instruction;",
@@ -1817,6 +1851,7 @@ void CheckPureModels(TestState& state) {
 
 void RunSourceContract(const fs::path& root, TestState& state) {
     CheckResidentProbeCompletion(state);
+    CheckResidentProbeReleaseLog(state);
     CheckLineLimits(root, state);
     CheckNoStaleReferenceNames(root, state);
     CheckProjectIdentity(root, state);
