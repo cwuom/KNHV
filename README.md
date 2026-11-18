@@ -270,7 +270,26 @@ Save the last file with `sc.exe query <service-name>` after stopping the service
 Record the exact binary path from `sc.exe qc` and retain the WinDbg log for
 review against the loaded module.
 
-Save `capture.json` beside the original logs with these fields.
+在目标 VHD 上，每条探针或服务命令结束后立即保存 `$LASTEXITCODE`。
+将原始日志放在同一个目录，关闭 WinDbg 日志后再生成清单。
+
+```powershell
+$exitCodes = @{
+    caps = $capsExit
+    v1 = $v1Exit
+    v2 = $v2Exit
+    stop = $stopExit
+    service = $queryExit
+}
+.\tools\New-NestedProbeCapture.ps1 -EvidenceDirectory .\capture `
+    -DriverBinary $sys -ProbeBinary $probe -ServiceName $serviceName `
+    -ExitCodes $exitCodes
+```
+
+脚本保留原始日志和非零退出码。缺少基础日志或退出码时，保留已采集的
+原始文件。已有 `capture.json` 的目录需保留，下一轮使用新目录。
+如果存在 `windbg.txt` 和 `service-config.txt`，脚本也会计算原始字节摘要。
+清单的字段如下。
 
 | Field | Value |
 | --- | --- |
@@ -297,8 +316,8 @@ The verifier reads the original UTF-8 or UTF-16LE logs without rewriting them.
 
 For a candidate with the three paging self-tests, open a fresh Unicode WinDbg
 log before starting the service. After the final stop, close the log and place
-the original file beside the other artifacts as `windbg.txt`. Add its SHA-256 to
-`capture.log_sha256.kd`, then add `-RequirePagingSelftests` to the command.
+the original file beside the other artifacts as `windbg.txt` before generating
+the capture. Add `-RequirePagingSelftests` to the verifier command.
 The verifier expects one record each for EPT resident readback, guest paging,
 and the combined walk. All three require status zero and page counts of 4/7,
 4/3, and 4/3, respectively. This scope covers software paging self-tests.
@@ -331,7 +350,7 @@ KD 中的准备记录须在卸载释放批次之前，释放汇总须在批次�
 使用 `-ExpectedDriverImagePath $expectedImagePath` 可同时校验加载路径。
 从候选部署记录取得目标机上 `KNHV-NestedTest.sys` 的带盘符绝对路径。
 启动前将 `sc.exe qc $serviceName` 的输出保存为 `service-config.txt`，
-并将它的 SHA256 写入 `capture.log_sha256.service_config`。
+生成清单时脚本会把它的 SHA256 写入 `capture.log_sha256.service_config`。
 设备就绪后，在同一轮 WinDbg 记录中执行一次 `lmof m KNHV*`，然后运行
 R3 探针。脚本在判定探针结果前核对服务名、驱动类型、配置路径和会话开始前的
 已加载模块路径。身份记录不足或不一致时返回 2。
