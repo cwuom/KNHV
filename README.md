@@ -571,9 +571,11 @@ produce acquire-native; unknown or conflicting evidence remains blocked.
 binds one user-mode thread to each active logical processor, records the
 observable CPUID feature set, restores the original affinity, and emits a
 `knhv-cpu-matrix-1` JSON file. A `pass` requires a complete uniform matrix with
-VMX and Invariant TSC. Group counts must match the system-wide active count
-before and after sampling. Failed queries or changed group counts are reported
-as `blocked` with a `topology_error` value. A blocked result is also expected
+VMX and Invariant TSC. The probe derives processor numbers from the Windows
+active masks and checks them against the system-wide active count. It compares
+processor lists before and after sampling. Failed queries, inconsistent counts,
+or changed lists are reported as `blocked` with a `topology_error` value.
+A blocked result is also expected
 if affinity cannot be restored or processors expose different features. VMX
 control MSRs, EPT/VPID, and IOMMU are reported as `unknown` because they need
 privileged target-side validation.

@@ -12,23 +12,28 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "cpu_matrix_topology.h"
 #include "knhv_cpu_matrix.h"
 
 namespace {
 
 namespace fs = std::filesystem;
+using knhv::preflight::DecodeActiveProcessorTopology;
+using knhv::preflight::kAffinityBits;
+using knhv::preflight::kGroupInfoOffset;
+using knhv::preflight::LogicalProcessor;
 
 constexpr int kExitSuccess = 0;
 constexpr int kExitBlocked = 10;
 constexpr int kExitInvalid = 11;
 constexpr std::uint64_t kRequiredFeatures =
     knhv::kCpuMatrixFeatureVmx | knhv::kCpuMatrixFeatureInvariantTsc;
-constexpr unsigned kAffinityBits = sizeof(KAFFINITY) * 8U;
 
 constexpr std::uint32_t kLeaf1EcxVmx = 1U << 5;
 constexpr std::uint32_t kLeaf1EcxPcide = 1U << 17;
@@ -41,17 +46,6 @@ constexpr std::uint32_t kLeaf7EbxInvpcid = 1U << 10;
 constexpr std::uint32_t kLeaf7EbxSmap = 1U << 20;
 constexpr std::uint32_t kLeaf7EcxCetIbt = 1U << 20;
 constexpr std::uint32_t kExtendedLeaf7EdxInvariantTsc = 1U << 8;
-
-struct LogicalProcessor {
-    WORD group = 0;
-    std::uint32_t number = 0;
-    std::uint32_t index = 0;
-
-    bool operator==(const LogicalProcessor& other) const noexcept {
-        return group == other.group && number == other.number &&
-               index == other.index;
-    }
-};
 
 struct ProcessorTopology {
     std::vector<LogicalProcessor> processors;
@@ -201,13 +195,17 @@ void PrintUsage() {
         << "read-only per-processor CPUID matrix; no VMX, MSR, driver, or DMA\n";
 }
 
+DWORD TopologyQueryError() {
+    const DWORD error = GetLastError();
+    return error == ERROR_SUCCESS ? ERROR_INVALID_DATA : error;
+}
+
 ProcessorTopology EnumerateProcessors() {
     ProcessorTopology topology;
     const WORD group_count = GetActiveProcessorGroupCount();
     topology.expected_count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     if (topology.expected_count == 0) {
-        topology.error = GetLastError();
-        if (topology.error == ERROR_SUCCESS) topology.error = ERROR_INVALID_DATA;
+        topology.error = TopologyQueryError();
         return topology;
     }
     if (group_count == 0) {
@@ -215,18 +213,34 @@ ProcessorTopology EnumerateProcessors() {
         return topology;
     }
 
-    std::uint32_t index = 0;
-    for (WORD group = 0; group < group_count; ++group) {
-        const DWORD count = GetActiveProcessorCount(group);
-        if (count == 0 || count > kAffinityBits) {
-            topology.error = count == 0 ? GetLastError() : ERROR_INVALID_DATA;
-            if (topology.error == ERROR_SUCCESS) topology.error = ERROR_INVALID_DATA;
-            return topology;
-        }
-        for (DWORD number = 0; number < count; ++number) {
-            topology.processors.push_back(
-                {group, static_cast<std::uint32_t>(number), index++});
-        }
+    DWORD bytes = 0;
+    if (GetLogicalProcessorInformationEx(RelationGroup, nullptr, &bytes)) {
+        topology.error = ERROR_INVALID_DATA;
+        return topology;
+    }
+    const DWORD size_error = TopologyQueryError();
+    if (size_error != ERROR_INSUFFICIENT_BUFFER) {
+        topology.error = size_error;
+        return topology;
+    }
+    constexpr auto max_bytes = kGroupInfoOffset +
+        (std::numeric_limits<WORD>::max)() * sizeof(PROCESSOR_GROUP_INFO);
+    if (bytes < kGroupInfoOffset || bytes > max_bytes) {
+        topology.error = ERROR_INVALID_DATA;
+        return topology;
+    }
+    const DWORD capacity = bytes;
+    std::vector<KAFFINITY> buffer(
+        (static_cast<std::size_t>(capacity) + sizeof(KAFFINITY) - 1U) / sizeof(KAFFINITY));
+    if (!GetLogicalProcessorInformationEx(RelationGroup,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &bytes)) {
+        topology.error = TopologyQueryError();
+        return topology;
+    }
+    if (bytes > capacity ||
+        !DecodeActiveProcessorTopology(buffer.data(), bytes, group_count, topology.processors)) {
+        topology.error = ERROR_INVALID_DATA;
+        return topology;
     }
     // compare with the independent total so a partial group list cannot qualify
     if (topology.processors.size() != topology.expected_count) {

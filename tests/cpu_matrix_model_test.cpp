@@ -1,5 +1,6 @@
 #include "test_support.h"
 
+#include "cpu_matrix_topology.h"
 #include "knhv_cpu_matrix.h"
 
 namespace knhv_tests {
@@ -118,12 +119,77 @@ void CheckSummaryGuards(TestState& state) {
               !knhv::IsCpuMatrixSummaryValid(&summary));
 }
 
+std::vector<std::uint8_t> GroupRecord(
+    std::initializer_list<PROCESSOR_GROUP_INFO> groups) {
+    using knhv::preflight::kGroupInfoOffset;
+    std::vector<std::uint8_t> bytes(
+        kGroupInfoOffset + groups.size() * sizeof(PROCESSOR_GROUP_INFO));
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX header{};
+    header.Relationship = RelationGroup;
+    header.Size = static_cast<DWORD>(bytes.size());
+    header.Group.MaximumGroupCount = static_cast<WORD>(groups.size());
+    header.Group.ActiveGroupCount = header.Group.MaximumGroupCount;
+    std::memcpy(bytes.data(), &header, kGroupInfoOffset);
+    std::memcpy(bytes.data() + kGroupInfoOffset, groups.begin(),
+                groups.size() * sizeof(PROCESSOR_GROUP_INFO));
+    return bytes;
+}
+
+void CheckActiveProcessorTopology(TestState& state) {
+    using knhv::preflight::DecodeActiveProcessorTopology;
+    using knhv::preflight::LogicalProcessor;
+    PROCESSOR_GROUP_INFO first{};
+    first.MaximumProcessorCount = 64;
+    first.ActiveProcessorCount = 2;
+    first.ActiveProcessorMask = (1ULL << 63) | (1ULL << 1);
+    PROCESSOR_GROUP_INFO second{};
+    second.MaximumProcessorCount = 64;
+    second.ActiveProcessorCount = 1;
+    second.ActiveProcessorMask = 1ULL << 11;
+    const auto record = GroupRecord({first, second});
+    const std::vector<LogicalProcessor> expected = {{0, 1, 0}, {0, 63, 1}, {1, 11, 2}};
+    std::vector<LogicalProcessor> processors;
+    Check(state, "active topology decodes sparse multi-group masks including bit 63",
+          DecodeActiveProcessorTopology(record.data(), record.size(), 2, processors) &&
+              processors == expected);
+
+    second.ActiveProcessorMask = 1ULL << 12;
+    const auto changed = GroupRecord({first, second});
+    std::vector<LogicalProcessor> confirmed;
+    Check(state, "active masks distinguish a processor replacement at the same count",
+          DecodeActiveProcessorTopology(changed.data(), changed.size(), 2, confirmed) &&
+              confirmed.size() == processors.size() && confirmed != processors);
+
+    auto missing_group = record;
+    missing_group.resize(missing_group.size() - sizeof(PROCESSOR_GROUP_INFO));
+    const auto returned_size = static_cast<DWORD>(missing_group.size());
+    std::memcpy(missing_group.data() +
+                    offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Size),
+                &returned_size, sizeof(returned_size));
+    Check(state, "active topology rejects a missing group even with matching record size",
+          !DecodeActiveProcessorTopology(
+              missing_group.data(), missing_group.size(), 2, processors) &&
+              processors == expected);
+
+    second.ActiveProcessorCount = 2;
+    const auto bad_count = GroupRecord({first, second});
+    Check(state, "active topology rejects a count that contradicts its mask",
+          !DecodeActiveProcessorTopology(bad_count.data(), bad_count.size(), 2, processors) &&
+              processors == expected);
+    Check(state, "active topology rejects truncated headers, size and group mismatches",
+          !DecodeActiveProcessorTopology(record.data(), 4, 2, processors) &&
+              !DecodeActiveProcessorTopology(record.data(), record.size() - 1, 2, processors) &&
+              !DecodeActiveProcessorTopology(record.data(), record.size(), 1, processors) &&
+              processors == expected);
+}
+
 }  // namespace
 
 void RunCpuMatrixModelContract(TestState& state) {
     CheckSampleValidation(state);
     CheckSummaryStates(state);
     CheckSummaryGuards(state);
+    CheckActiveProcessorTopology(state);
 }
 
 }  // namespace knhv_tests

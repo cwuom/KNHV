@@ -968,8 +968,7 @@ void CheckCpuMatrixProbeContract(const fs::path& root, TestState& state) {
     const std::string build_script =
         Source(root, "tools/Build-Driver.ps1", state);
     const std::string readme = Source(root, "README.md", state);
-    const std::string probe =
-        Source(root, "preflight/cpu_matrix_probe.cpp", state);
+    const std::string probe = Source(root, "preflight/cpu_matrix_probe.cpp", state);
     Check(state, "CPU matrix probe has a reproducible executable artifact",
           Contains(cmake, "KNHV_BUILD_CPU_MATRIX") &&
               Contains(cmake, "KNHV_CpuMatrix") &&
@@ -980,8 +979,9 @@ void CheckCpuMatrixProbeContract(const fs::path& root, TestState& state) {
           ContainsInOrder(probe, {"GetCurrentProcessorNumberEx", "SetThreadGroupAffinity",
               "__cpuidex", "GetThreadGroupAffinity", "knhv-cpu-matrix-1", "affinity_restored"}) &&
           ContainsInOrder(probe, {"GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)",
-              "if (count == 0", "processors.size() != topology.expected_count",
-              "EnumerateProcessors();", "EnumerateProcessors();",
+              "GetLogicalProcessorInformationEx(RelationGroup", "DecodeActiveProcessorTopology",
+              "processors.size() != topology.expected_count", "EnumerateProcessors();",
+              "EnumerateProcessors();", "confirmed.processors != processors",
               "collection.topology_error == ERROR_SUCCESS"}));
     Check(state, "CPU matrix probe never performs privileged bring-up",
           Contains(probe, "read_only") &&
