@@ -374,6 +374,25 @@ bool ExpectVmcsReadback(HANDLE device, knhv::u64& request_id,
     return matches;
 }
 
+bool CheckRunningVmcsMutationsRejected(HANDLE device, knhv::u64& request_id,
+                                       const knhv::HvSessionKey& session,
+                                       ProbeState* state) {
+    auto instruction = MakeInstruction(knhv::VmxOpcode::Vmptrld);
+    instruction.linear_operand = kVmcsOperandLinear;
+    knhv::NestedResult result = {};
+    if (!SendInstruction(device, request_id++, session, instruction, &result) ||
+        !ExpectResult(state, "VMPTRLD rejected while modeled L2 is running", result,
+                      knhv::HvStatus::Busy, knhv::NestedAction::ResumeL1)) {
+        return false;
+    }
+    instruction = MakeInstruction(knhv::VmxOpcode::Vmwrite);
+    instruction.encoding = knhv::kVmcsFieldGuestRip;
+    instruction.source = 0x9000U;
+    return SendInstruction(device, request_id++, session, instruction, &result) &&
+           ExpectResult(state, "VMWRITE rejected while modeled L2 is running", result,
+                        knhv::HvStatus::Busy, knhv::NestedAction::ResumeL1);
+}
+
 bool CheckGuestOperandSequence(HANDLE device, knhv::u64& request_id,
                                 const knhv::HvSessionKey& session,
                                 ProbeState* state) {
@@ -455,6 +474,9 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
                       knhv::NestedAction::EnterL2)) {
         return false;
     }
+    if (!CheckRunningVmcsMutationsRejected(device, *request_id, session, state)) {
+        return false;
+    }
 
     knhv::NestedExitRecord exit_record = {};
     exit_record.version = knhv::kNestedModelVersion;
@@ -473,6 +495,7 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
     const VmcsFieldValue exit_fields[] = {
         {"VMREAD reflected exit reason", knhv::kVmcsFieldExitReason,
          exit_record.reason},
+        {"VMREAD original guest RIP", knhv::kVmcsFieldGuestRip, 0x1000U},
         {"VMREAD reflected exit qualification", knhv::kVmcsFieldExitQualification,
          exit_record.qualification},
         {"VMREAD reflected guest linear address", knhv::kVmcsFieldGuestLinearAddress,

@@ -366,6 +366,42 @@ void CheckRejectedEptExitAddresses(TestState& state) {
               fixture.cpu.l2_running == 0 && fixture.cpu.generation == generation + 1U);
 }
 
+void CheckRunningVmcsKeepsItsExitTarget(TestState& state) {
+    using knhv::HvStatus;
+    using knhv::NestedAction;
+    using knhv::VmxOpcode;
+    NestedFixture fixture;
+    const bool running = fixture.Start() &&
+        fixture.Point(VmxOpcode::Vmptrld, NestedFixture::kVmcsBOperand).status == HvStatus::Success &&
+        fixture.Point(VmxOpcode::Vmptrld, NestedFixture::kVmcsAOperand).status == HvStatus::Success &&
+        fixture.EntryState() && fixture.Run(VmxOpcode::Vmlaunch).action == NestedAction::EnterL2;
+    const auto generation = fixture.cpu.generation;
+
+    const auto switch_vmcs = fixture.Point(VmxOpcode::Vmptrld, NestedFixture::kVmcsBOperand);
+    Check(state, "running L2 cannot be redirected to a different VMCS12",
+          running && switch_vmcs.status == HvStatus::Busy &&
+              fixture.cpu.current_vmcs_gpa == NestedFixture::kVmcsA &&
+              fixture.cpu.generation == generation && fixture.cpu.l2_running != 0);
+    const auto write = fixture.WriteField(knhv::kVmcsFieldGuestRip, 0x9000);
+    Check(state, "L1 cannot modify the current VMCS12 during modeled L2 execution",
+          running && write.status == HvStatus::Busy &&
+              fixture.ReadField(knhv::kVmcsFieldGuestRip).value == 0x1000 &&
+              fixture.cpu.generation == generation);
+    Check(state, "the L2 exit reaches the VMCS12 used by the entry",
+          running && fixture.Exit() &&
+              fixture.cpu.current_vmcs_gpa == NestedFixture::kVmcsA &&
+              fixture.ReadField(knhv::kVmcsFieldExitReason).value ==
+                  static_cast<knhv::u32>(knhv::ExitReason::Cpuid) &&
+              fixture.cpu.l2_running == 0 && fixture.cpu.generation == generation + 1U);
+    Check(state, "reflection leaves the alternate VMCS12 untouched",
+          fixture.Point(VmxOpcode::Vmptrld, NestedFixture::kVmcsBOperand).status == HvStatus::Success &&
+              fixture.ReadField(knhv::kVmcsFieldExitReason).value == 0 &&
+              fixture.ReadField(knhv::kVmcsFieldGuestRip).value == 0);
+    Check(state, "VMWRITE remains available in L1 after reflection",
+          fixture.WriteField(knhv::kVmcsFieldGuestRip, 0xA000).status == HvStatus::Success &&
+              fixture.ReadField(knhv::kVmcsFieldGuestRip).value == 0xA000);
+}
+
 }  // namespace
 
 void RunVmxArchSemanticsContract(TestState& state) {
@@ -384,6 +420,7 @@ void RunVmxArchSemanticsContract(TestState& state) {
     CheckFailedResumePreservesExitState(state);
     CheckEptExitAddresses(state);
     CheckRejectedEptExitAddresses(state);
+    CheckRunningVmcsKeepsItsExitTarget(state);
 }
 
 }  // namespace knhv_tests

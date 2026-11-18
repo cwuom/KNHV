@@ -334,6 +334,11 @@ NestedResult EmulateVmclear(NestedVcpu* vcpu,
 NestedResult EmulateVmptrld(NestedVcpu* vcpu,
                             const VmxInstruction& instruction) {
     const u32 length = InstructionLength(instruction);
+    if (vcpu->l2_running != 0) {
+        return nested_internal::MakeResult(HvStatus::Busy,
+                                           NestedAction::ResumeL1, 0U, length,
+                                           0, 0);
+    }
     u64 region_gpa = 0;
     const auto region_status = nested_internal::CheckVmxRegion(
         vcpu, instruction.linear_operand, &region_gpa, true);
@@ -404,6 +409,11 @@ NestedResult EmulateVmread(NestedVcpu* vcpu,
 NestedResult EmulateVmwrite(NestedVcpu* vcpu,
                             const VmxInstruction& instruction) {
     const u32 length = InstructionLength(instruction);
+    if (vcpu->l2_running != 0) {
+        return nested_internal::MakeResult(HvStatus::Busy,
+                                           NestedAction::ResumeL1, 0U, length,
+                                           0, 0);
+    }
     if (nested_internal::CurrentVmcs(vcpu) == nullptr) {
         return nested_internal::MakeVmfail(
             vcpu, HvStatus::VmfailInvalid, kErrorVmwriteNoCurrent, length);
