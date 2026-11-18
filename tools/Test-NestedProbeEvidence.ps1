@@ -7,7 +7,8 @@ param(
     [switch]$RequirePagingSelftests,
     [switch]$RequireResidentSelftests,
     [switch]$RequireVmxCapabilityObservation,
-    [switch]$RequireResidentSessionLifecycle
+    [switch]$RequireResidentSessionLifecycle,
+    [switch]$RequireVmcsPagePreparation
 )
 
 Set-StrictMode -Version Latest
@@ -270,8 +271,7 @@ function Read-KdSessionRecords([string[]]$Lines, [string]$Name, [string]$Fields)
     return $records
 }
 
-function Read-ResidentSessionLifecycle([hashtable]$Logs, [string[]]$KdLines) {
-    $sessions = Read-ProbeSessionKeys $Logs
+function Read-ResidentSessionLifecycle([hashtable]$Sessions, [string[]]$KdLines) {
     $prepared = Read-KdSessionRecords $KdLines 'probe session backing' 'prepared=([01])'
     $releases = Read-KdSessionRecords $KdLines 'probe session release' 'source=([1-4])[ \t]+released=([01])'
     $summary = Read-KdSelftestRecord $KdLines 'probe session release summary' 'records=(0|[1-9][0-9]?)[ \t]+overflow=([01])'
@@ -308,6 +308,45 @@ function Read-ResidentSessionLifecycle([hashtable]$Logs, [string[]]$KdLines) {
     return $result
 }
 
+function Read-VmcsPageResult([string]$Status, [string]$Revision) {
+    $statusHex = $Status.ToUpperInvariant()
+    $revisionValue = [Convert]::ToUInt32($Revision, 16)
+    $knownStatus = @('00000000', 'C000003E', 'C000009A', 'C00000BB', 'C0000184')
+    if ($statusHex -cnotin $knownStatus -or $revisionValue -gt 0x7FFFFFFF -or
+        (($statusHex -ceq '00000000') -ne ($revisionValue -ne 0))) {
+        throw "inconsistent VMCS page result (status=0x$Status revision=0x$Revision)"
+    }
+    return [ordered]@{ status = "0x$statusHex"; revision = ('0x{0:X8}' -f $revisionValue) }
+}
+
+function Read-VmcsPagePreparation([hashtable]$Sessions, [string[]]$KdLines) {
+    $fields = 'status=0x([0-9a-fA-F]{8})[ \t]+revision=0x([0-9a-fA-F]{8})'
+    $startup = Read-KdSelftestRecord $KdLines 'probe VMCS page prepared' $fields
+    $recorded = Read-KdSessionRecords $KdLines 'probe session VMCS page' $fields
+    if ($recorded.Count -ne $Sessions.Count) { throw 'incomplete VMCS page session records' }
+    $results = [ordered]@{ startup = Read-VmcsPageResult $startup.Groups[1].Value $startup.Groups[2].Value }
+    foreach ($key in @($Sessions.Keys | Sort-Object)) {
+        if (!$recorded.ContainsKey($key)) { throw "missing VMCS page session identity: $key" }
+        $match = $recorded[$key]
+        $results[$key] = Read-VmcsPageResult $match.Groups[3].Value $match.Groups[4].Value
+    }
+    $report = [ordered]@{ startup = $results.startup; sessions = [ordered]@{};
+        prepared_sessions = 0; failures = @(); unavailable = @() }
+    foreach ($key in $results.Keys) {
+        $result = $results[$key]
+        if ($key -cne 'startup') {
+            $report.sessions[$key] = $result
+            if ($result.status -ceq '0x00000000') { ++$report.prepared_sessions }
+        }
+        if ($result.status -ceq '0xC00000BB') {
+            $report.unavailable += "VMCS page preparation unavailable for $key"
+        } elseif ($result.status -cne '0x00000000') {
+            $report.failures += "VMCS page preparation failed for $key ($($result.status))"
+        }
+    }
+    return $report
+}
+
 $report = [ordered]@{
     schema = 'knhv-isolated-probe-evidence-1'
     scope = 'isolated-software-contract'
@@ -316,8 +355,8 @@ $report = [ordered]@{
     capture_sha256 = $null
     log_sha256 = [ordered]@{}
 }
-$needsResident = $RequireResidentSelftests -or $RequireVmxCapabilityObservation -or
-    $RequireResidentSessionLifecycle
+$needsSessionLifecycle = $RequireResidentSessionLifecycle -or $RequireVmcsPagePreparation
+$needsResident = $RequireResidentSelftests -or $RequireVmxCapabilityObservation -or $needsSessionLifecycle
 $needsWinDbg = $RequirePagingSelftests -or $needsResident
 if ($needsResident) {
     $report.scope = 'isolated-software-contract-with-resident-selftests'
@@ -329,9 +368,13 @@ if ($RequireVmxCapabilityObservation) {
     $report.scope = 'isolated-software-contract-with-vmx-capability-observation'
     $report.vmx_capability_observation = $null
 }
-if ($RequireResidentSessionLifecycle) {
+if ($needsSessionLifecycle) {
     $report.scope = 'isolated-software-contract-with-resident-session-lifecycle'
     $report.resident_session_lifecycle = $null
+}
+if ($RequireVmcsPagePreparation) {
+    $report.scope = 'isolated-software-contract-with-vmcs-page-preparation'
+    $report.vmcs_page_preparation = $null
 }
 try {
     $shaPattern = '\A[0-9a-fA-F]{64}\z'
@@ -442,14 +485,25 @@ try {
             }
             $report.reason = 'capture logs match the isolated probe and resident self-tests'
         }
-        if ($RequireResidentSessionLifecycle) {
-            $lifecycle = Read-ResidentSessionLifecycle $logs $kdLines
+        if ($needsSessionLifecycle) {
+            $sessions = Read-ProbeSessionKeys $logs
+            $lifecycle = Read-ResidentSessionLifecycle $sessions $kdLines
             $report.resident_session_lifecycle = $lifecycle
             if ($lifecycle.failures.Count -ne 0) {
                 $report.verdict = 'fail'
                 throw ($lifecycle.failures -join ', ')
             }
             $report.reason = 'capture matches the R3 sessions, resident preparations and pool releases'
+        }
+        if ($RequireVmcsPagePreparation) {
+            $vmcsPages = Read-VmcsPagePreparation $sessions $kdLines
+            $report.vmcs_page_preparation = $vmcsPages
+            if ($vmcsPages.failures.Count -ne 0) {
+                $report.verdict = 'fail'
+                throw ($vmcsPages.failures -join ', ')
+            }
+            if ($vmcsPages.unavailable.Count -ne 0) { throw ($vmcsPages.unavailable -join ', ') }
+            $report.reason = 'capture matches the prepared startup and session VMCS pages and session releases'
         }
     }
     $report.verdict = 'pass'

@@ -53,6 +53,7 @@ $kdMarkers = @(
 $kdAddress = '[KNHV] probe address observation: cpu=17 width=39 nx=2'
 $kdControl = '[KNHV] probe control observation: cpu=17 generation=1 sample=0x01 timer=1 shift=0 gaps=0x0000'
 $kdPayload = '[KNHV] probe payload prepared: status=0x00000000 bytes=26 slots=2'
+$kdVmcsPage = '[KNHV] probe VMCS page prepared: status=0x00000000 revision=0x0000001A'
 
 function Check([string]$Name, [bool]$Condition) {
     if ($Condition) {
@@ -88,6 +89,15 @@ function Add-ResidentSessionFixture($Fixture) {
             (New-ProbeLog ($markers + 'PASS  closing a file returns all session slots'))
     }
     $Fixture.logs.kd += "[KNHV] probe session release summary: records=18 overflow=0`r`n"
+}
+
+function Add-VmcsPageFixture($Fixture) {
+    $Fixture.logs.kd += "$kdVmcsPage`r`n"
+    foreach ($client in 1..18) {
+        $revision = if ($client -eq 10) { '00000032' } else { '0000001A' }
+        $Fixture.logs.kd += "[KNHV] probe session VMCS page: client=$client generation=9 " +
+            "status=0x00000000 revision=0x$revision`r`n"
+    }
 }
 
 function New-Fixture {
@@ -129,13 +139,16 @@ function New-Fixture {
 
 function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
                      [scriptblock]$Mutate = {}, [switch]$Paging, [switch]$Resident,
-                     [switch]$Vmx, [switch]$SessionLifecycle, [string]$Reason = '') {
+                     [switch]$Vmx, [switch]$SessionLifecycle, [switch]$VmcsPage,
+                     [string]$Reason = '') {
     $fixture = New-Fixture
-    if ($Resident -or $Vmx -or $SessionLifecycle) {
+    $withSessions = $SessionLifecycle -or $VmcsPage
+    if ($Resident -or $Vmx -or $withSessions) {
         $fixture.logs.kd = "$kdAddress`r`n$($fixture.logs.kd)$kdPayload`r`n"
     }
     if ($Vmx) { $fixture.logs.kd += "$kdControl`r`n" }
-    if ($SessionLifecycle) { Add-ResidentSessionFixture $fixture }
+    if ($withSessions) { Add-ResidentSessionFixture $fixture }
+    if ($VmcsPage) { Add-VmcsPageFixture $fixture }
     [void](& $Mutate $fixture)
     ++$script:caseSequence
     $directory = Join-Path $FixtureDirectory "case-$script:caseSequence-$fixtureRun"
@@ -146,7 +159,7 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
         default { [Text.UTF8Encoding]::new($false, $true) }
     }
     $files = $logFiles
-    if ($Paging -or $Resident -or $Vmx -or $SessionLifecycle) {
+    if ($Paging -or $Resident -or $Vmx -or $withSessions) {
         $files = $files + @{ kd = 'windbg.txt' }
     }
     foreach ($role in $files.Keys) {
@@ -183,13 +196,24 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
         if ($Resident) { $arguments.RequireResidentSelftests = $true }
         if ($Vmx) { $arguments.RequireVmxCapabilityObservation = $true }
         if ($SessionLifecycle) { $arguments.RequireResidentSessionLifecycle = $true }
+        if ($VmcsPage) { $arguments.RequireVmcsPagePreparation = $true }
         $output = & $tool @arguments | Out-String
         $code = $LASTEXITCODE
         $report = ConvertFrom-Json -InputObject $output
         $matches = $code -eq $ExitCode -and $report.verdict -ceq $Verdict -and
             (!$Reason -or $report.reason.Contains($Reason))
         if ($matches -and $Verdict -eq 'pass') {
-            if ($SessionLifecycle) {
+            if ($VmcsPage) {
+                $vmcs = $report.vmcs_page_preparation
+                $matches = $report.scope -ceq 'isolated-software-contract-with-vmcs-page-preparation' -and
+                    $report.resident_session_lifecycle.released -eq 18 -and
+                    $vmcs.prepared_sessions -eq 18 -and
+                    $vmcs.startup.revision -ceq '0x0000001A' -and
+                    $vmcs.sessions.'10/9'.revision -ceq '0x00000032'
+                if ($Vmx) {
+                    $matches = $matches -and $report.vmx_capability_observation.sample_status -eq 1
+                }
+            } elseif ($SessionLifecycle) {
                 $matches = $report.scope -ceq 'isolated-software-contract-with-resident-session-lifecycle' -and
                     $report.resident_session_lifecycle.sessions -eq 18 -and
                     $report.resident_session_lifecycle.released -eq 18 -and
@@ -615,6 +639,61 @@ Invoke-Case 'session lifecycle detects a slot carried into driver unload' 'fail'
     $fixture.logs.kd = $fixture.logs.kd.Replace('client=2 generation=9 source=2 released=1',
                                                'client=2 generation=9 source=3 released=1')
 } -SessionLifecycle -Reason 'release path'
+
+Invoke-Case 'VMCS page evidence accepts distinct startup and session revisions' 'pass' 0 -VmcsPage
+Invoke-Case 'VMCS page evidence accepts the accompanying hardware prerequisites' 'pass' 0 -VmcsPage -Vmx
+Invoke-Case 'VMCS page evidence blocks older logs without startup preparation' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdVmcsPage, '')
+} -VmcsPage -Reason 'probe VMCS page prepared'
+Invoke-Case 'VMCS page evidence blocks repeated startup preparation' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd += "$kdVmcsPage`r`n"
+} -VmcsPage -Reason 'probe VMCS page prepared'
+Invoke-Case 'VMCS page evidence blocks missing session preparation' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace(
+        '[KNHV] probe session VMCS page: client=2 generation=9 status=0x00000000 revision=0x0000001A', '')
+} -VmcsPage -Reason 'incomplete VMCS page session'
+Invoke-Case 'VMCS page evidence blocks repeated session identities' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('VMCS page: client=2 generation=9', 'VMCS page: client=1 generation=9')
+} -VmcsPage -Reason 'duplicate'
+Invoke-Case 'VMCS page evidence blocks a session record from another generation' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('VMCS page: client=2 generation=9', 'VMCS page: client=2 generation=10')
+} -VmcsPage -Reason 'VMCS page session identity'
+Invoke-Case 'VMCS page evidence blocks success with a zero revision' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdVmcsPage, $kdVmcsPage.Replace('0000001A', '00000000'))
+} -VmcsPage -Reason 'inconsistent VMCS page'
+Invoke-Case 'VMCS page evidence blocks success with the shadow bit set' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('revision=0x00000032', 'revision=0x80000032')
+} -VmcsPage -Reason 'inconsistent VMCS page'
+Invoke-Case 'VMCS page evidence rejects failure paired with a revision' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('status=0x00000000 revision=0x00000032',
+                                               'status=0xC000003E revision=0x00000032')
+} -VmcsPage -Reason 'inconsistent VMCS page'
+Invoke-Case 'VMCS page evidence preserves a recorded page preparation failure' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('status=0x00000000 revision=0x00000032',
+                                               'status=0xC000003E revision=0x00000000')
+} -VmcsPage -Reason 'C000003E'
+Invoke-Case 'VMCS page evidence blocks an unavailable page preparation' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('status=0x00000000 revision=0x00000032',
+                                               'status=0xC00000BB revision=0x00000000')
+} -VmcsPage -Reason 'unavailable'
+Invoke-Case 'VMCS page evidence preserves resident preparation failure before VMCS logging' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('backing: client=1 generation=9 prepared=1',
+                                               'backing: client=1 generation=9 prepared=0').
+        Replace("[KNHV] probe session VMCS page: client=1 generation=9 status=0x00000000 revision=0x0000001A`r`n", '').
+        Replace("[KNHV] probe session release: client=1 generation=9 source=1 released=1`r`n", '').
+        Replace('records=18', 'records=17')
+} -VmcsPage -Reason 'session preparation failed'
 
 Write-Host "Probe evidence tests: $($checks.passed) passed, $($checks.failed) failed"
 if ($checks.failed -ne 0) { exit 1 }
