@@ -770,7 +770,7 @@ void CheckTeardownContract(const fs::path& root, TestState& state) {
               "state == TargetWorkExecuting", "ResolveTargetWorkTimeout",
               "ZwWaitForSingleObject(threadHandle, FALSE, &grace)",
               "STATUS_SUCCESS", "CloseCompletedTargetWork(work)",
-              "CanConfirmLateTargetStop(*work, result)",
+              "CanConfirmLateTargetStop(*work, work->Result)",
               "TargetWorkTimeoutDisposition::StopConfirmed",
               "return STATUS_SUCCESS;", "TargetWorkTimeoutDisposition::Drained",
               "return STATUS_IO_TIMEOUT;", "*unresolved = true;"}));

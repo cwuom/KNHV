@@ -183,6 +183,30 @@ void CheckDumpReclamation(const fs::path& root, TestState& state) {
           capture.find("g_VcpuData", firstRead + 1) == std::string::npos);
 }
 
+void CheckTargetWorkerHandleClose(const fs::path& root, TestState& state) {
+    const auto stop = ReadText(root / "src/vmx/vmx_stop.cpp", state);
+    Check(state, "a failed target worker close leaves the handle owned",
+          ContainsInOrder(stop, {"static NTSTATUS CloseCompletedTargetWork",
+              "ZwClose(work->ThreadHandle)", "closeStatus != STATUS_SUCCESS",
+              "return closeStatus;", "work->ThreadHandle = nullptr;",
+              "return STATUS_SUCCESS;"}));
+    Check(state, "an on-time target wait requires closure before returning the worker result",
+          ContainsInOrder(stop, {"NTSTATUS WaitTargetOperation",
+              "if (waitStatus == STATUS_SUCCESS)", "closeStatus = CloseCompletedTargetWork(work);",
+              "if (closeStatus == STATUS_SUCCESS) return work->Result;",
+              "} else if (waitStatus == STATUS_TIMEOUT)"}));
+    Check(state, "late confirmation and reclamation cannot bypass a failed target worker close",
+          ContainsInOrder(stop, {"NTSTATUS WaitTargetOperation", "ResolveTargetWorkTimeout(",
+              "ZwWaitForSingleObject(threadHandle, FALSE, &grace) != STATUS_SUCCESS",
+              "closeStatus = CloseCompletedTargetWork(work);",
+              "return closeStatus == STATUS_SUCCESS;",
+              "CanConfirmLateTargetStop(*work, work->Result)",
+              "*unresolved = true;", "if (closeStatus != STATUS_SUCCESS) return closeStatus;",
+              "return waitStatus == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : waitStatus;"}) &&
+          ContainsInOrder(stop, {"bool HasUnresolvedTargetWork()",
+              "g_HvTargetCpuWork[i].ThreadHandle != nullptr", "return true;"}));
+}
+
 }  // namespace
 
 void RunLaunchRejectionContract(const fs::path& root, TestState& state) {
@@ -201,6 +225,7 @@ void RunLaunchRejectionContract(const fs::path& root, TestState& state) {
     CheckPublication(state);
     CheckRollbackDiagnostics(root, state);
     CheckDumpReclamation(root, state);
+    CheckTargetWorkerHandleClose(root, state);
 }
 
 }  // namespace knhv_tests

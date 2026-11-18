@@ -724,12 +724,19 @@ LARGE_INTEGER RemainingTargetTimeout(u64 deadline) {
     return timeout;
 }
 
-NTSTATUS CloseCompletedTargetWork(TargetCpuWork* work) {
-    const NTSTATUS result = work->Result;
-    HANDLE threadHandle = work->ThreadHandle;
+static NTSTATUS CloseCompletedTargetWork(TargetCpuWork* work) {
+    const NTSTATUS closeStatus = ZwClose(work->ThreadHandle);
+    if (closeStatus != STATUS_SUCCESS) {
+        // retain the handle so teardown can detect incomplete ownership release
+        KNHV_PASSIVE_PRINT(
+            "[KNHV] CPU %u target worker close failed: generation=%ld "
+            "operation=%ld status=0x%08X\n",
+            work->ProcessorIndex, work->Generation, work->Operation,
+            static_cast<ULONG>(closeStatus));
+        return closeStatus;
+    }
     work->ThreadHandle = nullptr;
-    if (threadHandle) ZwClose(threadHandle);
-    return result;
+    return STATUS_SUCCESS;
 }
 
 static bool CanConfirmLateTargetStop(TargetCpuWork& work, NTSTATUS result) {
@@ -755,12 +762,12 @@ NTSTATUS WaitTargetOperation(u32 processorIndex,
     if (!threadHandle) return work->Result;
 
     LARGE_INTEGER timeout = RemainingTargetTimeout(deadline);
-    NTSTATUS waitStatus = ZwWaitForSingleObject(threadHandle, FALSE, &timeout);
+    const NTSTATUS waitStatus = ZwWaitForSingleObject(threadHandle, FALSE, &timeout);
+    NTSTATUS closeStatus = STATUS_SUCCESS;
     if (waitStatus == STATUS_SUCCESS) {
-        return CloseCompletedTargetWork(work);
-    }
-
-    if (waitStatus == STATUS_TIMEOUT) {
+        closeStatus = CloseCompletedTargetWork(work);
+        if (closeStatus == STATUS_SUCCESS) return work->Result;
+    } else if (waitStatus == STATUS_TIMEOUT) {
         bool cancelled =
             InterlockedCompareExchange(&work->State,
                                        TargetWorkCancelled,
@@ -775,7 +782,6 @@ NTSTATUS WaitTargetOperation(u32 processorIndex,
         const LONG state = InterlockedCompareExchange(&work->State, 0, 0);
         const bool stopExecuting = work->Operation == TargetOperationStop &&
                                    state == TargetWorkExecuting;
-        NTSTATUS result = STATUS_PENDING;
         const auto disposition = knhv::ResolveTargetWorkTimeout(
             {cancelled, IsTargetWorkTerminal(state), stopExecuting},
             [&] {
@@ -784,10 +790,10 @@ NTSTATUS WaitTargetOperation(u32 processorIndex,
                 if (ZwWaitForSingleObject(threadHandle, FALSE, &grace) != STATUS_SUCCESS) {
                     return false;
                 }
-                result = CloseCompletedTargetWork(work);
-                return true;
+                closeStatus = CloseCompletedTargetWork(work);
+                return closeStatus == STATUS_SUCCESS;
             },
-            [&] { return CanConfirmLateTargetStop(*work, result); });
+            [&] { return CanConfirmLateTargetStop(*work, work->Result); });
         if (disposition == knhv::TargetWorkTimeoutDisposition::StopConfirmed) {
             KNHV_PASSIVE_PRINT(
                 "[KNHV] CPU %u late stop confirmed: generation=%ld executing_on_timeout=%u\n",
@@ -799,8 +805,9 @@ NTSTATUS WaitTargetOperation(u32 processorIndex,
         }
     }
 
-    InterlockedExchange(&work->TimedOut, 1);
+    if (waitStatus != STATUS_SUCCESS) InterlockedExchange(&work->TimedOut, 1);
     *unresolved = true;
+    if (closeStatus != STATUS_SUCCESS) return closeStatus;
     return waitStatus == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : waitStatus;
 }
 
@@ -944,8 +951,7 @@ void ReleaseCoordinatorAffinity(GROUP_AFFINITY* previousAffinity,
 bool HasUnresolvedTargetWork() {
     if (!g_HvTargetCpuWork && !g_HvTargetLaunchDpcWork) return false;
     for (u32 i = 0; i < g_ProcessorCount; ++i) {
-        // A timeout is unresolved while either a worker handle or a launch
-        // DPC can still execute against the retained VMX storage.
+        // teardown needs both drained callbacks and confirmed handle release
         if (g_HvTargetCpuWork &&
             g_HvTargetCpuWork[i].ThreadHandle != nullptr) {
             return true;
