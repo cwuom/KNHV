@@ -452,6 +452,24 @@ boot-block bootstrap resamples. Exit codes `0`, `1`, `2`, and `3` indicate
 the analyst verifies the target origin, clock-record contents, and normalized
 values against the archived records.
 
+可用 `-RequireClockEvidence` 将原始运行记录与 QPC 和独立参考区间核对。
+它同时启用 `-RequireRunEvidence`。采样前在冻结计划中写入
+`clock_policy.reference_id` 和 `clock_policy.maximum_error_ppm`，分别为
+独立参考时钟标识和整数误差上限。计划哈希覆盖这两项。
+
+| 文件 | 新增或要求的字段 |
+| --- | --- |
+| 原始运行记录 | `qpc_frequency_hz`、`qpc_start`、`qpc_end` |
+| `clock_file` 指向的 UTF-8 JSON | `schema=knhv-nested-performance-clock-1`、`boot_id`、`environment_sha256`、`reference_id`、`qpc_frequency_hz`、`qpc_start`、`qpc_end`、`reference_start_ns`、`reference_end_ns` |
+
+时钟记录中的两组端点描述同一次校验区间，QPC 单位为刻度，参考时钟
+单位为纳秒。各计数为非负整数，频率为正整数。同一启动的 QPC 频率须
+一致，运行端点须在已配对的校验区间内。脚本以十进制计算两边的时长，
+按独立参考时长计算误差，并允许误差正好等于冻结上限。
+该模式把结果标记为 `statistical-analysis-with-run-and-clock-records`。
+独立参考的实际来源、工作负载配置及目标机运行条件仍需从实机采集确认。
+[Microsoft QPC 文档](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps)
+
 `KNHV_Preflight.exe` is the read-only gate for a future Native L0 target. It
 reports CPUID, topology, firmware-table, Secure Boot, DeviceGuard, WHP, service,
 and provider observations in `knhv-preflight-1` JSON. Unknown privileged state

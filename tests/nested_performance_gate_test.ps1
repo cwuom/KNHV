@@ -88,7 +88,7 @@ function New-Observations([int]$Pairs, [double]$B0, [double]$B1, [double]$N1) {
 }
 
 function Invoke-Case($FrozenPlan, $Observations, [string]$PlanHashOverride = '',
-                     [switch]$RequireRunEvidence) {
+                     [switch]$RequireRunEvidence, [switch]$RequireClockEvidence) {
     $FrozenPlan | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $planPath -Encoding UTF8
     $planHash = if ($PlanHashOverride) { $PlanHashOverride } else {
         (Get-FileHash -LiteralPath $planPath -Algorithm SHA256).Hash
@@ -98,9 +98,15 @@ function Invoke-Case($FrozenPlan, $Observations, [string]$PlanHashOverride = '',
         plan_sha256 = $planHash
         observations = @($Observations)
     } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $samplesPath -Encoding UTF8
-    $out = & $tool -Plan $planPath -Samples $samplesPath -RequireRunEvidence:$RequireRunEvidence | Out-String
-    $code = $LASTEXITCODE
-    return @{ report = (ConvertFrom-Json -InputObject $out); code = $code }
+    $arguments = @{ Plan = $planPath; Samples = $samplesPath; RequireRunEvidence = $RequireRunEvidence }
+    if ($RequireClockEvidence) { $arguments.RequireClockEvidence = $true }
+    try {
+        $out = & $tool @arguments | Out-String
+        $code = $LASTEXITCODE
+        return @{ report = (ConvertFrom-Json -InputObject $out); code = $code }
+    } catch {
+        return @{ report = @{ verdict = 'tool-error'; reason = $_.Exception.Message }; code = -1 }
+    }
 }
 
 function Write-RunEvidence($Rows, $FrozenPlan, [scriptblock]$Change = {}) {
@@ -126,6 +132,48 @@ function Write-RunEvidence($Rows, $FrozenPlan, [scriptblock]$Change = {}) {
             $entry.raw_sha256 = $hash
         }
     }
+}
+
+function Write-ClockEvidence($Rows, [scriptblock]$Change, [switch]$PerRun) {
+    foreach ($group in ($Rows | Group-Object { if ($PerRun) { $_.run_id } else { $_.boot_id } })) {
+        $row = $group.Group[0]
+        $record = [ordered]@{
+            schema = 'knhv-nested-performance-clock-1'
+            boot_id = $row.boot_id
+            environment_sha256 = $platform
+            reference_id = 'control-clock'
+            qpc_frequency_hz = 10000000
+            qpc_start = 10000000
+            qpc_end = 110100000
+            reference_start_ns = 1000000L
+            reference_end_ns = 10001000000L
+        }
+        & $Change $record $row
+        $name = "clock-evidence-$($group.Name).json"
+        $path = Join-Path $FixtureDirectory $name
+        $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $path -Encoding UTF8
+        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        foreach ($entry in $group.Group) {
+            $entry.clock_file = $name
+            $entry.clock_sha256 = $hash
+        }
+    }
+}
+
+function Invoke-ClockCase([scriptblock]$ChangeClock = {}, [scriptblock]$ChangeRun = {},
+                          [switch]$Unstructured, [switch]$ClockPerRun) {
+    $clockPlan = New-Plan
+    $clockPlan.clock_policy = @{ reference_id = 'control-clock'; maximum_error_ppm = 1000 }
+    $clockRows = @(New-Observations 30 100 105 109)
+    Write-RunEvidence $clockRows $clockPlan {
+        param($run)
+        $run.qpc_frequency_hz = 10000000
+        $run.qpc_start = 20000000
+        $run.qpc_end = 80000000
+        & $ChangeRun $run
+    }
+    if (!$Unstructured) { Write-ClockEvidence $clockRows $ChangeClock -PerRun:$ClockPerRun }
+    return Invoke-Case $clockPlan $clockRows -RequireClockEvidence
 }
 
 $report = Invoke-Case (New-Plan) @(New-Observations 30 100 105 110)
@@ -359,6 +407,76 @@ $records[2].clock_sha256 = 'D' * 64
 $report = Invoke-Case $plan $records -RequireRunEvidence
 Check 'a failed raw record with unverified clock identity cannot attest a candidate failure' (
     $report.code -eq 2 -and $report.report.functional_failures.Count -eq 0)
+
+$report = Invoke-ClockCase
+Check 'clock-backed comparisons accept a calibrated interval on the frozen error limit' (
+    $report.code -eq 0 -and $report.report.verdict -eq 'pass' -and
+    $report.report.scope -eq 'statistical-analysis-with-run-and-clock-records' -and
+    $report.report.clock_policy.maximum_error_ppm -eq 1000)
+
+$report = Invoke-ClockCase -Unstructured
+Check 'clock-backed comparison rejects unstructured clock data despite matching digests' (
+    $report.code -eq 2 -and $report.report.verdict -eq 'blocked' -and $report.report.reason -like '*clock*')
+
+$report = Invoke-ClockCase -ChangeClock {
+    param($clock)
+    if ($clock.boot_id -eq 'boot-N1-0') { $clock.reference_end_ns = 500000 }
+}
+Check 'a reference counter that moves backward blocks the comparison' (
+    $report.code -eq 2 -and $report.report.reason -like '*monotonic*')
+
+$report = Invoke-ClockCase -ChangeClock {
+    param($clock)
+    if ($clock.boot_id -eq 'boot-N1-0') { ++$clock.qpc_end }
+}
+Check 'one tick outside the frozen clock error limit blocks the comparison' (
+    $report.code -eq 2 -and $report.report.reason -like '*clock error*')
+
+$report = Invoke-ClockCase -ChangeClock {
+    param($clock)
+    if ($clock.boot_id -eq 'boot-N1-0') { $clock.boot_id = 'boot-B1-0' }
+}
+Check 'a clock result for another boot does not attest the candidate' (
+    $report.code -eq 2 -and $report.report.reason -like '*clock*identity*')
+
+$report = Invoke-ClockCase -ChangeRun {
+    param($run)
+    if ($run.run_id -eq 'run-N1-1') { $run.qpc_end = 120000000 }
+}
+Check 'a measurement outside its clock evidence window blocks the comparison' (
+    $report.code -eq 2 -and $report.report.reason -like '*run*clock window*')
+
+$report = Invoke-ClockCase -ChangeRun {
+    param($run)
+    if ($run.run_id -eq 'run-N1-1') { $run.qpc_frequency_hz = 20000000 }
+}
+Check 'a measurement using a different QPC frequency cannot pass' (
+    $report.code -eq 2 -and $report.report.reason -like '*QPC frequency*')
+
+$report = Invoke-Case (New-Plan) @(New-Observations 30 100 105 109) -RequireClockEvidence
+Check 'clock verification requires a frozen clock policy' (
+    $report.code -eq 2 -and $report.report.reason -like '*frozen clock policy*')
+
+$report = Invoke-ClockCase -ClockPerRun -ChangeClock {
+    param($clock, $row)
+    if ($row.run_id -eq 'run-N1-1') {
+        $clock.qpc_frequency_hz = 20000000
+        $clock.qpc_end = 210200000
+    }
+} -ChangeRun {
+    param($run)
+    if ($run.run_id -eq 'run-N1-1') { $run.qpc_frequency_hz = 20000000 }
+}
+Check 'separately calibrated intervals cannot disagree on the frequency of one boot' (
+    $report.code -eq 2 -and $report.report.reason -like '*frequency differs within one boot*')
+
+$report = Invoke-ClockCase -ChangeRun {
+    param($run)
+    if ($run.run_id -eq 'run-N1-1') { $run.status = 'fail' }
+}
+Check 'a failure in a clock-bound raw record remains attributable to the candidate' (
+    $report.code -eq 1 -and $report.report.verdict -eq 'fail' -and
+    @($report.report.functional_failures).Count -eq 1)
 
 Write-Host "Performance gate tests: $($checks.passed) passed, $($checks.failed) failed"
 if ($checks.failed -ne 0) { exit 1 }

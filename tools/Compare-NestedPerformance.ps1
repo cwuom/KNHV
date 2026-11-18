@@ -2,11 +2,13 @@
 param(
     [Parameter(Mandatory)][string]$Plan,
     [Parameter(Mandatory)][string]$Samples,
-    [switch]$RequireRunEvidence
+    [switch]$RequireRunEvidence,
+    [switch]$RequireClockEvidence
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$needsRunEvidence = $RequireRunEvidence -or $RequireClockEvidence
 
 function Test-Sha256($Value) {
     return $Value -is [string] -and $Value -match '\A[0-9a-f]{64}\z'
@@ -36,15 +38,15 @@ function Get-RegularArtifact([string]$Path) {
     return $file
 }
 
-function Read-JsonArtifact([string]$Path, [switch]$RunRecord) {
-    $file = if ($RunRecord) { Get-RegularArtifact $Path } else { Get-Item -LiteralPath $Path }
+function Read-JsonArtifact([string]$Path, [string]$RecordKind = '') {
+    $file = if ($RecordKind) { Get-RegularArtifact $Path } else { Get-Item -LiteralPath $Path }
     $bytes = [IO.File]::ReadAllBytes($file.FullName)
     $sha256 = [Security.Cryptography.SHA256]::Create()
     try { $hash = [BitConverter]::ToString($sha256.ComputeHash($bytes)).Replace('-', '') }
     finally { $sha256.Dispose() }
     $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)
-    if ($RunRecord -and !$text.TrimStart().StartsWith('{')) {
-        throw "raw run record must be a JSON object: $($file.Name)"
+    if ($RecordKind -and !$text.TrimStart().StartsWith('{')) {
+        throw "$RecordKind record must be a JSON object: $($file.Name)"
     }
     return @{ hash = $hash; data = (ConvertFrom-Json -InputObject $text)
               directory = $file.DirectoryName }
@@ -103,15 +105,17 @@ function Confirm-Artifact([string]$Directory, $Name, $Hash, [hashtable]$Cache) {
     if ($Cache[$Name] -ne $Hash) { throw "artifact digest mismatch: $Name" }
 }
 
-function Read-RunEvidence($Row, $Definition, [string]$Directory, [hashtable]$Cache) {
-    $name = $Row.raw_file
-    if (!(Test-Id $name) -or !(Test-Sha256 $Row.raw_sha256)) { throw 'invalid raw run artifact identity' }
-    if (!$Cache.ContainsKey($name)) {
-        $Cache[$name] = Read-JsonArtifact (Join-Path $Directory $name) -RunRecord
+function Read-HashedRecord([string]$Directory, $Name, $Digest, [hashtable]$Cache, [string]$Kind) {
+    if (!(Test-Id $Name) -or !(Test-Sha256 $Digest)) { throw "invalid $Kind artifact identity" }
+    if (!$Cache.ContainsKey($Name)) {
+        $Cache[$Name] = Read-JsonArtifact (Join-Path $Directory $Name) -RecordKind $Kind
     }
-    $artifact = $Cache[$name]
-    if ($artifact.hash -ne $Row.raw_sha256) { throw "artifact digest mismatch: $name" }
-    $run = $artifact.data
+    if ($Cache[$Name].hash -ne $Digest) { throw "artifact digest mismatch: $Name" }
+    return $Cache[$Name].data
+}
+
+function Read-RunEvidence($Row, $Definition, [string]$Directory, [hashtable]$Cache) {
+    $run = Read-HashedRecord $Directory $Row.raw_file $Row.raw_sha256 $Cache 'raw run'
     if ($run.schema -isnot [string] -or $run.schema -cne 'knhv-nested-performance-run-1' -or
         $run.status -isnot [string] -or @('pass', 'fail') -cnotcontains $run.status -or
         $run.metrics -isnot [array]) {
@@ -147,7 +151,58 @@ function Read-RunEvidence($Row, $Definition, [string]$Directory, [hashtable]$Cac
         if (!(Test-MeasurementValue $metric.value)) { throw "invalid raw measurement: $($Row.run_id)" }
         $value = $metric.value
     }
-    return @{ status = $run.status; value = $value }
+    return @{ status = $run.status; value = $value; record = $run }
+}
+
+function Test-ClockCounter($Value) {
+    return ($Value -is [int] -or $Value -is [long]) -and $Value -ge 0
+}
+
+function Read-ClockPolicy($FrozenPlan) {
+    $field = $FrozenPlan.PSObject.Properties['clock_policy']
+    if ($null -eq $field -or $field.Value -isnot [pscustomobject]) {
+        throw 'missing or invalid frozen clock policy'
+    }
+    $policy = $field.Value
+    if (!(Test-Id $policy.reference_id) -or
+        !(Test-Integer $policy.maximum_error_ppm 0) -or $policy.maximum_error_ppm -gt 1000000) {
+        throw 'invalid frozen clock policy'
+    }
+    return [ordered]@{ reference_id = $policy.reference_id; maximum_error_ppm = $policy.maximum_error_ppm }
+}
+
+function Confirm-RunClock($Row, $Run, $Policy, [string]$Directory, [hashtable]$Cache) {
+    $clock = Read-HashedRecord $Directory $Row.clock_file $Row.clock_sha256 $Cache 'clock evidence'
+    if ($clock.schema -isnot [string] -or $clock.schema -cne 'knhv-nested-performance-clock-1' -or
+        $clock.boot_id -isnot [string] -or $clock.boot_id -cne $Row.boot_id -or
+        $clock.environment_sha256 -isnot [string] -or $clock.environment_sha256 -ine $Row.environment_sha256 -or
+        $clock.reference_id -isnot [string] -or $clock.reference_id -cne $Policy.reference_id) {
+        throw "clock evidence identity mismatch: $($Row.run_id)"
+    }
+    $frequency = $clock.qpc_frequency_hz
+    if (!(Test-ClockCounter $frequency) -or $frequency -eq 0 -or
+        !(Test-ClockCounter $Run.qpc_frequency_hz) -or $Run.qpc_frequency_hz -ne $frequency) {
+        throw "QPC frequency mismatch or invalid frequency: $($Row.run_id)"
+    }
+    foreach ($field in @('qpc_start', 'qpc_end', 'reference_start_ns', 'reference_end_ns')) {
+        if (!(Test-ClockCounter $clock.$field)) { throw "invalid clock counter $field" }
+    }
+    if ($clock.qpc_end -le $clock.qpc_start -or $clock.reference_end_ns -le $clock.reference_start_ns) {
+        throw "clock counters are not strictly monotonic: $($Row.run_id)"
+    }
+    if (!(Test-ClockCounter $Run.qpc_start) -or !(Test-ClockCounter $Run.qpc_end) -or
+        $Run.qpc_start -lt $clock.qpc_start -or $Run.qpc_end -gt $clock.qpc_end -or
+        $Run.qpc_end -le $Run.qpc_start) {
+        throw "run is outside its clock window: $($Row.run_id)"
+    }
+    $qpcElapsedNs = (([decimal]$clock.qpc_end - $clock.qpc_start) * 1000000000) / $frequency
+    $referenceElapsedNs = [decimal]$clock.reference_end_ns - $clock.reference_start_ns
+    # expressing the bound in nanoseconds preserves the inclusive ppm threshold
+    $allowedNs = $referenceElapsedNs * ([decimal]$Policy.maximum_error_ppm / 1000000)
+    if ([Math]::Abs($qpcElapsedNs - $referenceElapsedNs) -gt $allowedNs) {
+        throw "clock error exceeds the frozen limit: $($Row.run_id)"
+    }
+    return $frequency
 }
 
 function Confirm-ArtifactOwnership($Row, [hashtable]$RawRuns, [hashtable]$ClockBoots) {
@@ -213,13 +268,15 @@ function Add-CandidateFailure($Row, $Failures, [hashtable]$Recorded) {
 }
 
 function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
-                          [string]$Directory, $Failures) {
+                          [string]$Directory, $Failures, $ClockPolicy) {
     if ($Observations -isnot [array]) { throw 'observations must be an array' }
     $bootBlocks = @{}
     $pairBlocks = @{}
     $runLocations = @{}
     $artifactHashes = @{}
     $runEvidence = @{}
+    $clockEvidence = @{}
+    $bootFrequencies = @{}
     $evidenceRawDigests = @{}
     $evidenceClockBoots = @{}
     $pendingFailures = [Collections.Generic.List[object]]::new()
@@ -231,14 +288,23 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
     foreach ($row in $Observations) {
         try {
             Confirm-RowIdentity $row $FrozenPlan $Metrics
-            if ($RequireRunEvidence) {
+            if ($needsRunEvidence) {
                 $raw = Read-RunEvidence $row $Metrics[$row.metric].definition $Directory $runEvidence
             } else {
                 Confirm-RowMeasurement $row
                 Confirm-Artifact $Directory $row.raw_file $row.raw_sha256 $artifactHashes
             }
-            Confirm-Artifact $Directory $row.clock_file $row.clock_sha256 $artifactHashes
-            if ($RequireRunEvidence) {
+            if ($RequireClockEvidence) {
+                $frequency = Confirm-RunClock $row $raw.record $ClockPolicy $Directory $clockEvidence
+                if ($bootFrequencies.ContainsKey($row.boot_id) -and $bootFrequencies[$row.boot_id] -ne $frequency) {
+                    $bootFrequencies[$row.boot_id] = $null
+                    throw "QPC frequency differs within one boot: $($row.boot_id)"
+                }
+                $bootFrequencies[$row.boot_id] = $frequency
+            } else {
+                Confirm-Artifact $Directory $row.clock_file $row.clock_sha256 $artifactHashes
+            }
+            if ($needsRunEvidence) {
                 # bind clock claims before validating the summary so row order cannot hide conflicts
                 $evidenceRawDigests[$row.raw_sha256] = $true
                 $clockDigest = $row.clock_sha256
@@ -280,17 +346,18 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
             $runLocations[$row.run_id] = $runLocation
             $rawRuns[$row.raw_sha256] = $row.run_id
             $clockBoots[$row.clock_sha256] = $row.boot_id
-            if (!$RequireRunEvidence -and $row.group -ceq 'N1' -and $row.status -ceq 'fail') {
+            if (!$needsRunEvidence -and $row.group -ceq 'N1' -and $row.status -ceq 'fail') {
                 Add-CandidateFailure $row $Failures $failureKeys
             }
         } catch {
-            if (!$RequireRunEvidence) { throw }
+            if (!$needsRunEvidence) { throw }
             # a bad observation blocks the comparison while other runs can still prove a failure
             if ($null -eq $firstError) { $firstError = $_ }
         }
     }
     foreach ($row in $pendingFailures) {
-        if ($evidenceClockBoots[$row.clock_sha256] -eq $row.boot_id -and
+        if ((!$RequireClockEvidence -or $null -ne $bootFrequencies[$row.boot_id]) -and
+            $evidenceClockBoots[$row.clock_sha256] -eq $row.boot_id -and
             !$evidenceRawDigests.ContainsKey($row.clock_sha256) -and
             !$evidenceClockBoots.ContainsKey($row.raw_sha256)) {
             Add-CandidateFailure $row $Failures $failureKeys
@@ -418,7 +485,12 @@ $report = [ordered]@{
     comparisons = @()
     functional_failures = @()
 }
-if ($RequireRunEvidence) { $report.scope = 'statistical-analysis-with-run-records' }
+if ($RequireClockEvidence) {
+    $report.scope = 'statistical-analysis-with-run-and-clock-records'
+    $report.clock_policy = $null
+} elseif ($RequireRunEvidence) {
+    $report.scope = 'statistical-analysis-with-run-records'
+}
 $failures = [Collections.Generic.List[object]]::new()
 try {
     $planFile = Read-JsonArtifact $Plan
@@ -429,13 +501,18 @@ try {
     $sampleSet = $sampleFile.data
     $metrics = Get-MetricIndex $frozenPlan
     $report.bootstrap_seed = $frozenPlan.bootstrap_seed
+    $clockPolicy = $null
+    if ($RequireClockEvidence) {
+        $clockPolicy = Read-ClockPolicy $frozenPlan
+        $report.clock_policy = $clockPolicy
+    }
     if ($sampleSet.schema -isnot [string] -or
         $sampleSet.schema -cne 'knhv-nested-performance-samples-1' -or
         !(Test-Sha256 $sampleSet.plan_sha256) -or
         $sampleSet.plan_sha256 -ne $report.plan_sha256) {
         throw 'samples do not match the frozen plan digest'
     }
-    Add-Observations $sampleSet.observations $frozenPlan $metrics $sampleFile.directory $failures
+    Add-Observations $sampleSet.observations $frozenPlan $metrics $sampleFile.directory $failures $clockPolicy
     $report.comparisons = @(foreach ($metric in $frozenPlan.metrics) {
         foreach ($reference in @('B0', 'B1')) { Compare-Reference $metrics[$metric.id] $reference $frozenPlan }
     })
