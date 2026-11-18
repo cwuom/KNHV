@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Plan,
-    [Parameter(Mandatory)][string]$Samples
+    [Parameter(Mandatory)][string]$Samples,
+    [switch]$RequireRunEvidence
 )
 
 Set-StrictMode -Version Latest
@@ -21,13 +22,30 @@ function Test-Integer($Value, [int]$Minimum) {
         $Value -ge $Minimum -and $Value -le [int]::MaxValue
 }
 
-function Read-JsonArtifact([string]$Path) {
+function Test-MeasurementValue($Value) {
+    return ($Value -is [int] -or $Value -is [long] -or
+            $Value -is [double] -or $Value -is [decimal]) -and
+        $Value -gt 0 -and ![double]::IsInfinity($Value) -and ![double]::IsNaN($Value)
+}
+
+function Get-RegularArtifact([string]$Path) {
     $file = Get-Item -LiteralPath $Path
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "artifact is not a regular file: $Path"
+    }
+    return $file
+}
+
+function Read-JsonArtifact([string]$Path, [switch]$RunRecord) {
+    $file = if ($RunRecord) { Get-RegularArtifact $Path } else { Get-Item -LiteralPath $Path }
     $bytes = [IO.File]::ReadAllBytes($file.FullName)
     $sha256 = [Security.Cryptography.SHA256]::Create()
     try { $hash = [BitConverter]::ToString($sha256.ComputeHash($bytes)).Replace('-', '') }
     finally { $sha256.Dispose() }
     $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)
+    if ($RunRecord -and !$text.TrimStart().StartsWith('{')) {
+        throw "raw run record must be a JSON object: $($file.Name)"
+    }
     return @{ hash = $hash; data = (ConvertFrom-Json -InputObject $text)
               directory = $file.DirectoryName }
 }
@@ -79,13 +97,57 @@ function Get-MetricIndex($FrozenPlan) {
 function Confirm-Artifact([string]$Directory, $Name, $Hash, [hashtable]$Cache) {
     if (!(Test-Id $Name) -or !(Test-Sha256 $Hash)) { throw 'invalid artifact identity' }
     if (!$Cache.ContainsKey($Name)) {
-        $file = Get-Item -LiteralPath (Join-Path $Directory $Name)
-        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "artifact is not a regular file: $Name"
-        }
+        $file = Get-RegularArtifact (Join-Path $Directory $Name)
         $Cache[$Name] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
     }
     if ($Cache[$Name] -ne $Hash) { throw "artifact digest mismatch: $Name" }
+}
+
+function Read-RunEvidence($Row, $Definition, [string]$Directory, [hashtable]$Cache) {
+    $name = $Row.raw_file
+    if (!(Test-Id $name) -or !(Test-Sha256 $Row.raw_sha256)) { throw 'invalid raw run artifact identity' }
+    if (!$Cache.ContainsKey($name)) {
+        $Cache[$name] = Read-JsonArtifact (Join-Path $Directory $name) -RunRecord
+    }
+    $artifact = $Cache[$name]
+    if ($artifact.hash -ne $Row.raw_sha256) { throw "artifact digest mismatch: $name" }
+    $run = $artifact.data
+    if ($run.schema -isnot [string] -or $run.schema -cne 'knhv-nested-performance-run-1' -or
+        $run.status -isnot [string] -or @('pass', 'fail') -cnotcontains $run.status -or
+        $run.metrics -isnot [array]) {
+        throw "invalid raw run record: $($Row.run_id)"
+    }
+    foreach ($field in @('group', 'pair_id', 'block_id', 'boot_id', 'run_id')) {
+        if ($run.$field -isnot [string] -or $run.$field -cne $Row.$field) {
+            throw "raw run field $field mismatch: $($Row.run_id)"
+        }
+    }
+    foreach ($field in @('environment_sha256', 'candidate_sha256', 'l1_sha256')) {
+        if ($run.$field -isnot [string] -or $run.$field -ine $Row.$field) {
+            throw "raw run field $field mismatch: $($Row.run_id)"
+        }
+    }
+    $metrics = @{}
+    foreach ($measurement in $run.metrics) {
+        if (!(Test-Id $measurement.id) -or $metrics.ContainsKey($measurement.id)) {
+            throw "invalid or duplicate raw measurement identity: $($Row.run_id)"
+        }
+        $metrics[$measurement.id] = $measurement
+    }
+    $metric = $metrics[$Row.metric]
+    if ($null -eq $metric -or $metric.id -cne $Row.metric) {
+        throw "expected one raw measurement for $($Row.metric): $($Row.run_id)"
+    }
+    if ($metric.unit -isnot [string] -or $metric.unit -cne $Definition.unit -or
+        $metric.workload_sha256 -isnot [string] -or $metric.workload_sha256 -ine $Row.workload_sha256) {
+        throw "raw measurement unit or workload mismatch: $($Row.run_id)"
+    }
+    $value = $null
+    if ($run.status -ceq 'pass') {
+        if (!(Test-MeasurementValue $metric.value)) { throw "invalid raw measurement: $($Row.run_id)" }
+        $value = $metric.value
+    }
+    return @{ status = $run.status; value = $value }
 }
 
 function Confirm-ArtifactOwnership($Row, [hashtable]$RawRuns, [hashtable]$ClockBoots) {
@@ -101,8 +163,6 @@ function Confirm-ArtifactOwnership($Row, [hashtable]$RawRuns, [hashtable]$ClockB
     if ($ClockBoots.ContainsKey($clockHash) -and $ClockBoots[$clockHash] -ne $Row.boot_id) {
         throw "clock record digest reused across boots: $($ClockBoots[$clockHash]), $($Row.boot_id)"
     }
-    $RawRuns[$rawHash] = $Row.run_id
-    $ClockBoots[$clockHash] = $Row.boot_id
 }
 
 function Confirm-RowIdentity($Row, $FrozenPlan, [hashtable]$Metrics) {
@@ -110,7 +170,6 @@ function Confirm-RowIdentity($Row, $FrozenPlan, [hashtable]$Metrics) {
         if (!(Test-Id $Row.$key)) { throw "invalid observation field: $key" }
     }
     if (!$Metrics.ContainsKey($Row.metric) -or
-        @('pass', 'fail') -cnotcontains $Row.status -or
         !(Test-Sha256 $Row.environment_sha256) -or
         $Row.environment_sha256 -ne $FrozenPlan.environment_sha256) {
         throw "observation does not match the plan: $($Row.run_id)"
@@ -135,14 +194,22 @@ function Confirm-RowIdentity($Row, $FrozenPlan, [hashtable]$Metrics) {
         $Row.candidate_sha256 -ne $expectedCandidate -or $Row.l1_sha256 -ne $expectedL1) {
         throw "build identity mismatch: $($Row.run_id)"
     }
-    if ($Row.status -ceq 'pass') {
-        $value = $Row.value
-        if (($value -isnot [int] -and $value -isnot [long] -and
-             $value -isnot [double] -and $value -isnot [decimal]) -or
-            $value -le 0 -or [double]::IsInfinity($value) -or [double]::IsNaN($value)) {
-            throw "invalid observation value: $($Row.run_id)"
-        }
+}
+
+function Confirm-RowMeasurement($Row) {
+    if ($Row.status -isnot [string] -or @('pass', 'fail') -cnotcontains $Row.status) {
+        throw "invalid normalized status: $($Row.run_id)"
     }
+    if ($Row.status -ceq 'pass' -and !(Test-MeasurementValue $Row.value)) {
+        throw "invalid observation value: $($Row.run_id)"
+    }
+}
+
+function Add-CandidateFailure($Row, $Failures, [hashtable]$Recorded) {
+    $key = "$($Row.metric)|$($Row.pair_id)|$($Row.run_id)"
+    if ($Recorded.ContainsKey($key)) { return }
+    $Recorded[$key] = $true
+    $Failures.Add([ordered]@{ metric = $Row.metric; pair_id = $Row.pair_id; run_id = $Row.run_id })
 }
 
 function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
@@ -152,36 +219,85 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
     $pairBlocks = @{}
     $runLocations = @{}
     $artifactHashes = @{}
+    $runEvidence = @{}
+    $evidenceRawDigests = @{}
+    $evidenceClockBoots = @{}
+    $pendingFailures = [Collections.Generic.List[object]]::new()
     $rawRuns = @{}
     $clockBoots = @{}
+    $failureKeys = @{}
+    $firstError = $null
+    $clockConflict = $null
     foreach ($row in $Observations) {
-        Confirm-RowIdentity $row $FrozenPlan $Metrics
-        Confirm-Artifact $Directory $row.raw_file $row.raw_sha256 $artifactHashes
-        Confirm-Artifact $Directory $row.clock_file $row.clock_sha256 $artifactHashes
-        Confirm-ArtifactOwnership $row $rawRuns $clockBoots
-        if (($bootBlocks.ContainsKey($row.boot_id) -and $bootBlocks[$row.boot_id] -ne $row.block_id) -or
-            ($pairBlocks.ContainsKey($row.pair_id) -and $pairBlocks[$row.pair_id] -ne $row.block_id)) {
-            throw "boot or pair spans independent blocks: $($row.run_id)"
-        }
-        $bootBlocks[$row.boot_id] = $row.block_id
-        $pairBlocks[$row.pair_id] = $row.block_id
-        $runLocation = @($row.group, $row.pair_id, $row.boot_id,
-                         $row.raw_sha256, $row.clock_sha256) -join '|'
-        if ($runLocations.ContainsKey($row.run_id) -and $runLocations[$row.run_id] -ne $runLocation) {
-            throw "run identity is reused: $($row.run_id)"
-        }
-        $runLocations[$row.run_id] = $runLocation
+        try {
+            Confirm-RowIdentity $row $FrozenPlan $Metrics
+            if ($RequireRunEvidence) {
+                $raw = Read-RunEvidence $row $Metrics[$row.metric].definition $Directory $runEvidence
+            } else {
+                Confirm-RowMeasurement $row
+                Confirm-Artifact $Directory $row.raw_file $row.raw_sha256 $artifactHashes
+            }
+            Confirm-Artifact $Directory $row.clock_file $row.clock_sha256 $artifactHashes
+            if ($RequireRunEvidence) {
+                # bind clock claims before validating the summary so row order cannot hide conflicts
+                $evidenceRawDigests[$row.raw_sha256] = $true
+                $clockDigest = $row.clock_sha256
+                if (!$evidenceClockBoots.ContainsKey($clockDigest)) {
+                    $evidenceClockBoots[$clockDigest] = $row.boot_id
+                } elseif ($evidenceClockBoots[$clockDigest] -ne $row.boot_id) {
+                    $evidenceClockBoots[$clockDigest] = $null
+                    $clockConflict = "clock record digest reused across boots: $clockDigest"
+                }
+                if ($row.group -ceq 'N1' -and $raw.status -ceq 'fail') {
+                    $pendingFailures.Add($row)
+                }
+                Confirm-RowMeasurement $row
+                if ($raw.status -cne $row.status) { throw "raw run status mismatch: $($row.run_id)" }
+                if ($raw.status -ceq 'pass' -and $raw.value -ne $row.value) {
+                    throw "raw measurement differs from the normalized value: $($row.run_id)"
+                }
+            }
+            Confirm-ArtifactOwnership $row $rawRuns $clockBoots
 
-        $pairs = $Metrics[$row.metric].pairs
-        if (!$pairs.ContainsKey($row.pair_id)) { $pairs[$row.pair_id] = @{} }
-        if ($pairs[$row.pair_id].ContainsKey($row.group)) {
-            throw "duplicate observation: $($row.metric) $($row.pair_id) $($row.group)"
-        }
-        $pairs[$row.pair_id][$row.group] = $row
-        if ($row.group -ceq 'N1' -and $row.status -ceq 'fail') {
-            $Failures.Add([ordered]@{ metric = $row.metric; pair_id = $row.pair_id; run_id = $row.run_id })
+            if (($bootBlocks.ContainsKey($row.boot_id) -and $bootBlocks[$row.boot_id] -ne $row.block_id) -or
+                ($pairBlocks.ContainsKey($row.pair_id) -and $pairBlocks[$row.pair_id] -ne $row.block_id)) {
+                throw "boot or pair spans independent blocks: $($row.run_id)"
+            }
+            $runLocation = @($row.group, $row.pair_id, $row.boot_id,
+                             $row.raw_sha256, $row.clock_sha256) -join '|'
+            if ($runLocations.ContainsKey($row.run_id) -and $runLocations[$row.run_id] -ne $runLocation) {
+                throw "run identity is reused: $($row.run_id)"
+            }
+
+            $pairs = $Metrics[$row.metric].pairs
+            if (!$pairs.ContainsKey($row.pair_id)) { $pairs[$row.pair_id] = @{} }
+            if ($pairs[$row.pair_id].ContainsKey($row.group)) {
+                throw "duplicate observation: $($row.metric) $($row.pair_id) $($row.group)"
+            }
+            $pairs[$row.pair_id][$row.group] = $row
+            $bootBlocks[$row.boot_id] = $row.block_id
+            $pairBlocks[$row.pair_id] = $row.block_id
+            $runLocations[$row.run_id] = $runLocation
+            $rawRuns[$row.raw_sha256] = $row.run_id
+            $clockBoots[$row.clock_sha256] = $row.boot_id
+            if (!$RequireRunEvidence -and $row.group -ceq 'N1' -and $row.status -ceq 'fail') {
+                Add-CandidateFailure $row $Failures $failureKeys
+            }
+        } catch {
+            if (!$RequireRunEvidence) { throw }
+            # a bad observation blocks the comparison while other runs can still prove a failure
+            if ($null -eq $firstError) { $firstError = $_ }
         }
     }
+    foreach ($row in $pendingFailures) {
+        if ($evidenceClockBoots[$row.clock_sha256] -eq $row.boot_id -and
+            !$evidenceRawDigests.ContainsKey($row.clock_sha256) -and
+            !$evidenceClockBoots.ContainsKey($row.raw_sha256)) {
+            Add-CandidateFailure $row $Failures $failureKeys
+        }
+    }
+    if ($null -ne $clockConflict) { throw $clockConflict }
+    if ($null -ne $firstError) { throw $firstError }
 }
 
 function Get-Median([decimal[]]$Values) {
@@ -302,6 +418,7 @@ $report = [ordered]@{
     comparisons = @()
     functional_failures = @()
 }
+if ($RequireRunEvidence) { $report.scope = 'statistical-analysis-with-run-records' }
 $failures = [Collections.Generic.List[object]]::new()
 try {
     $planFile = Read-JsonArtifact $Plan

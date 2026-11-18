@@ -330,6 +330,33 @@ associations follow content hashes across filenames. Keep raw-result and
 clock-record content digests distinct. Archive the tool-generated records
 unchanged, including their run or boot identifiers.
 
+Use `-RequireRunEvidence` when the measurement tool writes a UTF-8
+`knhv-nested-performance-run-1` JSON object for each run. Refer to that file
+by `raw_file` and its exact byte digest by `raw_sha256`. Multiple metrics
+from the same run can share this file.
+
+```powershell
+.\tools\Compare-NestedPerformance.ps1 -Plan .\plan.json -Samples .\runs.json `
+    -RequireRunEvidence
+```
+
+| Raw run field | Value |
+| --- | --- |
+| `schema` | `knhv-nested-performance-run-1` |
+| `group`, `pair_id`, `block_id`, `boot_id`, `run_id` | Exact identifiers from the observation |
+| `environment_sha256`, `candidate_sha256`, `l1_sha256` | Matching environment and build identities |
+| `status` | `pass` or `fail` for the whole run |
+| `metrics` | Array with one entry per measured metric, each with `id`, `unit`, `workload_sha256` and a positive numeric `value` for a passing run |
+
+A failed run may omit measurement values. Keep the metric ID, unit, and
+workload identity for every metric reported for that run. The strict mode
+checks measurement values and status against the raw record before comparing
+the groups. A mismatched or invalid record blocks the numerical comparison.
+A bound raw candidate failure remains a `fail` even when other observations
+have invalid evidence. A clock digest claimed by different boot IDs blocks
+the comparison and cannot attest a failure for either boot. The report scope is
+`statistical-analysis-with-run-records`.
+
 The statistical report includes per-comparison one-sided 95% bounds from 10,000
 boot-block bootstrap resamples. Exit codes `0`, `1`, `2`, and `3` indicate
 `pass`, `fail`, `blocked`, and `inconclusive`. To establish release evidence,

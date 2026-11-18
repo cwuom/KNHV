@@ -87,7 +87,8 @@ function New-Observations([int]$Pairs, [double]$B0, [double]$B1, [double]$N1) {
     }
 }
 
-function Invoke-Case($FrozenPlan, $Observations, [string]$PlanHashOverride = '') {
+function Invoke-Case($FrozenPlan, $Observations, [string]$PlanHashOverride = '',
+                     [switch]$RequireRunEvidence) {
     $FrozenPlan | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $planPath -Encoding UTF8
     $planHash = if ($PlanHashOverride) { $PlanHashOverride } else {
         (Get-FileHash -LiteralPath $planPath -Algorithm SHA256).Hash
@@ -97,9 +98,34 @@ function Invoke-Case($FrozenPlan, $Observations, [string]$PlanHashOverride = '')
         plan_sha256 = $planHash
         observations = @($Observations)
     } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $samplesPath -Encoding UTF8
-    $out = & $tool -Plan $planPath -Samples $samplesPath | Out-String
+    $out = & $tool -Plan $planPath -Samples $samplesPath -RequireRunEvidence:$RequireRunEvidence | Out-String
     $code = $LASTEXITCODE
     return @{ report = (ConvertFrom-Json -InputObject $out); code = $code }
+}
+
+function Write-RunEvidence($Rows, $FrozenPlan, [scriptblock]$Change = {}) {
+    foreach ($group in ($Rows | Group-Object { $_.run_id })) {
+        $row = $group.Group[0]
+        $record = [ordered]@{ schema = 'knhv-nested-performance-run-1' }
+        foreach ($field in @('group', 'pair_id', 'block_id', 'boot_id', 'run_id',
+                              'environment_sha256', 'candidate_sha256', 'l1_sha256', 'status')) {
+            $record[$field] = $row[$field]
+        }
+        $record.metrics = @(foreach ($entry in $group.Group) {
+            $definition = $FrozenPlan.metrics | Where-Object { $_.id -ceq $entry.metric }
+            [ordered]@{ id = $entry.metric; unit = $definition.unit
+                        workload_sha256 = $entry.workload_sha256; value = $entry.value }
+        })
+        & $Change $record
+        $name = "run-evidence-$($row.run_id).json"
+        $path = Join-Path $FixtureDirectory $name
+        $record | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $path -Encoding UTF8
+        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        foreach ($entry in $group.Group) {
+            $entry.raw_file = $name
+            $entry.raw_sha256 = $hash
+        }
+    }
 }
 
 $report = Invoke-Case (New-Plan) @(New-Observations 30 100 105 110)
@@ -224,6 +250,115 @@ $report = Invoke-Case $plan $records
 Check 'an upper bound crossing the threshold stays inconclusive' (
     $report.code -eq 3 -and $report.report.comparisons[1].lower_loss -lt 0.10 -and
     $report.report.comparisons[1].upper_loss -gt 0.10)
+
+$plan = New-Plan
+$extra = $plan.metrics[0].Clone()
+$extra.id = 'P01.p95'
+$extra.references = @('B1')
+$plan.metrics += $extra
+$records = @(New-Observations 30 100 105 109)
+$records += @(foreach ($row in $records) {
+    if ($row.group -cne 'B0') {
+        $copy = $row.Clone()
+        $copy.metric = $extra.id
+        $copy
+    }
+})
+Write-RunEvidence $records $plan
+$report = Invoke-Case $plan $records -RequireRunEvidence
+Check 'strict comparison accepts multiple measured metrics in shared raw run records' (
+    $report.code -eq 0 -and $report.report.scope -ceq 'statistical-analysis-with-run-records' -and
+    $report.report.comparisons.Count -eq 4)
+
+Write-RunEvidence $records $plan {
+    param($record)
+    if ($record.run_id -ceq 'run-N1-1') {
+        $record.metrics[0].id = @('P01.duration', 'P01.p95')
+        $record.metrics = @($record.metrics[0])
+    }
+}
+$report = Invoke-Case $plan $records -RequireRunEvidence
+Check 'a raw measurement ID must identify one metric as a string' (
+    $report.code -eq 2 -and $report.report.reason -like '*raw measurement identity*')
+
+$plan = New-Plan
+$records = @(New-Observations 30 100 105 109)
+$report = Invoke-Case $plan $records -RequireRunEvidence
+Check 'strict comparison blocks an unstructured raw result even with a matching hash' (
+    $report.code -eq 2)
+
+Write-RunEvidence $records $plan {
+    param($record)
+    if ($record.run_id -ceq 'run-N1-1') { $record.metrics[0].value = 130 }
+}
+$report = Invoke-Case $plan $records -RequireRunEvidence
+Check 'matching raw file hash cannot make a substituted normalized value admissible' (
+    $report.code -eq 2 -and $report.report.reason -like '*measurement*run-N1-1*')
+
+Write-RunEvidence $records $plan {
+    param($record)
+    if ($record.run_id -ceq 'run-N1-1') { $record.metrics[0].unit = 'us' }
+}
+$report = Invoke-Case $plan $records -RequireRunEvidence
+Check 'strict comparison checks the raw unit against the frozen metric' (
+    $report.code -eq 2 -and $report.report.reason -like '*unit*run-N1-1*')
+
+Write-RunEvidence $records $plan {
+    param($record)
+    if ($record.run_id -ceq 'run-N1-1') { $record.boot_id = 'boot-other' }
+}
+$report = Invoke-Case $plan $records -RequireRunEvidence
+Check 'strict comparison checks raw boot identity against the observation' (
+    $report.code -eq 2 -and $report.report.reason -like '*boot_id*run-N1-1*')
+
+Write-RunEvidence $records $plan {
+    param($record)
+    if ($record.run_id -ceq 'run-N1-1') {
+        $record.status = 'fail'
+        $record.metrics[0].Remove('value')
+    }
+}
+$report = Invoke-Case $plan $records -RequireRunEvidence
+Check 'an observed raw candidate failure survives a normalized pass label' (
+    $report.code -eq 1 -and $report.report.functional_failures.Count -eq 1 -and
+    $report.report.functional_failures[0].run_id -ceq 'run-N1-1')
+
+$records[2].value = $null
+$report = Invoke-Case $plan $records -RequireRunEvidence
+Check 'an invalid normalized value cannot hide a verified raw candidate failure' (
+    $report.code -eq 1 -and $report.report.functional_failures.Count -eq 1)
+$records[2].value = 109
+
+$correctBaselineHash = $records[0].raw_sha256
+$records[0].raw_sha256 = 'D' * 64
+$report = Invoke-Case $plan $records -RequireRunEvidence
+$reverse = @($records | Sort-Object group -Descending)
+$reversedReport = Invoke-Case $plan $reverse -RequireRunEvidence
+Check 'an unrelated invalid baseline cannot hide a verified candidate failure in either order' (
+    $report.code -eq 1 -and $reversedReport.code -eq 1 -and
+    $report.report.functional_failures.Count -eq 1 -and
+    $reversedReport.report.functional_failures.Count -eq 1 -and
+    $report.report.comparisons.Count -eq 0 -and $reversedReport.report.comparisons.Count -eq 0)
+
+$records[0].raw_sha256 = $correctBaselineHash
+$originalBaselineClock = $records[0].clock_file
+$originalBaselineClockHash = $records[0].clock_sha256
+$records[0].clock_file = $records[2].clock_file
+$records[0].clock_sha256 = $records[2].clock_sha256
+$report = Invoke-Case $plan $records -RequireRunEvidence
+$reverse = @($records | Sort-Object group -Descending)
+$reversedReport = Invoke-Case $plan $reverse -RequireRunEvidence
+Check 'a clock digest claimed by different boots cannot attest failure in either order' (
+    $report.code -eq 2 -and $reversedReport.code -eq 2 -and
+    $report.report.functional_failures.Count -eq 0 -and
+    $reversedReport.report.functional_failures.Count -eq 0)
+$records[0].clock_file = $originalBaselineClock
+$records[0].clock_sha256 = $originalBaselineClockHash
+
+$records[2].clock_sha256 = 'D' * 64
+$report = Invoke-Case $plan $records -RequireRunEvidence
+Check 'a failed raw record with unverified clock identity cannot attest a candidate failure' (
+    $report.code -eq 2 -and $report.report.functional_failures.Count -eq 0)
 
 Write-Host "Performance gate tests: $($checks.passed) passed, $($checks.failed) failed"
 if ($checks.failed -ne 0) { exit 1 }
