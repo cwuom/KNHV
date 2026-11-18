@@ -280,6 +280,14 @@ and `2` indicate `pass`, `fail`, and `blocked`. Review the service binary
 path and WinDbg record separately to establish which kernel module loaded.
 The verifier reads the original UTF-8 or UTF-16LE logs without rewriting them.
 
+For a candidate with the three paging self-tests, open a fresh Unicode WinDbg
+log before starting the service. After the final stop, close the log and place
+the original file beside the other artifacts as `windbg.txt`. Add its SHA-256 to
+`capture.log_sha256.kd`, then add `-RequirePagingSelftests` to the command.
+The verifier expects one record each for EPT resident readback, guest paging,
+and the combined walk. All three require status zero and page counts of 4/7,
+4/3, and 4/3, respectively. This scope covers software paging self-tests.
+
 ### 📊 Nested performance comparisons from target data
 
 `Compare-NestedPerformance.ps1` evaluates N1 against the applicable B0 and B1

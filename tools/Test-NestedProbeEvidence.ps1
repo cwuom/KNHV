@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$EvidenceDirectory,
     [Parameter(Mandatory)][string]$ExpectedDriverSha256,
     [Parameter(Mandatory)][string]$ExpectedProbeSha256,
-    [Parameter(Mandatory)][string]$ServiceName
+    [Parameter(Mandatory)][string]$ServiceName,
+    [switch]$RequirePagingSelftests
 )
 
 Set-StrictMode -Version Latest
@@ -108,6 +109,30 @@ function Test-StoppedServiceSucceeded([string]$Text, [string]$Name) {
     return $succeeded
 }
 
+function Get-FailedPagingSelftests([string]$Text) {
+    $lines = $Text -split '\r?\n'
+    $expectedLeaves = [ordered]@{
+        'probe EPT resident readback' = '7'
+        'probe guest paging' = '3'
+        'probe combined walk' = '3'
+    }
+    $prefix = '^[ \t]*(?:[0-9]+:[ \t]*kd>[ \t]*(?:g[ \t]+)?)?\[KNHV\][ \t]+'
+    $fields = ':[ \t]*status=0x([0-9a-fA-F]{8})[ \t]+tables=([0-9]+)[ \t]+leaves=([0-9]+)[ \t]*$'
+    foreach ($stage in $expectedLeaves.Keys) {
+        $marker = $prefix + [regex]::Escape($stage)
+        $candidates = @($lines -cmatch ($marker + '(?=[: \t]|$)'))
+        if ($candidates.Count -ne 1) {
+            throw "expected one WinDbg paging self-test record: $stage"
+        }
+        $match = [regex]::Match($candidates[0], $marker + $fields)
+        if (!$match.Success) { throw "invalid WinDbg paging self-test record: $stage" }
+        if ($match.Groups[1].Value -cne '00000000' -or $match.Groups[2].Value -cne '4' -or
+            $match.Groups[3].Value -cne $expectedLeaves[$stage]) {
+            $stage
+        }
+    }
+}
+
 $report = [ordered]@{
     schema = 'knhv-isolated-probe-evidence-1'
     scope = 'isolated-software-contract'
@@ -115,6 +140,9 @@ $report = [ordered]@{
     reason = ''
     capture_sha256 = $null
     log_sha256 = [ordered]@{}
+}
+if ($RequirePagingSelftests) {
+    $report.scope = 'isolated-software-contract-with-paging-selftests'
 }
 try {
     $shaPattern = '\A[0-9a-fA-F]{64}\z'
@@ -139,6 +167,7 @@ try {
         v2 = 'nested-v2.txt'
         service = 'service-stopped.txt'
     }
+    if ($RequirePagingSelftests) { $files.kd = 'windbg.txt' }
     $logs = @{}
     foreach ($key in $files.Keys) {
         $log = Read-CaptureArtifact $EvidenceDirectory $files[$key]
@@ -172,8 +201,16 @@ try {
         $report.verdict = 'fail'
         throw 'stopped service reported a nonzero exit code'
     }
-    $report.verdict = 'pass'
     $report.reason = 'capture logs match the expected isolated probe contract'
+    if ($RequirePagingSelftests) {
+        $failedSelftests = @(Get-FailedPagingSelftests $logs.kd)
+        if ($failedSelftests.Count -ne 0) {
+            $report.verdict = 'fail'
+            throw "WinDbg paging self-test failed: $($failedSelftests -join ', ')"
+        }
+        $report.reason = 'capture logs match the isolated probe and paging self-tests'
+    }
+    $report.verdict = 'pass'
 } catch {
     $report.reason = $_.Exception.Message
 }

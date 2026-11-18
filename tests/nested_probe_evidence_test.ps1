@@ -45,6 +45,11 @@ $v2Markers = @($capsMarkers + $commonMarkers + @(
     'PASS  VMREAD V2 guest interruptibility'
     'PASS  VMREAD V2 guest pending debug exceptions'
 ))
+$kdMarkers = @(
+    '[KNHV] probe EPT resident readback: status=0x00000000 tables=4 leaves=7'
+    '[KNHV] probe guest paging: status=0x00000000 tables=4 leaves=3'
+    '[KNHV] probe combined walk: status=0x00000000 tables=4 leaves=3'
+)
 
 function Check([string]$Name, [bool]$Condition) {
     if ($Condition) {
@@ -81,6 +86,7 @@ function New-Fixture {
             caps = New-ProbeLog $capsMarkers
             v1 = New-ProbeLog $v1Markers
             v2 = New-ProbeLog $v2Markers
+            kd = ($kdMarkers -join "`r`n") + "`r`n"
             service = (@(
                 "SERVICE_NAME: $serviceName"
                 '        TYPE               : 1  KERNEL_DRIVER'
@@ -99,7 +105,7 @@ function New-Fixture {
 }
 
 function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
-                     [scriptblock]$Mutate = {}) {
+                     [scriptblock]$Mutate = {}, [switch]$Paging) {
     $fixture = New-Fixture
     [void](& $Mutate $fixture)
     ++$script:caseSequence
@@ -110,18 +116,20 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
         'utf8bom' { [Text.UTF8Encoding]::new($true, $true) }
         default { [Text.UTF8Encoding]::new($false, $true) }
     }
-    foreach ($role in $logFiles.Keys) {
+    $files = $logFiles
+    if ($Paging) { $files = $files + @{ kd = 'windbg.txt' } }
+    foreach ($role in $files.Keys) {
         if ($fixture.missing_log -eq $role) {
             $fixture.capture.log_sha256[$role] = 'e' * 64
             continue
         }
-        $path = Join-Path $directory $logFiles[$role]
+        $path = Join-Path $directory $files[$role]
         [IO.File]::WriteAllText($path, $fixture.logs[$role], $encoding)
         $fixture.capture.log_sha256[$role] =
             (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
     }
     if ($fixture.tamper) {
-        $path = Join-Path $directory $logFiles[$fixture.tamper]
+        $path = Join-Path $directory $files[$fixture.tamper]
         [IO.File]::AppendAllText($path, 'changed after capture', $encoding)
     }
     foreach ($role in $fixture.omit) {
@@ -134,12 +142,25 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
                                [Text.UTF8Encoding]::new($false, $true))
     }
     try {
-        $output = & $tool -EvidenceDirectory $directory `
-            -ExpectedDriverSha256 $driverHash -ExpectedProbeSha256 $probeHash `
-            -ServiceName $serviceName | Out-String
+        $arguments = @{
+            EvidenceDirectory = $directory
+            ExpectedDriverSha256 = $driverHash
+            ExpectedProbeSha256 = $probeHash
+            ServiceName = $serviceName
+        }
+        if ($Paging) { $arguments.RequirePagingSelftests = $true }
+        $output = & $tool @arguments | Out-String
         $code = $LASTEXITCODE
         $report = ConvertFrom-Json -InputObject $output
         $matches = $code -eq $ExitCode -and $report.verdict -ceq $Verdict
+        if ($matches -and $Verdict -eq 'pass') {
+            if ($Paging) {
+                $matches = $report.scope -ceq 'isolated-software-contract-with-paging-selftests' -and
+                    $report.log_sha256.kd -ceq $fixture.capture.log_sha256.kd
+            } else {
+                $matches = $report.scope -ceq 'isolated-software-contract'
+            }
+        }
         Check $Name $matches
         if (!$matches) {
             Write-Host "  expected=$Verdict/$ExitCode actual=$($report.verdict)/$code"
@@ -284,6 +305,65 @@ Invoke-Case 'a missing capture manifest blocks evidence' 'blocked' 2 {
     param($fixture)
     $fixture.omit = @('capture')
 }
+
+Invoke-Case 'paging evidence includes the three raw WinDbg markers and their digest' 'pass' 0 -Paging
+Invoke-Case 'Unicode WinDbg evidence accepts a go prompt attached to the first marker' 'pass' 0 {
+    param($fixture)
+    $fixture.encoding = 'utf16le'
+    $fixture.logs.kd = "10: kd> g $($fixture.logs.kd)"
+} -Paging
+Invoke-Case 'missing WinDbg file blocks paging evidence' 'blocked' 2 {
+    param($fixture)
+    $fixture.missing_log = 'kd'
+} -Paging
+Invoke-Case 'missing WinDbg digest blocks paging evidence' 'blocked' 2 {
+    param($fixture)
+    $fixture.omit = @('kd')
+} -Paging
+Invoke-Case 'changed WinDbg bytes block paging evidence' 'blocked' 2 {
+    param($fixture)
+    $fixture.tamper = 'kd'
+} -Paging
+foreach ($marker in $kdMarkers) {
+    $name = ($marker -split ':')[0]
+    Invoke-Case "paging evidence requires the $name marker" 'blocked' 2 {
+        param($fixture)
+        $fixture.logs.kd = ($kdMarkers | Where-Object { $_ -cne $marker }) -join "`r`n"
+    } -Paging
+    Invoke-Case "paging evidence fails on a nonzero $name status" 'fail' 1 {
+        param($fixture)
+        $failedMarker = $marker -replace '0x00000000 tables=4 leaves=[37]', '0xC000003E tables=0 leaves=0'
+        $fixture.logs.kd = $fixture.logs.kd.Replace($marker, $failedMarker)
+    } -Paging
+}
+Invoke-Case 'duplicate successful WinDbg markers block paging evidence' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd += $kdMarkers[2] + "`r`n"
+} -Paging
+Invoke-Case 'a success and a failed WinDbg marker from different runs are ambiguous' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd += ($kdMarkers[2] -replace '0x00000000', '0xC000003E') + "`r`n"
+} -Paging
+Invoke-Case 'a truncated second record cannot be ignored beside a success' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd += "[KNHV] probe combined walk`r`n"
+} -Paging
+Invoke-Case 'an invalid WinDbg status field blocks paging evidence' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('0x00000000', '0x0000000Z')
+} -Paging
+Invoke-Case 'zero status with the wrong table count fails paging evidence' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('tables=4 leaves=7', 'tables=3 leaves=7')
+} -Paging
+Invoke-Case 'zero status with the wrong leaf count fails paging evidence' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('tables=4 leaves=7', 'tables=4 leaves=3')
+} -Paging
+Invoke-Case 'a WinDbg command mentioning a marker cannot replace the driver output' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdMarkers[2], "10: kd> .echo $($kdMarkers[2])")
+} -Paging
 
 Write-Host "Probe evidence tests: $($checks.passed) passed, $($checks.failed) failed"
 if ($checks.failed -ne 0) { exit 1 }
