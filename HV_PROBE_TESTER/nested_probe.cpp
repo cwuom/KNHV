@@ -9,6 +9,7 @@
 #include "guest_operand_probe.h"
 #include "knhv_control_ioctl.h"
 #include "knhv_exit.h"
+#include "knhv_synthetic_exit.h"
 
 namespace {
 
@@ -316,6 +317,33 @@ bool ReflectExit(HANDLE device, knhv::u64 request_id,
     return true;
 }
 
+bool SendSyntheticExitV2(HANDLE device, knhv::u64& request_id,
+                         knhv::HvSyntheticExitV2In& request,
+                         knhv::HvSyntheticExitV2Out& response) {
+    request.version = knhv::kAbiV2Version;
+    request.size = static_cast<knhv::u32>(sizeof(request));
+    request.request_id = request_id++;
+    response = {};
+    DWORD returned = 0;
+    if (DeviceIoControl(device, IOCTL_KNHV_SYNTHETIC_EXIT_V2, &request,
+                        static_cast<DWORD>(sizeof(request)), &response,
+                        static_cast<DWORD>(sizeof(response)), &returned,
+                        nullptr) == FALSE) {
+        PrintWin32Failure("IOCTL_KNHV_SYNTHETIC_EXIT_V2");
+        return false;
+    }
+    if (returned != sizeof(response) || response.version != knhv::kAbiV2Version ||
+        response.size != sizeof(response) ||
+        response.request_id != request.request_id ||
+        response.session.client_id != request.session.client_id ||
+        response.session.generation != request.session.generation ||
+        response.session.reserved != 0 || response.reserved != 0) {
+        std::puts("FAIL  malformed synthetic V2 exit response");
+        return false;
+    }
+    return true;
+}
+
 bool ExpectResult(ProbeState* state, const char* name,
                   const knhv::NestedResult& result,
                   knhv::HvStatus status, knhv::NestedAction action) {
@@ -374,6 +402,68 @@ bool ExpectVmcsReadback(HANDLE device, knhv::u64& request_id,
     return matches;
 }
 
+bool CheckSyntheticEptReflection(HANDLE device, knhv::u64& request_id,
+                                 const knhv::HvSessionKey& session,
+                                 const knhv::NestedExitRecord& exit_record,
+                                 ProbeState* state) {
+    knhv::HvSyntheticExitV2In request = {};
+    request.session = session;
+    request.operation = knhv::SyntheticExitOperation::Query;
+    knhv::HvSyntheticExitV2Out response = {};
+    if (!SendSyntheticExitV2(device, request_id, request, response)) return false;
+    const bool queried =
+        response.status == knhv::NestedExecutionStatus::Success &&
+        response.generation != 0 && response.last_sequence != ~0ULL;
+    Check(state, "query synthetic V2 exit generation", queried);
+    if (!queried) return false;
+
+    const auto generation = response.generation;
+    const auto sequence = response.last_sequence + 1U;
+    request.operation = knhv::SyntheticExitOperation::Reflect;
+    request.sequence = sequence;
+    auto& packet = request.packet;
+    packet.size = static_cast<knhv::u32>(sizeof(packet));
+    packet.version = knhv::kNestedExitPacketVersion;
+    packet.l1_generation = generation;
+    packet.basic_reason = exit_record.reason;
+    packet.instruction_length = exit_record.instruction_length;
+    packet.qualification = exit_record.qualification;
+    packet.guest_linear = exit_record.guest_linear;
+    packet.guest_physical = exit_record.guest_physical;
+    packet.guest_rip = 0x1000U;
+    packet.guest_rsp = 0x2000U;
+    packet.guest_rflags = 2U;
+    packet.flags = knhv::kNestedExitPacketFlagHasGuestLinear |
+                   knhv::kNestedExitPacketFlagHasGuestPhysical |
+                   knhv::kNestedExitPacketFlagHasIdtVectoring;
+    packet.idt_vectoring_info = (1U << 31U) | (1U << 11U) | (3U << 8U) | 13U;
+    packet.idt_vectoring_error_code = 2U;
+    if (!SendSyntheticExitV2(device, request_id, request, response)) return false;
+    const bool reflected =
+        response.status == knhv::NestedExecutionStatus::Success &&
+        response.generation == generation + 1U &&
+        response.last_sequence == sequence;
+    Check(state, "V2 reflection commits EPT metadata", reflected);
+    if (!reflected) return false;
+
+    if (!SendSyntheticExitV2(device, request_id, request, response)) return false;
+    const bool replay_rejected =
+        response.status == knhv::NestedExecutionStatus::StateConflict &&
+        response.generation == generation + 1U &&
+        response.last_sequence == sequence;
+    Check(state, "V2 reflection rejects a repeated sequence", replay_rejected);
+    if (!replay_rejected) return false;
+
+    return ExpectVmcsReadback(device, request_id, session,
+                {"VMREAD V2 IDT vectoring information",
+                 knhv::kVmcsFieldVmExitIdtVectoringInfo,
+                 packet.idt_vectoring_info}, state) &&
+           ExpectVmcsReadback(device, request_id, session,
+                {"VMREAD V2 IDT vectoring error code",
+                 knhv::kVmcsFieldVmExitIdtVectoringErrorCode,
+                 packet.idt_vectoring_error_code}, state);
+}
+
 bool CheckRunningVmcsMutationsRejected(HANDLE device, knhv::u64& request_id,
                                        const knhv::HvSessionKey& session,
                                        ProbeState* state) {
@@ -410,7 +500,8 @@ bool CheckGuestOperandSequence(HANDLE device, knhv::u64& request_id,
 }
 
 bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
-                       const knhv::HvSessionKey& session, ProbeState* state) {
+                       const knhv::HvSessionKey& session, ProbeState* state,
+                       bool exit_v2) {
     if (request_id == nullptr) return false;
     knhv::NestedResult result = {};
     knhv::VmxInstruction instruction = MakeInstruction(knhv::VmxOpcode::Vmxon);
@@ -485,7 +576,12 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
     exit_record.qualification = 1U | (1U << 7U) | (1U << 8U);
     exit_record.guest_linear = 0xA123U;
     exit_record.guest_physical = 0x6123U;
-    if (!ReflectExit(device, (*request_id)++, session, exit_record, &result) ||
+    if (exit_v2) {
+        if (!CheckSyntheticEptReflection(device, *request_id, session,
+                                         exit_record, state)) {
+            return false;
+        }
+    } else if (!ReflectExit(device, (*request_id)++, session, exit_record, &result) ||
         !ExpectResult(state, "reflect modeled EPT violation", result,
                       knhv::HvStatus::Success,
                       knhv::NestedAction::ReflectVmexit)) {
@@ -533,6 +629,15 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
                              knhv::kVmcsFieldGuestPhysicalAddress, 0}, state)) {
         return false;
     }
+    if (exit_v2 &&
+        (!ExpectVmcsReadback(device, *request_id, session,
+                             {"VMREAD cleared V2 IDT vectoring information",
+                              knhv::kVmcsFieldVmExitIdtVectoringInfo, 0}, state) ||
+         !ExpectVmcsReadback(device, *request_id, session,
+                             {"VMREAD cleared V2 IDT vectoring error code",
+                              knhv::kVmcsFieldVmExitIdtVectoringErrorCode, 0}, state))) {
+        return false;
+    }
 
     instruction = MakeInstruction(knhv::VmxOpcode::Vmxoff);
     if (!SendInstruction(device, (*request_id)++, session, instruction, &result) ||
@@ -544,7 +649,8 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
 }
 
 void PrintUsage() {
-    std::puts("KNHV_NestedProbe [--caps-only] [--device \\\\.\\KNHVNestedTest]");
+    std::puts("KNHV_NestedProbe [--caps-only] [--exit-v2] "
+              "[--device \\\\.\\KNHVNestedTest]");
 }
 
 }  // namespace
@@ -552,6 +658,7 @@ void PrintUsage() {
 int wmain(int argc, wchar_t** argv) {
     const wchar_t* device_name = kDefaultDeviceName;
     bool caps_only = false;
+    bool exit_v2 = false;
     for (int index = 1; index < argc; ++index) {
         if (std::wcscmp(argv[index], L"--help") == 0 ||
             std::wcscmp(argv[index], L"-h") == 0) {
@@ -560,6 +667,10 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (std::wcscmp(argv[index], L"--caps-only") == 0) {
             caps_only = true;
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--exit-v2") == 0) {
+            exit_v2 = true;
             continue;
         }
         if (std::wcscmp(argv[index], L"--device") == 0 && index + 1 < argc) {
@@ -683,7 +794,7 @@ int wmain(int argc, wchar_t** argv) {
         lease_acquired = true;
 
         sequence_completed =
-            RunNestedSequence(device, &request_id, session, &state);
+            RunNestedSequence(device, &request_id, session, &state, exit_v2);
     } while (false);
 
     if (lease_acquired) {

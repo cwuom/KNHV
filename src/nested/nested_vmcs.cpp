@@ -316,6 +316,21 @@ const NestedVmcs12* CurrentVmcs(const NestedVcpu* vcpu) {
     return CurrentVmcs(const_cast<NestedVcpu*>(vcpu));
 }
 
+NestedVmcs12* CurrentSyntheticReflectionTarget(NestedVcpu& vcpu) {
+    constexpr u32 profile_mask = kNestedAdmissionDecisionSynthetic |
+                                 kNestedAdmissionDecisionManagementOnly;
+    if (vcpu.version != kNestedModelVersion || vcpu.size < sizeof(NestedVcpu) ||
+        vcpu.vmxon_active == 0 || vcpu.l2_running == 0 || vcpu.generation == 0 ||
+        (vcpu.admission.flags & profile_mask) != kNestedAdmissionDecisionSynthetic ||
+        !IsNestedAdmissionActive(&vcpu)) {
+        return nullptr;
+    }
+    auto* vmcs = CurrentVmcs(&vcpu);
+    return vmcs != nullptr && vmcs->active != 0 && vmcs->state == Vmcs12State::Launched &&
+           vmcs->revision == (vcpu.capabilities.vmx_revision & kNestedVmxRevisionMask)
+               ? vmcs : nullptr;
+}
+
 void SetVmcsReadOnly(NestedVmcs12* vmcs, u32 encoding, u64 value) {
     if (vmcs == nullptr) return;
     const FieldRule* rule = FindFieldRule(encoding);

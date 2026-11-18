@@ -10,6 +10,7 @@
 #include "knhv_abi.h"
 #include "knhv_nested.h"
 #include "knhv_nested_runtime.h"
+#include "knhv_synthetic_exit.h"
 
 #define KNHV_CONTROL_DEVICE_NAME L"\\Device\\KNHVControl"
 #define KNHV_CONTROL_DOS_NAME L"\\DosDevices\\KNHVControl"
@@ -38,6 +39,9 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x808, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define IOCTL_KNHV_QUERY_NESTED_RUNTIME \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_READ_DATA)
+#define IOCTL_KNHV_SYNTHETIC_EXIT_V2 \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80A, METHOD_BUFFERED, \
+             FILE_READ_DATA | FILE_WRITE_DATA)
 
 namespace knhv {
 

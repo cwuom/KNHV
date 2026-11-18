@@ -70,6 +70,7 @@ NestedVmcs12* FindVmcs(NestedVcpu* vcpu, u64 region_gpa);
 const NestedVmcs12* FindVmcs(const NestedVcpu* vcpu, u64 region_gpa);
 NestedVmcs12* CurrentVmcs(NestedVcpu* vcpu);
 const NestedVmcs12* CurrentVmcs(const NestedVcpu* vcpu);
+NestedVmcs12* CurrentSyntheticReflectionTarget(NestedVcpu& vcpu);
 
 bool ValidateVmxRegion(NestedVcpu* vcpu, u64 operand_linear,
                        u64* region_gpa);

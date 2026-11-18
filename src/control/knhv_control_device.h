@@ -19,6 +19,8 @@ struct KnHvClientSession {
     u8 lease_active;
     u8 lease_reserved[7];
     NestedVcpu nested_vcpu;
+    u64 last_exit_sequence;
+    InterruptState exit_interrupt_scratch;
     SyntheticGuestBacking guest_memory;
 };
 

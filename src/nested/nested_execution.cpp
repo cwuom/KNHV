@@ -12,21 +12,6 @@ bool IsFailedEntryReason(u32 reason) {
            reason == static_cast<u32>(ExitReason::MachineCheck);
 }
 
-NestedVmcs12* CurrentSyntheticReflectionTarget(NestedVcpu& vcpu) {
-    constexpr u32 profile_mask = kNestedAdmissionDecisionSynthetic |
-                                 kNestedAdmissionDecisionManagementOnly;
-    if (vcpu.version != kNestedModelVersion || vcpu.size < sizeof(NestedVcpu) ||
-        vcpu.vmxon_active == 0 || vcpu.l2_running == 0 || vcpu.generation == 0 ||
-        (vcpu.admission.flags & profile_mask) != kNestedAdmissionDecisionSynthetic ||
-        !IsNestedAdmissionActive(&vcpu)) {
-        return nullptr;
-    }
-    auto* vmcs = nested_internal::CurrentVmcs(&vcpu);
-    return vmcs != nullptr && vmcs->active != 0 && vmcs->state == Vmcs12State::Launched &&
-           vmcs->revision == (vcpu.capabilities.vmx_revision & kNestedVmxRevisionMask)
-               ? vmcs : nullptr;
-}
-
 bool IsSyntheticReflectionAddressMetadataValid(const NestedExitPacketV2& packet,
                                                const NestedExecutionContext& context) {
     constexpr u64 gla_valid = 1ULL << 7U;
@@ -329,7 +314,7 @@ bool NestedExecutionTracker::Initialize(
 
 bool NestedExecutionTracker::InitializeForSyntheticReflection(
     const NestedExecutionContext& prepared, u64 l0_generation, NestedVcpu& vcpu) {
-    const auto* vmcs = CurrentSyntheticReflectionTarget(vcpu);
+    const auto* vmcs = nested_internal::CurrentSyntheticReflectionTarget(vcpu);
     if (vmcs == nullptr || prepared.vmcs12_id != vmcs->region_gpa ||
         prepared.generation != vcpu.generation ||
         vcpu.generation == ~static_cast<u32>(0) ||
@@ -426,7 +411,7 @@ NestedExecutionStatus NestedExecutionTracker::CommitSyntheticReflection(
         vcpu.capabilities.linear_address_bits != linear_bits_) {
         return NestedExecutionStatus::GenerationMismatch;
     }
-    auto* vmcs = CurrentSyntheticReflectionTarget(vcpu);
+    auto* vmcs = nested_internal::CurrentSyntheticReflectionTarget(vcpu);
     if (vmcs == nullptr || vmcs != synthetic_vmcs12_ ||
         vmcs->region_gpa != context_.vmcs12_id ||
         !nested_internal::AdvanceNestedGeneration(&vcpu)) {

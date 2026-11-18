@@ -120,7 +120,7 @@ bool InitializeNestedSession(KnHvClientSession* session) {
     InitializeNestedVcpu(&session->nested_vcpu, &capabilities, &memory);
     // this auxiliary device is a laboratory model, never a hardware owner
     NestedAdmissionDecision admission = {};
-    if (!BuildSyntheticNestedAdmission(1U, &admission) ||
+    if (!BuildSyntheticNestedAdmission(session->status.client_id, &admission) ||
         !BindNestedAdmission(&session->nested_vcpu, &admission)) {
         return false;
     }
@@ -498,13 +498,13 @@ NTSTATUS HandleRegisterClient(KnHvDeviceExtension* extension,
     response.status = status;
     response.provider = selected;
     if (status == HvStatus::Success || status == HvStatus::LoadOnly) {
-        KnHvClientSession* session = AllocateSession(extension, owner_file);
+        KnHvClientSession* session = extension->next_client == ~0ULL
+            ? nullptr : AllocateSession(extension, owner_file);
         if (session == nullptr) {
             response.status = HvStatus::Busy;
             response.provider = HvProviderKind::None;
         } else {
-            u64 client_id = ++extension->next_client;
-            if (client_id == 0) client_id = ++extension->next_client;
+            const u64 client_id = ++extension->next_client;
             u32 generation = extension->capabilities.owner_generation ^
                              static_cast<u32>(client_id);
             if (generation == 0) generation = 1U;
@@ -674,6 +674,35 @@ NTSTATUS HandleReflectExit(KnHvDeviceExtension* extension,
     KeReleaseSpinLock(&extension->state_lock, old_irql);
     *output = response;
     return SetIrpResult(irp, STATUS_SUCCESS, sizeof(*output));
+}
+
+NTSTATUS HandleSyntheticExitV2(KnHvDeviceExtension* extension,
+                               PFILE_OBJECT owner_file, PIRP irp,
+                               ULONG input_length, ULONG output_length) {
+    if (extension->nested_test_driver == 0) {
+        return SetIrpResult(irp, STATUS_NOT_SUPPORTED, 0);
+    }
+    if (input_length < sizeof(HvSyntheticExitV2In) ||
+        output_length < sizeof(HvSyntheticExitV2Out)) {
+        return SetIrpResult(irp, STATUS_INVALID_BUFFER_SIZE, 0);
+    }
+    auto* buffer = irp->AssociatedIrp.SystemBuffer;
+    if (buffer == nullptr) return SetIrpResult(irp, STATUS_INVALID_PARAMETER, 0);
+    const auto* input = static_cast<const HvSyntheticExitV2In*>(buffer);
+    HvSyntheticExitV2Out response = {};
+    KIRQL old_irql = PASSIVE_LEVEL;
+    KeAcquireSpinLock(&extension->state_lock, &old_irql);
+    auto* session = FindSession(extension, input->session, owner_file);
+    if (session == nullptr || session->nested_ready == 0) {
+        KeReleaseSpinLock(&extension->state_lock, old_irql);
+        return SetIrpResult(irp, STATUS_INVALID_HANDLE, 0);
+    }
+    DispatchSyntheticExitV2(session->nested_vcpu, extension->capabilities.owner_generation,
+                            session->last_exit_sequence, session->exit_interrupt_scratch,
+                            *input, response);
+    KeReleaseSpinLock(&extension->state_lock, old_irql);
+    *static_cast<HvSyntheticExitV2Out*>(buffer) = response;
+    return SetIrpResult(irp, STATUS_SUCCESS, sizeof(response));
 }
 
 }  // namespace
@@ -908,6 +937,10 @@ extern "C" NTSTATUS KnHvDispatchDeviceControl(PDEVICE_OBJECT device_object,
         case IOCTL_KNHV_REFLECT_EXIT:
             result = HandleReflectExit(extension, owner_file, irp, input_length,
                                        output_length);
+            break;
+        case IOCTL_KNHV_SYNTHETIC_EXIT_V2:
+            result = HandleSyntheticExitV2(extension, owner_file, irp, input_length,
+                                           output_length);
             break;
         default:
             result = SetIrpResult(irp, STATUS_INVALID_DEVICE_REQUEST, 0);

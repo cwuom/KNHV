@@ -2,6 +2,7 @@
 #include "nested_test_fixture.h"
 
 #include "knhv_nested_execution.h"
+#include "knhv_synthetic_exit.h"
 
 namespace knhv_tests {
 namespace {
@@ -234,6 +235,145 @@ void CheckReflectedStringIoAddress(TestState& state) {
               Readback(fixture, knhv::kVmcsFieldGuestPhysicalAddress, 0));
 }
 
+knhv::HvSyntheticExitV2In DeviceRequest(knhv::SyntheticExitOperation operation) {
+    knhv::HvSyntheticExitV2In request = {};
+    request.size = sizeof(request);
+    request.version = knhv::kAbiV2Version;
+    request.request_id = 41;
+    request.session.client_id = kOwnerEpoch;
+    request.session.generation = 1;
+    request.operation = operation;
+    return request;
+}
+
+knhv::HvSyntheticExitV2In DeviceEptRequest(u64 generation, u64 sequence) {
+    auto request = DeviceRequest(knhv::SyntheticExitOperation::Reflect);
+    request.sequence = sequence;
+    auto& packet = request.packet;
+    packet.size = sizeof(packet);
+    packet.version = knhv::kNestedExitPacketVersion;
+    packet.l1_generation = generation;
+    packet.basic_reason = static_cast<knhv::u32>(knhv::ExitReason::EptViolation);
+    packet.flags = knhv::kNestedExitPacketFlagHasGuestPhysical;
+    packet.qualification = 1;
+    packet.guest_physical = 0x5000;
+    packet.guest_rflags = 2;
+    return request;
+}
+
+void CheckDeviceExitLifecycle(TestState& state) {
+    using knhv::SyntheticExitOperation;
+    NestedFixture fixture;
+    knhv::HvSyntheticExitV2Out response = {};
+    knhv::InterruptState interrupt = {};
+    u64 last_sequence = 0;
+    const auto query = DeviceRequest(SyntheticExitOperation::Query);
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence, interrupt, query, response);
+    Check(state, "device query requires a running owned VMCS12",
+          response.status != NestedExecutionStatus::Success && response.generation == 0);
+    const bool started = Launch(fixture, kOwnerEpoch);
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence, interrupt, query, response);
+    const auto first_generation = response.generation;
+    Check(state, "device query returns a running generation and session watermark",
+          started && response.status == NestedExecutionStatus::Success &&
+              response.version == knhv::kAbiV2Version && response.size == sizeof(response) &&
+              response.request_id == query.request_id && response.session.client_id == kOwnerEpoch &&
+              first_generation == fixture.cpu.generation && response.last_sequence == 0);
+    auto request = DeviceEptRequest(first_generation, 2);
+    request.packet.vmcs02_id = 7;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence, interrupt, request, response);
+    Check(state, "device rejects caller supplied internal identity without consuming a sequence",
+          response.status == NestedExecutionStatus::InvalidParameter && last_sequence == 0 &&
+              fixture.cpu.l2_running != 0);
+    request.packet.vmcs02_id = 0;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence, interrupt, request, response);
+    Check(state, "device commit records the sequence and updates software VMCS12",
+          response.status == NestedExecutionStatus::Success && last_sequence == 2 &&
+              response.last_sequence == 2 && fixture.cpu.l2_running == 0 &&
+              Readback(fixture, knhv::kVmcsFieldGuestPhysicalAddress, 0x5000));
+
+    const bool resumed = fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::EnterL2;
+    request.sequence = 3;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence, interrupt, request, response);
+    Check(state, "device rejects a stale generation after a subsequent entry",
+          resumed && response.status == NestedExecutionStatus::GenerationMismatch &&
+              last_sequence == 2 && fixture.cpu.l2_running != 0);
+    request.packet.l1_generation = fixture.cpu.generation;
+    request.sequence = 2;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence, interrupt, request, response);
+    Check(state, "device rejects replay of a committed sequence across entries",
+          response.status == NestedExecutionStatus::StateConflict && last_sequence == 2 &&
+              fixture.cpu.l2_running != 0);
+    request.sequence = 3;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence, interrupt, request, response);
+    Check(state, "device accepts a corrected request after noncommitting rejections",
+          response.status == NestedExecutionStatus::Success && last_sequence == 3 &&
+              fixture.cpu.l2_running == 0);
+}
+
+void CheckDeviceExitIsolation(TestState& state) {
+    NestedFixture fixture;
+    const bool ready = Launch(fixture, kOwnerEpoch);
+    auto request = DeviceEptRequest(fixture.cpu.generation, 1);
+    knhv::HvSyntheticExitV2Out response = {};
+    knhv::InterruptState interrupt = {};
+    u64 last_sequence = 0;
+    request.packet.basic_reason = static_cast<knhv::u32>(knhv::ExitReason::EptMisconfiguration);
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence, interrupt, request, response);
+    Check(state, "device quarantine remains effective after the temporary tracker is destroyed",
+          ready && response.status == NestedExecutionStatus::QuarantineRequired &&
+              !knhv::IsNestedAdmissionActive(&fixture.cpu) && last_sequence == 0);
+    request.packet.basic_reason = static_cast<knhv::u32>(knhv::ExitReason::EptViolation);
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence, interrupt, request, response);
+    Check(state, "a quarantined device session cannot complete a later reflection",
+          response.status != NestedExecutionStatus::Success && last_sequence == 0 &&
+              fixture.cpu.l2_running != 0);
+}
+
+void CheckDeviceCurrentSlotAndSequenceExhaustion(TestState& state) {
+    NestedFixture fixture;
+    const bool started = Launch(fixture, kOwnerEpoch) && fixture.Exit() &&
+        fixture.Point(knhv::VmxOpcode::Vmptrld, NestedFixture::kVmcsBOperand).status ==
+            knhv::HvStatus::Success && fixture.EntryState() &&
+        fixture.Run(knhv::VmxOpcode::Vmlaunch).action == knhv::NestedAction::EnterL2;
+    auto request = DeviceEptRequest(fixture.cpu.generation, ~0ULL);
+    knhv::HvSyntheticExitV2Out response = {};
+    knhv::InterruptState interrupt = {};
+    u64 last_sequence = ~0ULL - 1;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence, interrupt, request, response);
+    Check(state, "device reflection prepares the selected slot and accepts the maximum sequence once",
+          started && response.status == NestedExecutionStatus::Success && last_sequence == ~0ULL &&
+              fixture.cpu.current_vmcs_gpa == NestedFixture::kVmcsB &&
+              Readback(fixture, knhv::kVmcsFieldGuestPhysicalAddress, request.packet.guest_physical));
+    const bool resumed = fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::EnterL2;
+    request.sequence = 1;
+    request.packet.l1_generation = fixture.cpu.generation;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence, interrupt, request, response);
+    Check(state, "device sequence exhaustion does not wrap on the next entry",
+          resumed && response.status == NestedExecutionStatus::StateConflict &&
+              last_sequence == ~0ULL && fixture.cpu.l2_running != 0);
+}
+
+void CheckDeviceRejectsUnboundVpid(TestState& state) {
+    NestedFixture fixture;
+    const bool started = Launch(fixture, kOwnerEpoch) && fixture.Exit() &&
+        fixture.WriteField(knhv::kVmcsFieldVpid, 1).status == knhv::HvStatus::Success &&
+        fixture.WriteField(knhv::kVmcsFieldSecondaryControls,
+            knhv::kNestedSecondaryEnableEpt | knhv::kNestedSecondaryEnableVpid).status ==
+            knhv::HvStatus::Success &&
+        fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::EnterL2;
+    const auto request = DeviceEptRequest(fixture.cpu.generation, 2);
+    knhv::HvSyntheticExitV2Out response = {};
+    knhv::InterruptState interrupt = {};
+    u64 last_sequence = 0;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence, interrupt, request, response);
+    Check(state, "device rejects VPID without a lease and preserves the current running state",
+          started && response.status == NestedExecutionStatus::InvalidParameter &&
+              last_sequence == 0 && fixture.cpu.l2_running != 0 &&
+              fixture.cpu.generation == request.packet.l1_generation &&
+              Readback(fixture, knhv::kVmcsFieldVpid, 1));
+}
+
 }  // namespace
 
 void RunSyntheticReflectionContract(TestState& state) {
@@ -241,6 +381,10 @@ void RunSyntheticReflectionContract(TestState& state) {
     CheckReusedSyntheticTarget(state);
     CheckReflectedInstructionInformation(state);
     CheckReflectedStringIoAddress(state);
+    CheckDeviceExitLifecycle(state);
+    CheckDeviceExitIsolation(state);
+    CheckDeviceCurrentSlotAndSequenceExhaustion(state);
+    CheckDeviceRejectsUnboundVpid(state);
 }
 
 }  // namespace knhv_tests
