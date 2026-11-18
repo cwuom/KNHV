@@ -147,6 +147,43 @@ Invoke-Case 'four probe calls require a counter increase of at least three' 2 {
     param($f)
     $f.rounds[1].logs.probe = $f.rounds[1].logs.probe.Replace('4->7', '4->6')
 }
+Invoke-Case 'a stop callback cannot precede the matching processor probe count' 2 {
+    param($f)
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        'CPU 7 stop callback: state=3 vmexits=10',
+        'CPU 7 stop callback: state=3 vmexits=6')
+}
+Invoke-Case 'later retries cannot decrease a processor exit count' 2 {
+    param($f)
+    $first = '[KNHV] CPU 4 stop callback: state=3 vmexits=10'
+    $second = '[KNHV] CPU 4 stop callback: state=3 vmexits=9'
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        $first, @($first, $second) -join $nl)
+}
+Invoke-Case 'signed WinDbg count and unsigned probe count can agree' 0 {
+    param($f)
+    $f.rounds[1].logs.probe = $f.rounds[1].logs.probe.Replace(
+        'CPU 07 (group 0:7): PASS vmexits=4->7',
+        'CPU 07 (group 0:7): PASS vmexits=2147483645->2147483648')
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        'CPU 7 stop callback: state=3 vmexits=10',
+        'CPU 7 stop callback: state=3 vmexits=-2147483648')
+}
+Invoke-Case 'an out-of-range KD exit count cannot attest a stop callback' 2 {
+    param($f)
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        'CPU 7 stop callback: state=3 vmexits=10',
+        'CPU 7 stop callback: state=3 vmexits=-2147483649')
+}
+Invoke-Case 'a possible 32-bit wrap does not establish the order of two logs' 2 {
+    param($f)
+    $f.rounds[1].logs.probe = $f.rounds[1].logs.probe.Replace(
+        'CPU 07 (group 0:7): PASS vmexits=4->7',
+        'CPU 07 (group 0:7): PASS vmexits=4294967292->4294967295')
+    $f.rounds[1].logs.kd = $f.rounds[1].logs.kd.Replace(
+        'CPU 7 stop callback: state=3 vmexits=10',
+        'CPU 7 stop callback: state=3 vmexits=0')
+}
 Invoke-Case 'a single captured start failure still reports failure' 1 {
     param($f)
     $f.rounds = @(@{ id = '01'; exit_codes = @{ start = 5 };

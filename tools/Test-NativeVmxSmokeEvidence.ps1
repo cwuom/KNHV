@@ -85,7 +85,7 @@ function ConvertTo-ImagePath([string]$Text) {
     return $path
 }
 
-function Assert-ProbeCoverage([string]$Text) {
+function Read-ProbeCounters([string]$Text) {
     $lines = @($Text -split '\r?\n' | ForEach-Object Trim | Where-Object { $_ })
     $summary = "Summary: $ExpectedProcessorCount/$ExpectedProcessorCount logical processors PASS"
     $verdict = "VERDICT: every active logical processor answered from KNHV's VM-exit path."
@@ -113,10 +113,11 @@ function Assert-ProbeCoverage([string]$Text) {
             $processors.ContainsKey($cpu) -or $positions.ContainsKey($position)) {
             throw 'invalid or duplicate processor coverage'
         }
-        $processors[$cpu] = $true
+        $processors[$cpu] = $last
         $positions[$position] = $true
     }
     if ($processors.Count -ne $ExpectedProcessorCount) { throw 'native probe does not cover the expected processors' }
+    return $processors
 }
 
 function Find-KdRecord([string[]]$Lines, [string]$Marker, [string]$Suffix) {
@@ -150,14 +151,27 @@ function Assert-KdModule([string[]]$Lines, [int]$Start, [int]$End, [string]$Imag
     }
 }
 
-function Read-KdStopCoverage([string[]]$Lines, [int]$Start, [int]$End) {
+function Read-KdStopCoverage([string[]]$Lines, [int]$Start, [int]$End,
+                             [hashtable]$ProbeCounters) {
     $processors = @{}
     $observedGrace = $false
     for ($i = $Start; $i -lt $End; ++$i) {
-        if ($Lines[$i] -cmatch ($kdPrefix + 'CPU ([0-9]{1,5}) stop callback: state=[0-9]+ vmexits=-?[0-9]+[ \t]*$')) {
-            $cpu = [int]$Matches[1]
-            if ($cpu -ge $ExpectedProcessorCount) { throw 'unexpected processor in WinDbg stop callback' }
-            $processors[$cpu] = $true
+        if ($Lines[$i] -cmatch ($kdPrefix + 'CPU ([0-9]+) stop callback:(.*)$')) {
+            $cpu = [int]0
+            $record = $Matches[2]
+            if (![int]::TryParse($Matches[1], [ref]$cpu) -or !$ProbeCounters.ContainsKey($cpu)) {
+                throw 'unexpected processor in WinDbg stop callback'
+            }
+            $signedCount = [int]0
+            if ($record -cnotmatch '^[ \t]+state=[0-9]+[ \t]+vmexits=(-?[0-9]{1,10})[ \t]*$' -or
+                ![int]::TryParse($Matches[1], [ref]$signedCount)) {
+                throw "invalid VM-exit count in CPU $cpu stop callback"
+            }
+            # WinDbg displays LONG while the probe displays the same bits as unsigned
+            $count = [BitConverter]::ToUInt32([BitConverter]::GetBytes($signedCount), 0)
+            $previous = if ($processors.ContainsKey($cpu)) { $processors[$cpu] } else { $ProbeCounters[$cpu] }
+            if ($count -lt $previous) { throw "VM-exit count decreased in CPU $cpu stop callback" }
+            $processors[$cpu] = $count
         }
         if ($Lines[$i] -cmatch ($kdPrefix + 'CPU ([0-9]{1,5}) late stop confirmed: generation=-?[0-9]+ executing_on_timeout=1[ \t]*$')) {
             $cpu = [int]$Matches[1]
@@ -165,11 +179,11 @@ function Read-KdStopCoverage([string[]]$Lines, [int]$Start, [int]$End) {
             $observedGrace = $true
         }
     }
-    if ($processors.Count -ne $ExpectedProcessorCount) { throw 'WinDbg stop callbacks lack full processor coverage' }
+    if ($processors.Count -ne $ProbeCounters.Count) { throw 'WinDbg stop callbacks lack full processor coverage' }
     return $observedGrace
 }
 
-function Read-KdEvidence([string]$Text, [string]$ImagePath) {
+function Read-KdEvidence([string]$Text, [string]$ImagePath, [hashtable]$ProbeCounters) {
     $lines = $Text -split '\r?\n'
     $fullCount = "$ExpectedProcessorCount/$ExpectedProcessorCount"
     $entry = Find-KdRecord $lines 'Driver Entry.' ' contract=\S+'
@@ -181,7 +195,7 @@ function Read-KdEvidence([string]$Text, [string]$ImagePath) {
         throw 'WinDbg startup and shutdown records are out of order'
     }
     Assert-KdModule $lines ($runtime + 1) $unload $ImagePath
-    return Read-KdStopCoverage $lines ($unload + 1) $stopped
+    return Read-KdStopCoverage $lines ($unload + 1) $stopped $ProbeCounters
 }
 
 function Read-RoundLogs($Round, $Result) {
@@ -283,8 +297,8 @@ function Test-SmokeRound($Round, [string]$ImagePath, [Collections.Generic.HashSe
             }
         }
         Assert-RoundServiceStates $logs
-        Assert-ProbeCoverage $logs.probe
-        $result.executing_stop_grace_observed = Read-KdEvidence $logs.kd $ImagePath
+        $probeCounters = Read-ProbeCounters $logs.probe
+        $result.executing_stop_grace_observed = Read-KdEvidence $logs.kd $ImagePath $probeCounters
         $result.processors = $ExpectedProcessorCount
         $result.verdict = 'pass'
         $result.reason = 'native startup, all-processor probe and shutdown records match'

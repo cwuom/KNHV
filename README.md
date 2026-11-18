@@ -388,7 +388,9 @@ $rounds += @{ id = $round; exit_codes = $exitCodes; log_sha256 = $hashes }
     -ServiceName $svc -ExpectedProcessorCount 28
 ```
 
-`pass`（0）要求两轮完整、全核通过和最终 `STOPPED`。
+`pass`（0）要求两轮完整、全核通过和最终 `STOPPED`。每个逻辑处理器的
+WinDbg 停止回调计数须至少达到同轮探针终值。同核重试的计数须保持或增加。
+比较按原始 32 位无符号值进行，观测到回绕或回退时该轮证据为 `blocked`。
 `fail`（1）报告已有原始记录支持的失败，`blocked`（2）报告缺失、
 哈希不符或顺序和身份不一致。`executing_stop_grace_observed` 单独记录
 是否在该轮观察到 `executing_on_timeout=1` 的停止确认。包和日志来源、
