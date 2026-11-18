@@ -591,6 +591,14 @@ if(KNHV_BUILD_TESTS)
     endif()
     add_test(NAME KNHV_ContractTests
             COMMAND KNHV_ContractTests --root "${CMAKE_CURRENT_SOURCE_DIR}")
+    find_program(KNHV_WINDOWS_POWERSHELL NAMES powershell.exe)
+    if(KNHV_WINDOWS_POWERSHELL)
+        add_test(NAME KNHV_NestedPerformanceGateTests
+            COMMAND "${KNHV_WINDOWS_POWERSHELL}" -NoProfile -NonInteractive
+                -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/nested_performance_gate_test.ps1"
+                -FixtureDirectory "${CMAKE_CURRENT_BINARY_DIR}/performance-gate-fixtures")
+        set_tests_properties(KNHV_NestedPerformanceGateTests PROPERTIES TIMEOUT 60)
+    endif()
 
     add_executable(KNHV_NestedProbe
             HV_PROBE_TESTER/nested_probe.cpp)

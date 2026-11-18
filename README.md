@@ -247,6 +247,38 @@ detaches, resets, or transfers data to a physical device. Comparison mode
 requires matching workload, scope, configuration, and host provenance before
 reporting a result.
 
+### 📊 Nested performance comparisons from target data
+
+`Compare-NestedPerformance.ps1` evaluates N1 against the applicable B0 and B1
+references from one frozen plan and one normalized target dataset.
+
+```powershell
+.\tools\Compare-NestedPerformance.ps1 -Plan .\plan.json -Samples .\runs.json
+```
+
+| File | Required fields |
+| --- | --- |
+| Plan (`knhv-nested-performance-plan-1`) | `schema`, `environment_sha256`, `candidate_sha256`, `l1_sha256`, `minimum_pairs` (at least 30), `minimum_boot_blocks` (at least 3), `bootstrap_seed`, and `metrics` |
+| Each planned metric | `id`, `unit`, `direction` (`lower` or `higher` is better), `workload_sha256`, `references` (`B0`, `B1`, or both), and `pairs` (objects with `pair_id` and `block_id`) |
+| Samples (`knhv-nested-performance-samples-1`) | `schema`, `plan_sha256`, and `observations` |
+| Each observation | `metric`, `group`, `pair_id`, `block_id`, `boot_id`, `run_id`, `environment_sha256`, `workload_sha256`, `candidate_sha256`, `l1_sha256`, `raw_file`, `raw_sha256`, `clock_file`, `clock_sha256`, `status`, and `value` |
+
+Record each run once per metric and group. The same N1 observation supplies
+both applicable comparisons for its pair. Give each independently booted
+experiment block a stable identifier. A boot ID can appear in only one
+block. Include every planned pair in the dataset. Use empty build hashes
+for components absent in a group. B0 has
+neither component, B1 has only L1, and N1 has both. Store the raw result and
+independent clock record beside the samples file and refer to them by
+filename. Use `pass` with a positive numeric measurement or `fail` for a
+functional failure. Record measurements in the planned unit.
+
+The statistical report includes per-comparison one-sided 95% bounds from 10,000
+boot-block bootstrap resamples. Exit codes `0`, `1`, `2`, and `3` indicate
+`pass`, `fail`, `blocked`, and `inconclusive`. The analyst verifies the
+experiment provenance and clock-record contents separately before treating
+the numeric report as release evidence.
+
 `KNHV_Preflight.exe` is the read-only gate for a future Native L0 target. It
 reports CPUID, topology, firmware-table, Secure Boot, DeviceGuard, WHP, service,
 and provider observations in `knhv-preflight-1` JSON. Unknown privileged state
