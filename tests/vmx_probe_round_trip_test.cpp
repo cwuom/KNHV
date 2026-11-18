@@ -104,6 +104,11 @@ void CheckSoftwareProbeBacking(TestState& state) {
     fixture.result = &run.code;
     Check(state, "software verification still requires the result page to match its registered frame",
           verify(kRun.identity) == VmxProbeBackingStatus::PayloadRejected);
+    run.WriteSlots(kRun.ticket, 0);
+    const auto lookups = fixture.lookup_calls;
+    Check(state, "software verification resolves both payload pages before checking stale contents",
+          verify(kRun.identity) == VmxProbeBackingStatus::PayloadRejected &&
+              fixture.lookup_calls == lookups + 2U);
 }
 
 void CheckRoundTrip(TestState& state) {
@@ -416,11 +421,30 @@ void CheckRoundTripAbort(TestState& state) {
               Rejected(run->Authorize(kResumeRequest, kTimer)));
 }
 
+void CheckReleaseWithoutPreparedPages(TestState& state) {
+    VmxProbeRoundTrip empty;
+    const bool initially_denied = !empty.TryReleasePages();
+    empty.Abort();
+    Check(state, "cancelling an empty trial cannot issue a release permit",
+          initially_denied && !empty.TryReleasePages());
+
+    ProbeRun run;
+    auto invalid = kRun;
+    invalid.launch_sequence = 0;
+    const bool rejected = run.Prepare() && !run.trip.Begin(invalid, run.code, run.result);
+    run.trip.Abort();
+    Check(state, "cancelling after a rejected Begin cannot release pages",
+          rejected && !run.trip.TryReleasePages() && !run.trip.Begin(kRun, run.code, run.result));
+}
+
 void CheckUnpublishedPageRelease(TestState& state) {
     ProbeRun run;
     const bool prepared = run.Prepare() && run.trip.Begin(kRun, run.code, run.result);
+    auto mismatched = kHardware;
+    ++mismatched.launch_sequence;
     Check(state, "preparing unpublished pages still requires retiring the trial first",
-          prepared && !run.trip.TryReleasePages());
+          prepared && !run.trip.RetainForHardware(mismatched, run.Backing().View()) &&
+              !run.trip.TryReleasePages());
     run.trip.Abort();
     Check(state, "an unpublished trial allows exactly one page release", run.trip.TryReleasePages());
     run.trip.Abort();
@@ -934,6 +958,7 @@ void RunVmxProbeRoundTripContract(TestState& state) {
     CheckResumeBudgetExhaustion(state);
     CheckResumeTimerRateChange(state);
     CheckRoundTripAbort(state);
+    CheckReleaseWithoutPreparedPages(state);
     CheckUnpublishedPageRelease(state);
     CheckChangedLaunchPayload(state);
     CheckResidentPayloadBinding(state);

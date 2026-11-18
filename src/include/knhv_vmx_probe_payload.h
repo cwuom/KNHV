@@ -130,6 +130,7 @@ public:
     // use sequence zero if pages were retained before any permit was issued
     bool AcknowledgeRecovery(const VmxProbeHardwareBinding& binding, u64 last_entry_sequence,
                              VmxProbeRecoveryStep step);
+    // only a successful Begin establishes pages that this trial can release
     bool TryReleasePages();
 
 private:

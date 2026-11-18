@@ -148,11 +148,11 @@ VmxProbeBackingStatus CheckProbeBackingContents(
         return VmxProbeBackingStatus::GuestRejected;
     }
     if (backing.lookup_payload == nullptr || payload.code == nullptr || payload.result == nullptr ||
+        ResolveResidentPayload(backing, kVmxProbeCodeGpa, VmxProbePageRole::Code) != payload.code ||
+        ResolveResidentPayload(backing, kVmxProbeResultGpa, VmxProbePageRole::Result) != payload.result ||
         !HasValidPayloadArguments(payload.ticket, *payload.code, *payload.result) ||
         !MatchesProbeCodePage(payload.ticket, *payload.code) ||
-        !MatchesResultPage(*payload.result, payload.first_marker, payload.second_marker) ||
-        ResolveResidentPayload(backing, kVmxProbeCodeGpa, VmxProbePageRole::Code) != payload.code ||
-        ResolveResidentPayload(backing, kVmxProbeResultGpa, VmxProbePageRole::Result) != payload.result) {
+        !MatchesResultPage(*payload.result, payload.first_marker, payload.second_marker)) {
         return VmxProbeBackingStatus::PayloadRejected;
     }
     return VmxProbeBackingStatus::Ready;
@@ -294,7 +294,7 @@ bool VmxProbeRoundTrip::AcknowledgeRecovery(const VmxProbeHardwareBinding& bindi
 }
 
 bool VmxProbeRoundTrip::TryReleasePages() {
-    if (phase_ != Phase::Terminal ||
+    if (phase_ != Phase::Terminal || request_.launch_sequence == 0 ||
         (hardware_.vmcs_frame != 0 && recovery_steps_ != kRecoveryStepCount)) {
         return false;
     }
