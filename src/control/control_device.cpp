@@ -65,6 +65,10 @@ bool VersionedV2InputFits(u32 version, u32 declared_size, u32 required_size,
            IsAbiV2BufferValid(version, declared_size, required_size);
 }
 
+bool IsControlFileOpen(PFILE_OBJECT file) {
+    return ReadPointerAcquire(&file->FsContext) == file;
+}
+
 KnHvClientSession* FindSession(KnHvDeviceExtension* extension,
                                const HvSessionKey& key,
                                PFILE_OBJECT owner_file) {
@@ -487,6 +491,10 @@ NTSTATUS HandleRegisterClient(KnHvDeviceExtension* extension,
     response.load_success = 1;
     KIRQL old_irql = PASSIVE_LEVEL;
     KeAcquireSpinLock(&extension->state_lock, &old_irql);
+    if (!IsControlFileOpen(owner_file)) {
+        KeReleaseSpinLock(&extension->state_lock, old_irql);
+        return SetIrpResult(irp, STATUS_INVALID_HANDLE, 0);
+    }
     const bool identity_verified =
         extension->nested_test_driver != 0 &&
         IsKnownTestProvider(registration);
@@ -761,7 +769,8 @@ extern "C" NTSTATUS KnHvInitializeControlDriver(
         driver_object->MajorFunction[index] = KnHvDispatchUnsupported;
     }
     driver_object->MajorFunction[IRP_MJ_CREATE] = KnHvDispatchCreate;
-    driver_object->MajorFunction[IRP_MJ_CLOSE] = KnHvDispatchClose;
+    driver_object->MajorFunction[IRP_MJ_CLEANUP] = KnHvDispatchCleanupOrClose;
+    driver_object->MajorFunction[IRP_MJ_CLOSE] = KnHvDispatchCleanupOrClose;
     driver_object->MajorFunction[IRP_MJ_DEVICE_CONTROL] =
         KnHvDispatchDeviceControl;
     driver_object->DriverUnload = KnHvUnloadControlDriver;
@@ -815,14 +824,14 @@ extern "C" NTSTATUS KnHvDispatchCreate(PDEVICE_OBJECT device_object,
         IoReleaseRemoveLock(&extension->remove_lock, irp);
         return CompleteIrp(irp, STATUS_INVALID_PARAMETER, 0);
     }
-    stack->FileObject->FsContext = stack->FileObject;
+    WritePointerRelease(&stack->FileObject->FsContext, stack->FileObject);
     const NTSTATUS result = SetIrpResult(irp, STATUS_SUCCESS, 0);
     IoReleaseRemoveLock(&extension->remove_lock, irp);
     return CompleteIrp(irp, result, 0);
 }
 
-extern "C" NTSTATUS KnHvDispatchClose(PDEVICE_OBJECT device_object,
-                                       PIRP irp) {
+extern "C" NTSTATUS KnHvDispatchCleanupOrClose(PDEVICE_OBJECT device_object,
+                                               PIRP irp) {
     if (device_object == nullptr || irp == nullptr) {
         return CompleteIrp(irp, STATUS_INVALID_PARAMETER, 0);
     }
@@ -839,11 +848,15 @@ extern "C" NTSTATUS KnHvDispatchClose(PDEVICE_OBJECT device_object,
         IoReleaseRemoveLock(&extension->remove_lock, irp);
         return CompleteIrp(irp, STATUS_INVALID_PARAMETER, 0);
     }
+    PFILE_OBJECT owner_file = stack->FileObject;
     KIRQL old_irql = PASSIVE_LEVEL;
     KeAcquireSpinLock(&extension->state_lock, &old_irql);
-    ReleaseSessionsForFile(extension, stack->FileObject);
+    if (IsControlFileOpen(owner_file)) {
+        // a registration already in dispatch must recheck under this lock
+        InterlockedExchangePointer(&owner_file->FsContext, nullptr);
+        ReleaseSessionsForFile(extension, owner_file);
+    }
     KeReleaseSpinLock(&extension->state_lock, old_irql);
-    stack->FileObject->FsContext = nullptr;
     const NTSTATUS result = SetIrpResult(irp, STATUS_SUCCESS, 0);
     IoReleaseRemoveLock(&extension->remove_lock, irp);
     return CompleteIrp(irp, result, 0);
@@ -884,7 +897,7 @@ extern "C" NTSTATUS KnHvDispatchDeviceControl(PDEVICE_OBJECT device_object,
         return CompleteIrp(irp, STATUS_INVALID_PARAMETER, 0);
     }
     PFILE_OBJECT owner_file = stack->FileObject;
-    if (owner_file->FsContext != owner_file) {
+    if (!IsControlFileOpen(owner_file)) {
         return CompleteIrp(irp, STATUS_INVALID_HANDLE, 0);
     }
     const NTSTATUS lock_status =

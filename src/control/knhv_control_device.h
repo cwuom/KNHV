@@ -46,8 +46,8 @@ extern "C" NTSTATUS KnHvInitializeControlDriver(
 extern "C" void KnHvUnloadControlDriver(PDRIVER_OBJECT driver_object);
 extern "C" NTSTATUS KnHvDispatchCreate(PDEVICE_OBJECT device_object,
                                         PIRP irp);
-extern "C" NTSTATUS KnHvDispatchClose(PDEVICE_OBJECT device_object,
-                                       PIRP irp);
+extern "C" NTSTATUS KnHvDispatchCleanupOrClose(PDEVICE_OBJECT device_object,
+                                               PIRP irp);
 extern "C" NTSTATUS KnHvDispatchUnsupported(PDEVICE_OBJECT device_object,
                                               PIRP irp);
 extern "C" NTSTATUS KnHvDispatchDeviceControl(PDEVICE_OBJECT device_object,

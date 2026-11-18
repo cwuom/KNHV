@@ -128,6 +128,14 @@ bool QueryNestedRuntime(HANDLE device, knhv::u64 request_id,
                knhv::NestedRuntimeState::Blocked);
 }
 
+HANDLE OpenProbeDevice(const wchar_t* device_name) {
+    const HANDLE device = CreateFileW(device_name, GENERIC_READ | GENERIC_WRITE, 0,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                      nullptr);
+    if (device == INVALID_HANDLE_VALUE) PrintWin32Failure("CreateFileW");
+    return device;
+}
+
 bool RegisterClient(HANDLE device, knhv::u64 request_id,
                     knhv::HvRegisterClientOut* response) {
     if (response == nullptr) return false;
@@ -715,6 +723,26 @@ void PrintUsage() {
               "[--device \\\\.\\KNHVNestedTest]");
 }
 
+bool CheckReclaimedSessionSlots(const wchar_t* device_name, knhv::u64& request_id) {
+    constexpr unsigned expected_slots = 4U;
+    for (unsigned round = 0; round < 2U; ++round) {
+        const HANDLE device = OpenProbeDevice(device_name);
+        if (device == INVALID_HANDLE_VALUE) return false;
+        unsigned registered = 0;
+        for (; registered < expected_slots; ++registered) {
+            knhv::HvRegisterClientOut response = {};
+            if (!RegisterClient(device, request_id++, &response) ||
+                response.status != knhv::HvStatus::Success ||
+                response.client_id == 0 || response.generation == 0) break;
+        }
+        // closing the file releases every session without a separate release request
+        const bool closed = CloseHandle(device) != FALSE;
+        if (!closed) PrintWin32Failure("CloseHandle");
+        if (!closed || registered != expected_slots) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -744,11 +772,8 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     std::printf("KNHV nested software-contract probe: %ls\n", device_name);
-    HANDLE device = CreateFileW(device_name, GENERIC_READ | GENERIC_WRITE, 0,
-                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                                nullptr);
+    const HANDLE device = OpenProbeDevice(device_name);
     if (device == INVALID_HANDLE_VALUE) {
-        PrintWin32Failure("CreateFileW");
         std::puts("Hint: start KNHV-NestedTest and run this program as administrator.");
         return 2;
     }
@@ -868,6 +893,10 @@ int wmain(int argc, wchar_t** argv) {
               ReleaseSession(device, request_id++, session));
     }
     CloseHandle(device);
+    if (sequence_completed && state.failed == 0 && !caps_only) {
+        Check(&state, "closing a file returns all session slots",
+              CheckReclaimedSessionSlots(device_name, request_id));
+    }
 
     std::printf("\nSummary: %u passed, %u failed\n", state.passed, state.failed);
     if (sequence_completed && state.failed == 0) {

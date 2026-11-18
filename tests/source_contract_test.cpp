@@ -234,7 +234,25 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               Contains(control, "KnHvDispatchUnsupported") &&
               Contains(control, "owner_file") &&
               Contains(control, "ReleaseSessionsForFile") &&
-              Contains(control, "owner_file->FsContext != owner_file"));
+              Contains(control, "ReadPointerAcquire(&file->FsContext) == file") &&
+              ContainsInOrder(control,
+                  {"NTSTATUS KnHvDispatchDeviceControl", "!IsControlFileOpen(owner_file)",
+                   "switch (stack->Parameters.DeviceIoControl.IoControlCode)"}));
+    Check(state, "control cleanup retires the file before returning its sessions",
+          Contains(control, "MajorFunction[IRP_MJ_CLEANUP] = KnHvDispatchCleanupOrClose") &&
+              Contains(control, "MajorFunction[IRP_MJ_CLOSE] = KnHvDispatchCleanupOrClose") &&
+              ContainsInOrder(control,
+                  {"NTSTATUS KnHvDispatchCleanupOrClose", "IoAcquireRemoveLock(",
+                   "KeAcquireSpinLock(&extension->state_lock", "IsControlFileOpen(owner_file)",
+                   "InterlockedExchangePointer(&owner_file->FsContext, nullptr)",
+                   "ReleaseSessionsForFile(extension, owner_file)",
+                   "KeReleaseSpinLock(&extension->state_lock", "IoReleaseRemoveLock(",
+                   "return CompleteIrp(irp, result, 0);"}));
+    Check(state, "client registration revalidates its file while owning the session lock",
+          ContainsInOrder(control,
+              {"NTSTATUS HandleRegisterClient", "KeAcquireSpinLock(&extension->state_lock",
+               "!IsControlFileOpen(owner_file)", "KeReleaseSpinLock(&extension->state_lock",
+               "return SetIrpResult(irp, STATUS_INVALID_HANDLE", "AllocateSession(extension, owner_file)"}));
     Check(state, "nested runtime status is exposed as a read-only contract",
           Contains(ioctl, "IOCTL_KNHV_QUERY_NESTED_RUNTIME") &&
               Contains(ioctl, "HvQueryNestedRuntimeOut") &&
