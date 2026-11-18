@@ -8,13 +8,15 @@ param(
     [switch]$RequireResidentSelftests,
     [switch]$RequireVmxCapabilityObservation,
     [switch]$RequireResidentSessionLifecycle,
-    [switch]$RequireVmcsPagePreparation
+    [switch]$RequireVmcsPagePreparation,
+    [string]$ExpectedDriverImagePath
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $kdRecordPrefix = '^[ \t]*(?:[0-9]+:[ \t]*kd>[ \t]*(?:g[ \t]+)?)?\[KNHV\][ \t]+'
 $sessionKeyFields = 'client=([1-9][0-9]{0,19})[ \t]+generation=([1-9][0-9]{0,9})'
+$releaseSummaryFields = 'records=(0|[1-9][0-9]?)[ \t]+overflow=([01])'
 
 function Read-CaptureArtifact([string]$Directory, [string]$Name) {
     $file = Get-Item -LiteralPath (Join-Path $Directory $Name)
@@ -274,7 +276,7 @@ function Read-KdSessionRecords([string[]]$Lines, [string]$Name, [string]$Fields)
 function Read-ResidentSessionLifecycle([hashtable]$Sessions, [string[]]$KdLines) {
     $prepared = Read-KdSessionRecords $KdLines 'probe session backing' 'prepared=([01])'
     $releases = Read-KdSessionRecords $KdLines 'probe session release' 'source=([1-4])[ \t]+released=([01])'
-    $summary = Read-KdSelftestRecord $KdLines 'probe session release summary' 'records=(0|[1-9][0-9]?)[ \t]+overflow=([01])'
+    $summary = Read-KdSelftestRecord $KdLines 'probe session release summary' $releaseSummaryFields
     if ($summary.Groups[2].Value -ne '0') { throw 'resident session release log overflow' }
     if ([int]$summary.Groups[1].Value -ne $releases.Count -or $releases.Count -gt 32) {
         throw 'incomplete resident session release summary'
@@ -347,6 +349,71 @@ function Read-VmcsPagePreparation([hashtable]$Sessions, [string[]]$KdLines) {
     return $report
 }
 
+function ConvertTo-IsolatedDriverImagePath([string]$Text) {
+    $path = $Text.Trim()
+    if ($path -cmatch '\A"([^"]+)"\z') { $path = $Matches[1] }
+    if ($path.StartsWith('\??\', [StringComparison]::Ordinal) -or
+        $path.StartsWith('\\?\', [StringComparison]::Ordinal)) {
+        $path = $path.Substring(4)
+    }
+    if ($path -cnotmatch '\A[A-Za-z]:\\(?:[^<>:"/\\|?*\x00-\x1f]+\\)*(?i:KNHV-NestedTest\.sys)\z' -or
+        $path -cmatch '[ .]\\') {
+        throw 'an absolute drive-letter path to KNHV-NestedTest.sys is required'
+    }
+    return $path
+}
+
+function Read-ScmConfigField([string[]]$Lines, [string]$Field) {
+    $prefix = '^[ \t]*' + $Field + '[ \t]*:'
+    $actual = @($Lines -imatch $prefix)
+    if ($actual.Count -ne 1) { throw "expected one service configuration field: $Field" }
+    return ($actual[0] -ireplace $prefix, '').Trim()
+}
+
+function Read-LoadedDriverEvidence([string]$Config, [string[]]$KdLines, [string]$ExpectedPath) {
+    $configLines = $Config -split '\r?\n'
+    if ((Read-ScmConfigField $configLines 'SERVICE_NAME') -ine $ServiceName -or
+        (Read-ScmConfigField $configLines 'TYPE') -inotmatch '\A1[ \t]+KERNEL_DRIVER\z') {
+        throw 'SCM configuration does not identify the expected kernel service'
+    }
+    $configPath = ConvertTo-IsolatedDriverImagePath (Read-ScmConfigField $configLines 'BINARY_PATH_NAME')
+    if (![string]::Equals($configPath, $ExpectedPath, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'SCM driver path does not match the expected candidate path'
+    }
+
+    $ready = Read-KdSelftestRecord $KdLines 'control device ready' 'nested=1'
+    $summary = Read-KdSelftestRecord $KdLines 'probe session release summary' $releaseSummaryFields
+    $start = [Array]::IndexOf($KdLines, $ready.Value)
+    $end = [Array]::IndexOf($KdLines, $summary.Value)
+    if ($start -lt 0 -or $end -le $start) { throw 'WinDbg readiness and release summary are out of order' }
+
+    $prompt = '^[ \t]*(?:[0-9]+:[ \t]*)?kd>[ \t]*'
+    $query = $prompt + 'lmof[ \t]+m[ \t]+(?:KNHV\*|KNHV[-_]NestedTest)[ \t]*$'
+    $address = '(?:[0-9a-f]{8,16}|[0-9a-f]{8}\x60[0-9a-f]{8})'
+    $row = '^[ \t]*' + $address + '[ \t]+' + $address + '[ \t]+(KNHV[-_]NestedTest)[ \t]+(.+)$'
+    $session = $kdRecordPrefix + 'probe session (?:backing|VMCS page|release):'
+    $queryCount = 0
+    $reading = $false
+    $records = @(for ($i = $start + 1; $i -lt $end; ++$i) {
+        $line = $KdLines[$i]
+        if ($line -cmatch $session) { break }
+        if ($line -imatch $prompt) {
+            $reading = $line -imatch $query
+            if ($reading) { ++$queryCount }
+        } elseif ($line -imatch '^[ \t]*Unloaded modules[ \t]*:') {
+            $reading = $false
+        } elseif ($reading -and $line -imatch $row) {
+            [ordered]@{ module = $Matches[1]; image_path = ConvertTo-IsolatedDriverImagePath $Matches[2] }
+        }
+    })
+    if ($queryCount -ne 1) { throw 'expected one WinDbg loaded-module query between readiness and session activity' }
+    if ($records.Count -ne 1) { throw 'expected one WinDbg loaded module record for KNHV-NestedTest' }
+    if (![string]::Equals($records[0].image_path, $ExpectedPath, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'WinDbg loaded module path does not match the expected candidate path'
+    }
+    return $records[0]
+}
+
 $report = [ordered]@{
     schema = 'knhv-isolated-probe-evidence-1'
     scope = 'isolated-software-contract'
@@ -355,7 +422,8 @@ $report = [ordered]@{
     capture_sha256 = $null
     log_sha256 = [ordered]@{}
 }
-$needsSessionLifecycle = $RequireResidentSessionLifecycle -or $RequireVmcsPagePreparation
+$needsLoadedDriver = $PSBoundParameters.ContainsKey('ExpectedDriverImagePath')
+$needsSessionLifecycle = $RequireResidentSessionLifecycle -or $RequireVmcsPagePreparation -or $needsLoadedDriver
 $needsResident = $RequireResidentSelftests -or $RequireVmxCapabilityObservation -or $needsSessionLifecycle
 $needsWinDbg = $RequirePagingSelftests -or $needsResident
 if ($needsResident) {
@@ -376,12 +444,14 @@ if ($RequireVmcsPagePreparation) {
     $report.scope = 'isolated-software-contract-with-vmcs-page-preparation'
     $report.vmcs_page_preparation = $null
 }
+if ($needsLoadedDriver) { $report.loaded_driver = $null }
 try {
     $shaPattern = '\A[0-9a-fA-F]{64}\z'
     if ($ExpectedDriverSha256 -cnotmatch $shaPattern -or $ExpectedProbeSha256 -cnotmatch $shaPattern -or
         $ServiceName -cnotmatch '\A[A-Za-z0-9_.-]{1,128}\z') {
         throw 'invalid expected artifact or service identity'
     }
+    if ($needsLoadedDriver) { $expectedPath = ConvertTo-IsolatedDriverImagePath $ExpectedDriverImagePath }
     $captureFile = Read-CaptureArtifact $EvidenceDirectory 'capture.json'
     $report.capture_sha256 = $captureFile.sha256
     $capture = ConvertFrom-Json -InputObject $captureFile.text
@@ -400,14 +470,20 @@ try {
         service = 'service-stopped.txt'
     }
     if ($needsWinDbg) { $files.kd = 'windbg.txt' }
+    if ($needsLoadedDriver) { $files.service_config = 'service-config.txt' }
     $logs = @{}
     foreach ($key in $files.Keys) {
         $log = Read-CaptureArtifact $EvidenceDirectory $files[$key]
-        if ($capture.log_sha256.$key -isnot [string] -or $capture.log_sha256.$key -ine $log.sha256) {
+        $digest = $capture.log_sha256.PSObject.Properties[$key]
+        if ($null -eq $digest -or $digest.Value -isnot [string] -or $digest.Value -ine $log.sha256) {
             throw "capture log digest mismatch: $($files[$key])"
         }
         $logs[$key] = $log.text
         $report.log_sha256[$key] = $log.sha256
+    }
+    if ($needsWinDbg) { $kdLines = $logs.kd -split '\r?\n' }
+    if ($needsLoadedDriver) {
+        $report.loaded_driver = Read-LoadedDriverEvidence $logs.service_config $kdLines $expectedPath
     }
     $exitFields = @('caps_exit', 'v1_exit', 'v2_exit', 'stop_exit', 'service_query_exit')
     foreach ($key in $exitFields) {
@@ -435,7 +511,6 @@ try {
     }
     $report.reason = 'capture logs match the expected isolated probe contract'
     if ($needsWinDbg) {
-        $kdLines = $logs.kd -split '\r?\n'
         $vmxAddress = $null
         if ($RequireVmxCapabilityObservation) {
             $vmxAddress = Read-KdAddressObservation $kdLines
@@ -506,6 +581,7 @@ try {
             $report.reason = 'capture matches the prepared startup and session VMCS pages and session releases'
         }
     }
+    if ($needsLoadedDriver) { $report.reason += ' with the expected loaded driver path' }
     $report.verdict = 'pass'
 } catch {
     $report.reason = $_.Exception.Message

@@ -54,6 +54,12 @@ $kdAddress = '[KNHV] probe address observation: cpu=17 width=39 nx=2'
 $kdControl = '[KNHV] probe control observation: cpu=17 generation=1 sample=0x01 timer=1 shift=0 gaps=0x0000'
 $kdPayload = '[KNHV] probe payload prepared: status=0x00000000 bytes=26 slots=2'
 $kdVmcsPage = '[KNHV] probe VMCS page prepared: status=0x00000000 revision=0x0000001A'
+$candidateImagePath = 'C:\Target Probes\KNHV-NestedTest.sys'
+$kdReady = '[KNHV] control device ready: nested=1'
+$kdModuleQuery = '10: kd> lmof m KNHV*'
+$kdModuleRow = 'fffff800`00100000 fffff800`0011e000 KNHV_NestedTest ' + $candidateImagePath
+$kdModuleBlock = (@($kdModuleQuery, 'start end module name',
+    'fffff800`00080000 fffff800`000a0000 KNHV C:\Other\KNHV.sys', $kdModuleRow) -join "`r`n") + "`r`n"
 
 function Check([string]$Name, [bool]$Condition) {
     if ($Condition) {
@@ -134,19 +140,26 @@ function New-Fixture {
         tamper = ''
         encoding = 'utf8'
         expected_shift = 0
+        expected_image_path = $candidateImagePath
     }
 }
 
 function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
                      [scriptblock]$Mutate = {}, [switch]$Paging, [switch]$Resident,
-                     [switch]$Vmx, [switch]$SessionLifecycle, [switch]$VmcsPage,
+                     [switch]$Vmx, [switch]$SessionLifecycle, [switch]$VmcsPage, [switch]$LoadedDriver,
                      [string]$Reason = '') {
     $fixture = New-Fixture
-    $withSessions = $SessionLifecycle -or $VmcsPage
+    $withSessions = $SessionLifecycle -or $VmcsPage -or $LoadedDriver
     if ($Resident -or $Vmx -or $withSessions) {
         $fixture.logs.kd = "$kdAddress`r`n$($fixture.logs.kd)$kdPayload`r`n"
     }
     if ($Vmx) { $fixture.logs.kd += "$kdControl`r`n" }
+    if ($LoadedDriver) {
+        $fixture.logs.kd += "$kdReady`r`n$kdModuleBlock"
+        $fixture.logs.service_config = (@('[SC] QueryServiceConfig SUCCESS',
+            "SERVICE_NAME: $serviceName", '  TYPE : 1 KERNEL_DRIVER',
+            ('  BINARY_PATH_NAME : "\??\' + $candidateImagePath + '"')) -join "`r`n") + "`r`n"
+    }
     if ($withSessions) { Add-ResidentSessionFixture $fixture }
     if ($VmcsPage) { Add-VmcsPageFixture $fixture }
     [void](& $Mutate $fixture)
@@ -162,6 +175,7 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
     if ($Paging -or $Resident -or $Vmx -or $withSessions) {
         $files = $files + @{ kd = 'windbg.txt' }
     }
+    if ($LoadedDriver) { $files = $files + @{ service_config = 'service-config.txt' } }
     foreach ($role in $files.Keys) {
         if ($fixture.missing_log -eq $role) {
             $fixture.capture.log_sha256[$role] = 'e' * 64
@@ -197,6 +211,7 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
         if ($Vmx) { $arguments.RequireVmxCapabilityObservation = $true }
         if ($SessionLifecycle) { $arguments.RequireResidentSessionLifecycle = $true }
         if ($VmcsPage) { $arguments.RequireVmcsPagePreparation = $true }
+        if ($LoadedDriver) { $arguments.ExpectedDriverImagePath = $fixture.expected_image_path }
         $output = & $tool @arguments | Out-String
         $code = $LASTEXITCODE
         $report = ConvertFrom-Json -InputObject $output
@@ -213,7 +228,7 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
                 if ($Vmx) {
                     $matches = $matches -and $report.vmx_capability_observation.sample_status -eq 1
                 }
-            } elseif ($SessionLifecycle) {
+            } elseif ($withSessions) {
                 $matches = $report.scope -ceq 'isolated-software-contract-with-resident-session-lifecycle' -and
                     $report.resident_session_lifecycle.sessions -eq 18 -and
                     $report.resident_session_lifecycle.released -eq 18 -and
@@ -238,6 +253,10 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
                     $report.log_sha256.kd -ceq $fixture.capture.log_sha256.kd
             } else {
                 $matches = $report.scope -ceq 'isolated-software-contract'
+            }
+            if ($LoadedDriver) {
+                $matches = $matches -and $report.loaded_driver.image_path -ieq $candidateImagePath -and
+                    $report.log_sha256.service_config -ceq $fixture.capture.log_sha256.service_config
             }
         }
         Check $Name $matches
@@ -694,6 +713,86 @@ Invoke-Case 'VMCS page evidence preserves resident preparation failure before VM
         Replace("[KNHV] probe session release: client=1 generation=9 source=1 released=1`r`n", '').
         Replace('records=18', 'records=17')
 } -VmcsPage -Reason 'session preparation failed'
+
+Invoke-Case 'loaded driver evidence binds matching SCM and WinDbg paths with spaces' 'pass' 0 -LoadedDriver
+Invoke-Case 'loaded driver evidence composes with VMCS page checks' 'pass' 0 {
+    param($fixture)
+    $fixture.encoding = 'utf16le'
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdModuleRow,
+        $kdModuleRow.Replace('KNHV_NestedTest ', 'KNHV-NestedTest \\?\'))
+} -LoadedDriver -VmcsPage
+Invoke-Case 'an explicitly empty candidate path does not disable the gate' 'blocked' 2 {
+    param($fixture)
+    $fixture.expected_image_path = ''
+} -LoadedDriver -Reason 'absolute'
+Invoke-Case 'a foreign candidate matching both logs still fails the independent path check' 'blocked' 2 {
+    param($fixture)
+    $other = 'C:\Old Copy\KNHV-NestedTest.sys'
+    $fixture.logs.service_config = $fixture.logs.service_config.Replace($candidateImagePath, $other)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($candidateImagePath, $other)
+} -LoadedDriver -Reason 'SCM driver path'
+Invoke-Case 'an older module at another path blocks the loaded driver gate' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($candidateImagePath, 'C:\Older\KNHV-NestedTest.sys')
+} -LoadedDriver -Reason 'WinDbg loaded module path'
+Invoke-Case 'an ambiguous SCM path blocks the loaded driver gate' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.service_config += "  BINARY_PATH_NAME : $candidateImagePath`r`n"
+} -LoadedDriver -Reason 'BINARY_PATH_NAME'
+Invoke-Case 'a modified SCM log is rejected by its hash' 'blocked' 2 {
+    param($fixture)
+    $fixture.tamper = 'service_config'
+} -LoadedDriver -Reason 'service-config.txt'
+Invoke-Case 'a module row from before device readiness cannot bind the capture' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace("$kdReady`r`n$kdModuleBlock", "$kdModuleBlock$kdReady`r`n")
+} -LoadedDriver -Reason 'loaded-module query'
+Invoke-Case 'a module row after the release summary cannot bind the capture' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdModuleBlock, '') + $kdModuleBlock
+} -LoadedDriver -Reason 'loaded-module query'
+Invoke-Case 'a different command cannot supply the loaded module path' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdModuleRow, "10: kd> lmv m KNHV*`r`n$kdModuleRow")
+} -LoadedDriver -Reason 'loaded module record'
+Invoke-Case 'unloaded module output cannot supply the loaded module path' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdModuleRow, "Unloaded modules:`r`n$kdModuleRow")
+} -LoadedDriver -Reason 'loaded module record'
+Invoke-Case 'duplicate loaded module rows block an ambiguous candidate' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdModuleRow, "$kdModuleRow`r`n$kdModuleRow")
+} -LoadedDriver -Reason 'loaded module record'
+Invoke-Case 'a service config for another name cannot bind this capture' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.service_config = $fixture.logs.service_config.Replace($serviceName, 'KNHVOther')
+} -LoadedDriver -Reason 'expected kernel service'
+Invoke-Case 'a sibling KNHV module cannot bind the isolated candidate' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace(' KNHV_NestedTest ', ' KNHV_NestedTest_Old ')
+} -LoadedDriver -Reason 'loaded module record'
+Invoke-Case 'a path with a parent segment is outside the supported candidate format' 'blocked' 2 {
+    param($fixture)
+    $fixture.expected_image_path = 'C:\Other\..\Target Probes\KNHV-NestedTest.sys'
+} -LoadedDriver -Reason 'absolute'
+Invoke-Case 'a definitive pool release failure remains visible in the loaded driver gate' 'fail' 1 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace(
+        'client=1 generation=9 source=1 released=1', 'client=1 generation=9 source=1 released=0')
+} -LoadedDriver -Reason 'pool release failed'
+Invoke-Case 'a different candidate cannot supply the requested driver failure' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.service_config = $fixture.logs.service_config.Replace(
+        $candidateImagePath, 'C:\Old Copy\KNHV-NestedTest.sys')
+    $fixture.logs.kd = $fixture.logs.kd.Replace(
+        'client=1 generation=9 source=1 released=1', 'client=1 generation=9 source=1 released=0')
+} -LoadedDriver -Reason 'SCM driver path'
+Invoke-Case 'a module query after session activity does not establish the probe identity' 'blocked' 2 {
+    param($fixture)
+    $firstRelease = "[KNHV] probe session release: client=1 generation=9 source=1 released=1`r`n"
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdModuleBlock, '').
+        Replace($firstRelease, "$firstRelease$kdModuleBlock")
+} -LoadedDriver -Reason 'loaded-module query'
 
 Write-Host "Probe evidence tests: $($checks.passed) passed, $($checks.failed) failed"
 if ($checks.failed -ne 0) { exit 1 }
