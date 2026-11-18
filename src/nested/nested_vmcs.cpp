@@ -7,6 +7,8 @@ namespace {
 constexpr u64 kMask16 = ~0xFFFFULL;
 constexpr u64 kMask32 = ~0xFFFFFFFFULL;
 constexpr u32 kPrimaryActivateSecondary = 1U << 31;
+constexpr u32 kExitReasonEntryFailure = 1U << 31U;
+constexpr u64 kEntryEventValid = 1ULL << 31U;
 
 constexpr FieldRule kFieldRules[] = {
     // keep the original positions stable for the existing VMCS12 ABI
@@ -47,7 +49,7 @@ constexpr FieldRule kFieldRules[] = {
     {0x4008U, 4, 1, FieldControlNone, 0, kMask32, 0},
     {0x400AU, 4, 1, FieldControlNone, 0, kMask32, 0},
     {0x4014U, 4, 1, FieldControlNone, 0, kMask32, 0},
-    {0x4016U, 4, 1, FieldControlNone, 0, kMask32, 0},
+    {kVmcsFieldVmentryIntrInfo, 4, 1, FieldControlNone, 0, kMask32, 0},
     {0x4018U, 4, 1, FieldControlNone, 0, kMask32, 0},
     {0x401AU, 4, 1, FieldControlNone, 0, kMask32, 0},
     {0x401CU, 4, 1, FieldControlNone, 0, kMask32, 0},
@@ -352,6 +354,15 @@ void StoreVmcs12ExitFields(NestedVmcs12& vmcs, const Vmcs12ExitFields& fields) {
     SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitIntrErrorCode, fields.interruption_error_code);
     SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitIdtVectoringInfo, fields.idt_vectoring_info);
     SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitIdtVectoringErrorCode, fields.idt_vectoring_error_code);
+
+    // a failed entry leaves the injection armed for a retry
+    if ((fields.reason & kExitReasonEntryFailure) != 0) return;
+    const auto* rule = FindFieldRule(kVmcsFieldVmentryIntrInfo);
+    if (rule == nullptr) return;
+    const u64 info = vmcs.fields[FieldIndex(rule)];
+    if ((info & kEntryEventValid) != 0) {
+        WriteStoredField(vmcs, *rule, info & ~kEntryEventValid);
+    }
 }
 
 bool StoreVmcs12GuestExecutionState(NestedVmcs12& vmcs, u64 rip, u64 rsp, u64 rflags,

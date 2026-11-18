@@ -15,12 +15,16 @@ constexpr u64 kL0Generation = 7;
 constexpr u64 kVmcs02Id = 0x100;
 constexpr u64 kSequence = 19;
 
-bool Launch(NestedFixture& fixture, u64 owner_epoch) {
+bool PrepareEntry(NestedFixture& fixture, u64 owner_epoch) {
     knhv::NestedAdmissionDecision admission = {};
     return knhv::BuildSyntheticNestedAdmission(owner_epoch, &admission) &&
            knhv::BindNestedAdmission(&fixture.cpu, &admission) && fixture.Start() &&
-           fixture.EntryState() && fixture.Run(knhv::VmxOpcode::Vmlaunch).action ==
-               knhv::NestedAction::EnterL2;
+           fixture.EntryState();
+}
+
+bool Launch(NestedFixture& fixture, u64 owner_epoch) {
+    return PrepareEntry(fixture, owner_epoch) &&
+           fixture.Run(knhv::VmxOpcode::Vmlaunch).action == knhv::NestedAction::EnterL2;
 }
 
 bool Prepare(const NestedFixture& fixture, knhv::NestedExecutionContext& context) {
@@ -427,6 +431,61 @@ void CheckDeviceGuestExecutionState(TestState& state) {
               fixture.Exit() && Readback(fixture, knhv::kVmcsFieldGuestRsp, 0));
 }
 
+void CheckLegacyExitConsumesEntryEvent(TestState& state) {
+    NestedFixture fixture;
+    constexpr u64 valid = 1ULL << 31U;
+    constexpr u64 software_exception = 0x603;
+    constexpr u64 stored_error_code = 0x1234;
+    const bool entered = fixture.Start() && fixture.EntryState() &&
+        fixture.WriteField(knhv::kVmcsFieldVmentryIntrInfo, valid | software_exception)
+            .status == knhv::HvStatus::Success &&
+        fixture.WriteField(knhv::kVmcsFieldVmentryInstructionLength, 1).status ==
+            knhv::HvStatus::Success &&
+        fixture.WriteField(knhv::kVmcsFieldVmentryExceptionErrorCode, stored_error_code)
+            .status == knhv::HvStatus::Success &&
+        fixture.Run(knhv::VmxOpcode::Vmlaunch).action == knhv::NestedAction::EnterL2;
+    Check(state, "a legacy exit clears only the valid bit of the programmed entry event",
+          entered && fixture.Exit() &&
+              Readback(fixture, knhv::kVmcsFieldVmentryIntrInfo, software_exception) &&
+              Readback(fixture, knhv::kVmcsFieldVmentryExceptionErrorCode, stored_error_code) &&
+              Readback(fixture, knhv::kVmcsFieldVmentryInstructionLength, 1));
+}
+
+void CheckDeviceExitConsumesEntryEvent(TestState& state) {
+    NestedFixture fixture;
+    constexpr u64 valid = 1ULL << 31U;
+    constexpr u64 interrupt_vector = 0x40;
+    const bool entered = PrepareEntry(fixture, kOwnerEpoch) &&
+        fixture.WriteField(knhv::kVmcsFieldGuestRflags, 0x202).status == knhv::HvStatus::Success &&
+        fixture.WriteField(knhv::kVmcsFieldVmentryIntrInfo, valid | interrupt_vector).status ==
+            knhv::HvStatus::Success &&
+        fixture.Run(knhv::VmxOpcode::Vmlaunch).action == knhv::NestedAction::EnterL2;
+    auto request = DeviceEptRequest(fixture.cpu.generation, 1);
+    request.packet.flags |= knhv::kNestedExitPacketFlagHasGuestExecutionState;
+    request.packet.guest_rip = 0x1000;
+    request.packet.guest_rsp = 0x2000;
+    auto invalid = request;
+    invalid.packet.guest_rflags = 0;
+    knhv::InterruptState interrupt = {};
+    knhv::HvSyntheticExitV2Out response = {};
+    u64 last_sequence = 0;
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                 interrupt, invalid, response);
+    Check(state, "a rejected exit preserves the armed injection and sequence",
+          entered && response.status == NestedExecutionStatus::InvalidParameter &&
+              last_sequence == 0 && fixture.cpu.l2_running != 0 &&
+              Readback(fixture, knhv::kVmcsFieldVmentryIntrInfo, valid | interrupt_vector));
+
+    knhv::DispatchSyntheticExitV2(fixture.cpu, kL0Generation, last_sequence,
+                                 interrupt, request, response);
+    Check(state, "a committed exit consumes the injection in the v2 session",
+          response.status == NestedExecutionStatus::Success && last_sequence == 1 &&
+              Readback(fixture, knhv::kVmcsFieldVmentryIntrInfo, interrupt_vector));
+    Check(state, "VMRESUME with IF clear does not reuse a previous external interrupt",
+          Readback(fixture, knhv::kVmcsFieldGuestRflags, 2) &&
+              fixture.Run(knhv::VmxOpcode::Vmresume).action == knhv::NestedAction::EnterL2);
+}
+
 knhv::HvSyntheticExitV2In DeviceEventRequest(u64 generation, u64 sequence) {
     auto request = DeviceEptRequest(generation, sequence);
     auto& packet = request.packet;
@@ -601,6 +660,8 @@ void RunSyntheticReflectionContract(TestState& state) {
     CheckDeviceCurrentSlotAndSequenceExhaustion(state);
     CheckDeviceRejectsUnboundVpid(state);
     CheckDeviceGuestExecutionState(state);
+    CheckLegacyExitConsumesEntryEvent(state);
+    CheckDeviceExitConsumesEntryEvent(state);
     CheckDeviceRejectsMalformedGuestEvents(state);
     CheckDeviceGuestEventsSurviveResume(state);
     CheckExitSnapshotCanRequireEntryRepair(state);

@@ -31,6 +31,7 @@ constexpr knhv::u64 kPrimaryActivateSecondary = 1ULL << 31;
 constexpr knhv::u64 kV2GuestRip = 0x1200U;
 constexpr knhv::u64 kV2GuestRsp = 0x2800U;
 constexpr knhv::u64 kV2GuestRflags = 0x202U;
+constexpr knhv::u64 kSoftwareEntryEventInfo = (4ULL << 8U) | 0x80ULL;
 using knhv::probe::MakeInstruction;
 
 struct ProbeState {
@@ -521,13 +522,13 @@ bool CheckGuestOperandSequence(HANDLE device, knhv::u64& request_id,
            checks.page_end_preserved;
 }
 
-bool CheckSoftwareEventLengthRejected(HANDLE device, knhv::u64& request_id,
-                                      const knhv::HvSessionKey& session,
-                                      ProbeState* state) {
-    constexpr knhv::u64 software_event = (1ULL << 31U) | (4ULL << 8U) | 0x80ULL;
+bool PrepareSoftwareEntryEvent(HANDLE device, knhv::u64& request_id,
+                               const knhv::HvSessionKey& session,
+                               ProbeState* state) {
+    constexpr knhv::u64 valid = 1ULL << 31U;
     const VmcsFieldValue fields[] = {
         {"VMWRITE software entry event", knhv::kVmcsFieldVmentryIntrInfo,
-         software_event},
+         valid | kSoftwareEntryEventInfo},
         {"VMWRITE invalid software event length",
          knhv::kVmcsFieldVmentryInstructionLength, 16U},
     };
@@ -550,7 +551,7 @@ bool CheckSoftwareEventLengthRejected(HANDLE device, knhv::u64& request_id,
         return false;
     }
     return WriteVmcsField(device, &request_id, session,
-        {"VMWRITE clear software entry event", knhv::kVmcsFieldVmentryIntrInfo, 0},
+        {"VMWRITE corrected software event length", knhv::kVmcsFieldVmentryInstructionLength, 2U},
         state);
 }
 
@@ -613,7 +614,7 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
             return false;
         }
     }
-    if (!CheckSoftwareEventLengthRejected(device, *request_id, session, state)) {
+    if (!PrepareSoftwareEntryEvent(device, *request_id, session, state)) {
         return false;
     }
 
@@ -657,6 +658,8 @@ bool RunNestedSequence(HANDLE device, knhv::u64* request_id,
          exit_record.guest_linear},
         {"VMREAD reflected guest physical address", knhv::kVmcsFieldGuestPhysicalAddress,
          exit_record.guest_physical},
+        {"VMREAD consumed entry event", knhv::kVmcsFieldVmentryIntrInfo,
+         kSoftwareEntryEventInfo},
     };
     for (const auto& field : exit_fields) {
         if (!ExpectVmcsReadback(device, *request_id, session, field, state)) return false;

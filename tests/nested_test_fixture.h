@@ -5,19 +5,28 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <utility>
 
 namespace knhv_tests {
 
 struct NestedFixture {
+private:
+    struct Storage {
+        std::array<std::uint8_t, 65536> bytes{};
+        knhv::NestedVcpu cpu{};
+    };
+    const std::unique_ptr<Storage> storage = std::make_unique<Storage>();
+
+public:
     static constexpr std::uint64_t kVmxonOperand = 0x100;
     static constexpr std::uint64_t kVmcsAOperand = 0x108;
     static constexpr std::uint64_t kVmcsBOperand = 0x110;
     static constexpr std::uint64_t kVmcsA = 0x3000;
     static constexpr std::uint64_t kVmcsB = 0x4000;
 
-    std::array<std::uint8_t, 65536> bytes{};
-    knhv::NestedVcpu cpu{};
+    std::array<std::uint8_t, 65536>& bytes = storage->bytes;
+    knhv::NestedVcpu& cpu = storage->cpu;
     std::uint64_t inaccessible_page = ~0ULL;
 
     NestedFixture() {
