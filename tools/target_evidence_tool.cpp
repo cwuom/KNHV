@@ -51,9 +51,11 @@ struct Options {
         knhv::TargetEvidenceProfile::Unknown;
     knhv::TargetEvidenceStage stage = knhv::TargetEvidenceStage::Inventory;
     std::uint64_t expected_generation = 0U;
+    std::array<knhv::u8, knhv::kTargetEvidenceWireDigestSize> expected_artifact{};
     bool profile_set = false;
     bool stage_set = false;
     bool generation_set = false;
+    bool artifact_set = false;
     bool allow_test_root = false;
     bool help = false;
 };
@@ -68,16 +70,18 @@ void PrintUsage() {
            " [--out report.json]\n"
         << "KNHV_EvidenceTool --gate-snapshot path --profile profile"
            " --stage stage [--expected-generation value]"
-           " [--out report.json]\n"
+           " [--expected-artifact-sha256 digest] [--out report.json]\n"
         << "KNHV_EvidenceTool --gate path --profile profile --stage stage"
-           " [--expected-generation value] [--out report.json]\n"
+           " [--expected-generation value] [--expected-artifact-sha256 digest]"
+           " [--out report.json]\n"
         << "KNHV_EvidenceTool --verify-signature path"
            " [--allow-test-root] [--out report.json]\n"
         << "  profiles: native-intel-l0, whp-managed, external-l0,"
            " synthetic-lab\n"
         << "  stages: inventory, preflight, capability, boot, nested,"
            " device, performance, reliability, release\n"
-        << "  non-synthetic release gates require --expected-generation\n"
+        << "  non-synthetic release gates require --expected-generation"
+           " and --expected-artifact-sha256\n"
         << "  emit-synthetic creates laboratory evidence only; it never"
            " asserts hardware ownership\n"
         << "  snapshot commands only encode or verify supplied evidence; they"
@@ -111,6 +115,27 @@ bool ParseUnsigned(std::wstring_view text, std::uint64_t& value) {
     }
     value = static_cast<std::uint64_t>(parsed);
     return true;
+}
+
+int HexDigit(wchar_t digit) {
+    if (digit >= L'0' && digit <= L'9') return digit - L'0';
+    if (digit >= L'a' && digit <= L'f') return digit - L'a' + 10;
+    if (digit >= L'A' && digit <= L'F') return digit - L'A' + 10;
+    return -1;
+}
+
+bool ParseArtifactDigest(std::wstring_view text,
+                         std::array<knhv::u8, knhv::kTargetEvidenceWireDigestSize>& digest) {
+    if (text.size() != 2U * digest.size()) return false;
+    bool nonzero = false;
+    for (std::size_t index = 0U; index < digest.size(); ++index) {
+        const int high = HexDigit(text[2U * index]);
+        const int low = HexDigit(text[2U * index + 1U]);
+        if (high < 0 || low < 0) return false;
+        digest[index] = static_cast<knhv::u8>(16 * high + low);
+        nonzero |= digest[index] != 0U;
+    }
+    return nonzero;
 }
 
 bool ParseProfile(std::wstring_view text,
@@ -242,6 +267,16 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options,
                 return false;
             }
             options.generation_set = true;
+        } else if (argument == L"--expected-artifact-sha256") {
+            if (options.artifact_set) {
+                error = "duplicate --expected-artifact-sha256";
+                return false;
+            }
+            if (index + 1 >= argc || !ParseArtifactDigest(argv[++index], options.expected_artifact)) {
+                error = "invalid --expected-artifact-sha256";
+                return false;
+            }
+            options.artifact_set = true;
         } else if (argument == L"--out") {
             if (!TakePath(index, argc, argv, options.output)) {
                 error = "--out needs a path";
@@ -259,26 +294,31 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options,
         error = "an operation is required";
         return false;
     }
-    if ((options.operation == Operation::Gate ||
-        options.operation == Operation::GateSnapshot) &&
-        options.profile == knhv::TargetEvidenceProfile::Unknown) {
+    const bool gate = options.operation == Operation::Gate ||
+                      options.operation == Operation::GateSnapshot;
+    if (gate && options.profile == knhv::TargetEvidenceProfile::Unknown) {
         error = options.operation == Operation::Gate
                     ? "--gate requires --profile"
                     : "--gate-snapshot requires --profile";
         return false;
     }
-    if ((options.operation == Operation::Gate ||
-        options.operation == Operation::GateSnapshot) &&
-        !options.stage_set) {
+    if (gate && !options.stage_set) {
         error = options.operation == Operation::Gate
                     ? "--gate requires --stage"
                     : "--gate-snapshot requires --stage";
         return false;
     }
-    if (options.operation != Operation::Gate &&
-        options.operation != Operation::GateSnapshot &&
-        (options.profile_set || options.stage_set || options.generation_set)) {
+    if (!gate && (options.profile_set || options.stage_set || options.generation_set)) {
         error = "profile, stage, and generation apply only to gate operations";
+        return false;
+    }
+    if (!gate && options.artifact_set) {
+        error = "--expected-artifact-sha256 applies only to gate operations";
+        return false;
+    }
+    if (gate && options.stage == knhv::TargetEvidenceStage::Release &&
+        options.profile != knhv::TargetEvidenceProfile::SyntheticLab && !options.artifact_set) {
+        error = "non-synthetic release requires --expected-artifact-sha256";
         return false;
     }
     if (options.operation != Operation::VerifySignature &&
@@ -602,6 +642,32 @@ bool WriteReport(const fs::path& path, const std::string& text,
     return true;
 }
 
+int WriteGateVerdict(const Options& options, const char* operation,
+                     const knhv::TargetEvidenceManifest& manifest,
+                     knhv::TargetEvidenceGateResult gate) {
+    constexpr auto artifact_flag = knhv::kTargetEvidenceFlagArtifactsVerified;
+    const auto missing_artifact_flag = artifact_flag & ~manifest.flags;
+    if (gate.status == knhv::HvStatus::Success && options.artifact_set &&
+        (missing_artifact_flag != 0U || std::memcmp(manifest.artifact_hash,
+            options.expected_artifact.data(), options.expected_artifact.size()) != 0)) {
+        gate.status = knhv::HvStatus::CapabilityMismatch;
+        gate.reason = static_cast<knhv::u32>(knhv::TargetEvidenceReason::ArtifactsUnverified);
+        gate.missing_flags |= missing_artifact_flag;
+    }
+    const bool passed = gate.status == knhv::HvStatus::Success;
+    const bool synthetic = manifest.profile == static_cast<knhv::u32>(
+        knhv::TargetEvidenceProfile::SyntheticLab);
+    const std::string report = BuildJson(operation, passed ? "pass" : "blocked",
+        knhv::TargetEvidenceReasonText(static_cast<knhv::TargetEvidenceReason>(gate.reason)),
+        options.input, &manifest, &gate, true, synthetic);
+    std::string error;
+    if (!WriteReport(options.output, report, error)) {
+        std::cerr << error << '\n';
+        return kExitIo;
+    }
+    return passed ? kExitSuccess : kExitBlocked;
+}
+
 int RunEmit(const Options& options) {
     const knhv::TargetEvidenceSnapshot snapshot = MakeSyntheticSnapshot();
     knhv::TargetEvidenceSnapshotResult snapshot_result{};
@@ -858,32 +924,21 @@ int RunGateSnapshot(const Options& options) {
                                     knhv::TargetEvidenceProfile::SyntheticLab);
         const bool result_valid =
             knhv::IsTargetEvidenceSnapshotGateResultValid(&result);
-        const bool passed =
-            result_valid &&
-            gate_status == knhv::TargetEvidenceSnapshotGateStatus::Success;
-        const bool blocked =
-            result_valid &&
-            gate_status ==
-                knhv::TargetEvidenceSnapshotGateStatus::GateBlocked;
+        if (result_valid &&
+            (gate_status == knhv::TargetEvidenceSnapshotGateStatus::Success ||
+             gate_status == knhv::TargetEvidenceSnapshotGateStatus::GateBlocked)) {
+            return WriteGateVerdict(options, "gate-snapshot", result.manifest, result.gate);
+        }
         const bool manifest_valid =
             knhv::IsTargetEvidenceManifestValid(&result.manifest);
-        const char* reason = nullptr;
-        if (passed || blocked) {
-            reason = knhv::TargetEvidenceReasonText(
-                static_cast<knhv::TargetEvidenceReason>(result.gate.reason));
-        } else {
-            reason = knhv::TargetEvidenceSnapshotGateStatusText(gate_status);
-        }
         const std::string report = BuildJson(
-            "gate-snapshot", passed ? "pass" : (blocked ? "blocked" : "fail"),
-            reason, options.input, manifest_valid ? &result.manifest : nullptr,
-            (passed || blocked) ? &result.gate : nullptr, true, synthetic);
+            "gate-snapshot", "fail", knhv::TargetEvidenceSnapshotGateStatusText(gate_status),
+            options.input, manifest_valid ? &result.manifest : nullptr,
+            nullptr, true, synthetic);
         if (!WriteReport(options.output, report, error)) {
             std::cerr << error << '\n';
             return kExitIo;
         }
-        if (passed) return kExitSuccess;
-        if (blocked) return kExitBlocked;
         return kExitInvalid;
     } catch (const std::bad_alloc&) {
         std::cerr << "snapshot sample allocation failed\n";
@@ -962,19 +1017,7 @@ int RunGate(const Options& options) {
         }
         return kExitInvalid;
     }
-    const bool passed = result.status == knhv::HvStatus::Success;
-    const std::string report = BuildJson(
-        "gate", passed ? "pass" : "blocked",
-        knhv::TargetEvidenceReasonText(
-            static_cast<knhv::TargetEvidenceReason>(result.reason)),
-        options.input, &manifest, &result, true,
-        manifest.profile == static_cast<knhv::u32>(
-                              knhv::TargetEvidenceProfile::SyntheticLab));
-    if (!WriteReport(options.output, report, error)) {
-        std::cerr << error << '\n';
-        return kExitIo;
-    }
-    return passed ? kExitSuccess : kExitBlocked;
+    return WriteGateVerdict(options, "gate", manifest, result);
 }
 
 int RunVerifySignature(const Options& options) {

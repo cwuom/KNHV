@@ -636,6 +636,14 @@ A blocked or malformed package returns a nonzero exit code and never becomes
 a release manifest. This command evaluates supplied evidence only; it does
 not acquire VMX ownership, start a driver, or touch devices.
 
+For a non-synthetic `release` gate, supply `--expected-artifact-sha256`
+alongside `--expected-generation`. Both `--gate` and `--gate-snapshot` accept
+one nonzero, 64-character hexadecimal digest from the independent deployment
+record. Use the same artifact or bundle digest convention as the collector.
+An omitted digest for non-synthetic release is a usage error. A different
+digest or missing verified-artifact evidence blocks an otherwise passing gate.
+Boot identity and the collector's authenticity require their own evidence.
+
 The synthetic command is a laboratory fixture only. A target collector must
 provide the real per-processor samples and a matching generation; malformed,
 truncated, or tampered packages are rejected before a manifest is written.

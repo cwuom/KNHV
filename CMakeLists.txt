@@ -735,6 +735,14 @@ if(KNHV_BUILD_EVIDENCE_TOOL)
         target_link_libraries(KNHV_EvidenceTool PRIVATE
                               ${_knhv_evidence_tool_standard_libraries})
     endif()
+    if(KNHV_BUILD_TESTS AND KNHV_WINDOWS_POWERSHELL)
+        add_test(NAME KNHV_TargetEvidenceCliTests
+            COMMAND "${KNHV_WINDOWS_POWERSHELL}" -NoProfile -NonInteractive
+                -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/target_evidence_cli_test.ps1"
+                -Executable "$<TARGET_FILE:KNHV_EvidenceTool>"
+                -FixtureDirectory "${CMAKE_CURRENT_BINARY_DIR}/target-evidence-cli-fixtures")
+        set_tests_properties(KNHV_TargetEvidenceCliTests PROPERTIES TIMEOUT 60)
+    endif()
 endif()
 
 # The WHP broker is intentionally capability-only in this build. It resolves
