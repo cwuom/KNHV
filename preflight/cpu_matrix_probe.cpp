@@ -12,7 +12,6 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -47,6 +46,17 @@ struct LogicalProcessor {
     WORD group = 0;
     std::uint32_t number = 0;
     std::uint32_t index = 0;
+
+    bool operator==(const LogicalProcessor& other) const noexcept {
+        return group == other.group && number == other.number &&
+               index == other.index;
+    }
+};
+
+struct ProcessorTopology {
+    std::vector<LogicalProcessor> processors;
+    std::uint32_t expected_count = 0;
+    DWORD error = ERROR_SUCCESS;
 };
 
 struct Options {
@@ -63,6 +73,7 @@ struct Collection {
     bool affinity_saved = false;
     bool affinity_restored = false;
     DWORD affinity_error = ERROR_SUCCESS;
+    DWORD topology_error = ERROR_SUCCESS;
 };
 
 struct CpuidResult {
@@ -190,18 +201,38 @@ void PrintUsage() {
         << "read-only per-processor CPUID matrix; no VMX, MSR, driver, or DMA\n";
 }
 
-std::vector<LogicalProcessor> EnumerateProcessors() {
-    std::vector<LogicalProcessor> processors;
+ProcessorTopology EnumerateProcessors() {
+    ProcessorTopology topology;
     const WORD group_count = GetActiveProcessorGroupCount();
+    topology.expected_count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (topology.expected_count == 0) {
+        topology.error = GetLastError();
+        if (topology.error == ERROR_SUCCESS) topology.error = ERROR_INVALID_DATA;
+        return topology;
+    }
+    if (group_count == 0) {
+        topology.error = ERROR_INVALID_DATA;
+        return topology;
+    }
+
     std::uint32_t index = 0;
     for (WORD group = 0; group < group_count; ++group) {
         const DWORD count = GetActiveProcessorCount(group);
+        if (count == 0 || count > kAffinityBits) {
+            topology.error = count == 0 ? GetLastError() : ERROR_INVALID_DATA;
+            if (topology.error == ERROR_SUCCESS) topology.error = ERROR_INVALID_DATA;
+            return topology;
+        }
         for (DWORD number = 0; number < count; ++number) {
-            processors.push_back(
+            topology.processors.push_back(
                 {group, static_cast<std::uint32_t>(number), index++});
         }
     }
-    return processors;
+    // compare with the independent total so a partial group list cannot qualify
+    if (topology.processors.size() != topology.expected_count) {
+        topology.error = ERROR_RETRY;
+    }
+    return topology;
 }
 
 void ReadCurrentProcessor(PROCESSOR_NUMBER& processor) {
@@ -376,12 +407,11 @@ knhv::CpuMatrixSample CollectSample(const LogicalProcessor& processor) {
 Collection CollectMatrix(const Options& options) {
     Collection result;
     result.collection_limit = options.max_processors;
-    const std::vector<LogicalProcessor> processors = EnumerateProcessors();
-    if (processors.size() > (std::numeric_limits<std::uint32_t>::max)()) {
-        result.expected_count = (std::numeric_limits<std::uint32_t>::max)();
-    } else {
-        result.expected_count = static_cast<std::uint32_t>(processors.size());
-    }
+    const auto topology = EnumerateProcessors();
+    result.expected_count = topology.expected_count;
+    result.topology_error = topology.error;
+    if (result.topology_error != ERROR_SUCCESS) return result;
+    const auto& processors = topology.processors;
     result.truncated = processors.size() > options.max_processors;
 
     GROUP_AFFINITY original{};
@@ -424,6 +454,12 @@ Collection CollectMatrix(const Options& options) {
     if (result.affinity_saved && !result.affinity_restored) {
         RestoreAffinity(original, result);
     }
+    const auto confirmed = EnumerateProcessors();
+    result.topology_error = confirmed.error;
+    if (result.topology_error == ERROR_SUCCESS &&
+        confirmed.processors != processors) {
+        result.topology_error = ERROR_RETRY;
+    }
     return result;
 }
 
@@ -457,6 +493,8 @@ std::string BuildJson(const Collection& collection,
            << (collection.affinity_restored ? "true" : "false") << ",\n"
            << "  \"affinity_error\":\""
            << Hex(collection.affinity_error) << "\",\n"
+           << "  \"topology_error\":\""
+           << Hex(collection.topology_error) << "\",\n"
            << "  \"summary\":{\"state\":\"" << StateText(summary.state)
            << "\",\"flags\":\"" << Hex(summary.flags)
            << "\",\"valid_count\":" << summary.valid_count
@@ -552,13 +590,17 @@ int main(int argc, char** argv) {
         summary_built && knhv::IsCpuMatrixSummaryValid(&summary);
     const bool uniform =
         model_valid && knhv::IsCpuMatrixUniform(&summary, kRequiredFeatures) &&
-        collection.affinity_restored && !collection.truncated;
+        collection.affinity_restored && !collection.truncated &&
+        collection.topology_error == ERROR_SUCCESS;
     const char* verdict = model_valid && uniform ? "pass" : "blocked";
-    const char* reason = !model_valid
-                             ? "capability matrix is structurally invalid"
-                         : uniform
-                             ? "all sampled processors are uniform"
-                             : "processor matrix is incomplete or lacks required features";
+    const char* reason = "processor matrix is incomplete or lacks required features";
+    if (uniform) {
+        reason = "all sampled processors are uniform";
+    } else if (collection.topology_error != ERROR_SUCCESS) {
+        reason = "processor topology query failed or changed during collection";
+    } else if (!model_valid) {
+        reason = "capability matrix is structurally invalid";
+    }
     const std::string json = BuildJson(collection, summary, model_valid,
                                        uniform, verdict, reason);
     if (!WriteOutput(options.output, json)) return kExitInvalid;

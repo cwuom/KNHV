@@ -107,6 +107,7 @@ bool HaveMatchingProcessorSamples(const CpuMatrixSample* cpu_samples,
                                   u32 count) {
     for (u32 cpu_index = 0U; cpu_index < count; ++cpu_index) {
         const auto& cpu = cpu_samples[cpu_index];
+        if (cpu.logical_index >= count) return false;
         u32 vmx_index = 0U;
         while (vmx_index < count &&
                vmx_samples[vmx_index].logical_index != cpu.logical_index) {

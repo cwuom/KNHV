@@ -571,8 +571,10 @@ produce acquire-native; unknown or conflicting evidence remains blocked.
 binds one user-mode thread to each active logical processor, records the
 observable CPUID feature set, restores the original affinity, and emits a
 `knhv-cpu-matrix-1` JSON file. A `pass` requires a complete uniform matrix with
-VMX and Invariant TSC; a blocked result is expected when a hypervisor owns VMX,
-affinity cannot be restored, or processors expose different features. VMX
+VMX and Invariant TSC. Group counts must match the system-wide active count
+before and after sampling. Failed queries or changed group counts are reported
+as `blocked` with a `topology_error` value. A blocked result is also expected
+if affinity cannot be restored or processors expose different features. VMX
 control MSRs, EPT/VPID, and IOMMU are reported as `unknown` because they need
 privileged target-side validation.
 
@@ -642,10 +644,10 @@ The target snapshot adapter is the boundary before the writer. It accepts a
 versioned snapshot plus raw per-processor CPU and VMX samples, recomputes both
 matrices and the owner decision from raw evidence, and checks the evidence
 generation before forwarding a candidate to the writer. Complete native Intel
-capabilities require CPUID VMX support and matching logical processor indices,
-group numbers, and group-local processor numbers across both matrices. The
-adapter runs on the host. Privileged collection and hardware execution run on
-the target.
+capabilities require CPUID VMX support, complete logical indices in the range
+`[0, processor_count)`, and matching processor groups and group-local numbers
+across both matrices. The adapter runs on the host. Privileged collection and
+hardware execution run on the target.
 
 The collector binding contract is the provenance boundary after package
 verification. A target-side collector supplies its identity, capture id,

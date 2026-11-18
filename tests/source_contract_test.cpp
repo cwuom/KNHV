@@ -976,13 +976,13 @@ void CheckCpuMatrixProbeContract(const fs::path& root, TestState& state) {
               Contains(presets, "KNHV_CpuMatrix") &&
               Contains(build_script, "KNHV_CpuMatrix.exe") &&
               Contains(readme, "KNHV_CpuMatrix.exe"));
-    Check(state, "CPU matrix probe restores affinity and records CPUID",
-          Contains(probe, "GetThreadGroupAffinity") &&
-              Contains(probe, "SetThreadGroupAffinity") &&
-              Contains(probe, "GetCurrentProcessorNumberEx") &&
-              Contains(probe, "__cpuidex") &&
-              Contains(probe, "knhv-cpu-matrix-1") &&
-              Contains(probe, "affinity_restored"));
+    Check(state, "CPU matrix verifies topology as well as per-processor CPUID",
+          ContainsInOrder(probe, {"GetCurrentProcessorNumberEx", "SetThreadGroupAffinity",
+              "__cpuidex", "GetThreadGroupAffinity", "knhv-cpu-matrix-1", "affinity_restored"}) &&
+          ContainsInOrder(probe, {"GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)",
+              "if (count == 0", "processors.size() != topology.expected_count",
+              "EnumerateProcessors();", "EnumerateProcessors();",
+              "collection.topology_error == ERROR_SUCCESS"}));
     Check(state, "CPU matrix probe never performs privileged bring-up",
           Contains(probe, "read_only") &&
               Contains(probe, "privileged_controls") &&

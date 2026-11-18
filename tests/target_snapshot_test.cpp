@@ -362,6 +362,19 @@ void CheckCrossMatrixCoverage(TestState& state) {
               result.status == static_cast<std::uint32_t>(
                                    Status::CoverageIncomplete));
 
+    auto sparse_cpu = cpu_samples;
+    sparse_cpu[1].logical_index = 2U;
+    auto sparse = MakeNativeCapability(sparse_cpu, other_index);
+    Check(state, "matching sparse processor indices cannot prove complete native coverage",
+          knhv::ValidateTargetEvidenceSnapshot(
+              &sparse, sparse_cpu.data(), 2U, other_index.data(), 2U) ==
+              Status::CoverageIncomplete);
+    sparse.verdict = static_cast<std::uint32_t>(knhv::TargetEvidenceVerdict::Blocked);
+    Check(state, "blocked evidence retains sparse samples without a complete capability flag",
+          knhv::BuildTargetEvidenceManifestFromSnapshot(
+              &sparse, sparse_cpu.data(), 2U, other_index.data(), 2U, &result) &&
+              (result.manifest.flags & knhv::kTargetEvidenceFlagCapabilityComplete) == 0U);
+
     auto remapped = vmx_samples;
     remapped[0].processor_number = 1U;
     remapped[1].processor_number = 0U;
@@ -399,14 +412,14 @@ void CheckCrossMatrixCoverage(TestState& state) {
 
     auto grouped_cpu = cpu_samples;
     grouped_cpu[1].processor_group = 1U;
-    grouped_cpu[1].processor_number = 0U;
+    grouped_cpu[1].processor_number = 11U;
     auto reordered = vmx_samples;
     reordered[0] = vmx_samples[1];
     reordered[0].processor_group = 1U;
-    reordered[0].processor_number = 0U;
+    reordered[0].processor_number = 11U;
     reordered[1] = vmx_samples[0];
     snapshot = MakeNativeCapability(grouped_cpu, reordered);
-    Check(state, "snapshot accepts reordered samples across groups",
+    Check(state, "snapshot accepts reordered samples with sparse group-local processor numbers",
           knhv::ValidateTargetEvidenceSnapshot(
               &snapshot, grouped_cpu.data(), 2U, reordered.data(), 2U) ==
               Status::Success);
