@@ -13,11 +13,6 @@ using namespace knhv;
 constexpr ULONG kProbeReadbackTag = 0x5250454BU;
 constexpr u32 kResidentPageCount = kVmxProbeGuestPageCount + kVmxProbeEptTableCount;
 constexpr VmxProbeEptIdentity kSelfCheckIdentity{{1, 1, 0}, 1, 0};
-constexpr VmxProbePageRole kPayloadRoles[kVmxProbeGuestPageCount] = {
-    VmxProbePageRole::Code, VmxProbePageRole::Stack, VmxProbePageRole::Result,
-    VmxProbePageRole::GuestTable, VmxProbePageRole::GuestTable,
-    VmxProbePageRole::GuestTable, VmxProbePageRole::GuestTable,
-};
 
 struct ProbeSelftestStorage {
     static void* operator new(SIZE_T, void* storage) noexcept { return storage; }
@@ -36,6 +31,12 @@ static_assert(offsetof(ProbeSelftestStorage, image) == kResidentPageCount * PAGE
 struct ResidentProbeSelftestResult {
     NTSTATUS ept;
     NTSTATUS guest;
+    NTSTATUS combined;
+};
+
+struct ResidentEptReadback {
+    const ProbeSelftestStorage& storage;
+    const VmxProbeEptTableFrames& frames;
 };
 
 void* ResidentPage(ProbeSelftestStorage& storage, u32 index) {
@@ -49,18 +50,19 @@ void* ResidentPage(ProbeSelftestStorage& storage, u32 index) {
 bool ReadResidentProbeEntry(void* context, u64 physical, void* destination, u32 length) {
     if (context == nullptr || destination == nullptr || length != sizeof(u64) ||
         (physical % sizeof(u64)) != 0) return false;
-    const auto& storage = *static_cast<const ProbeSelftestStorage*>(context);
+    const auto& view = *static_cast<const ResidentEptReadback*>(context);
     for (u32 level = 0; level < kVmxProbeEptTableCount; ++level) {
-        const auto base = storage.image.frames.physical[level];
+        const auto base = view.frames.physical[level];
         if (physical < base || physical - base >= PAGE_SIZE) continue;
         RtlCopyMemory(destination,
-                      storage.ept_tables[level] + (physical - base), length);
+                      view.storage.ept_tables[level] + (physical - base), length);
         return true;
     }
     return false;
 }
 
-NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage) {
+NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage,
+                                  const GuestAddressSpace& space, NTSTATUS& combined) {
     VmxProbePageInventory inventory = {};
     inventory.identity = kSelfCheckIdentity;
     inventory.count = kResidentPageCount;
@@ -70,7 +72,8 @@ NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage) {
         const auto physical = static_cast<u64>(
             MmGetPhysicalAddress(ResidentPage(storage, index)).QuadPart);
         if (index < kVmxProbeGuestPageCount) {
-            inventory.pages[index] = {VmxProbeGuestPageGpa(index), physical, kPayloadRoles[index]};
+            inventory.pages[index] = {
+                VmxProbeGuestPageGpa(index), physical, kVmxProbeGuestPageRoles[index]};
         } else {
             inventory.pages[index] = {0, physical, VmxProbePageRole::Control};
             frames.physical[index - kVmxProbeGuestPageCount] = physical;
@@ -85,22 +88,30 @@ NTSTATUS VerifyResidentProbeTables(ProbeSelftestStorage& storage) {
     for (u32 level = 0; level < kVmxProbeEptTableCount; ++level) {
         RtlCopyMemory(storage.ept_tables[level], storage.image.entries[level], PAGE_SIZE);
     }
-    const Ept12Memory readback{&storage, ReadResidentProbeEntry};
-    return VerifyVmxProbeEptTableCopy(storage.image, readback)
-               ? STATUS_SUCCESS : STATUS_DATA_ERROR;
+    ResidentEptReadback view{storage, frames};
+    const Ept12Memory readback{&view, ReadResidentProbeEntry};
+    if (!VerifyVmxProbeEptTableCopy(storage.image, readback)) return STATUS_DATA_ERROR;
+    combined = VerifyVmxProbeCombinedTranslations(space, storage.guest_tables,
+        inventory, eptp, kEptMaxPhysicalAddressBits, readback)
+                   ? STATUS_SUCCESS : STATUS_DATA_ERROR;
+    return STATUS_SUCCESS;
 }
 
 ResidentProbeSelftestResult RunResidentProbeSelftest() {
     void* pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ProbeSelftestStorage),
                                  kProbeReadbackTag);
-    if (pool == nullptr) return {STATUS_INSUFFICIENT_RESOURCES, STATUS_INSUFFICIENT_RESOURCES};
+    if (pool == nullptr) {
+        return {STATUS_INSUFFICIENT_RESOURCES, STATUS_INSUFFICIENT_RESOURCES,
+                STATUS_INSUFFICIENT_RESOURCES};
+    }
     auto* storage = new (pool) ProbeSelftestStorage;
     const auto space = PrepareVmxProbeGuestTables(storage->guest_tables);
     const NTSTATUS guest = VerifyVmxProbeGuestTranslations(space, storage->guest_tables)
                                ? STATUS_SUCCESS : STATUS_DATA_ERROR;
-    const NTSTATUS ept = VerifyResidentProbeTables(*storage);
+    NTSTATUS combined = STATUS_INVALID_DEVICE_STATE;
+    const NTSTATUS ept = VerifyResidentProbeTables(*storage, space, combined);
     ExFreePoolWithTag(pool, kProbeReadbackTag);
-    return {ept, guest};
+    return {ept, guest, combined};
 }
 
 }  // namespace
@@ -116,6 +127,10 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver_object,
                        static_cast<ULONG>(selftest.guest),
                        NT_SUCCESS(selftest.guest) ? knhv::kVmxProbeGuestTablePages : 0U,
                        NT_SUCCESS(selftest.guest) ? knhv::kVmxProbePayloadPageCount : 0U);
+    KNHV_PASSIVE_PRINT("[KNHV] probe combined walk: status=0x%08lX tables=%u leaves=%u\n",
+                       static_cast<ULONG>(selftest.combined),
+                       NT_SUCCESS(selftest.combined) ? knhv::kVmxProbeGuestTablePages : 0U,
+                       NT_SUCCESS(selftest.combined) ? knhv::kVmxProbePayloadPageCount : 0U);
     return knhv::KnHvInitializeControlDriver(driver_object, registry_path,
                                              TRUE);
 }

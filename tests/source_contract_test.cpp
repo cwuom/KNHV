@@ -180,19 +180,22 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
         Source(root, "src/test_driver/nested_test_driver.cpp", state);
     Check(state, "isolated EPT self-test reads back from the owned table destinations",
           ContainsInOrder(test_driver,
-              {"bool ReadResidentProbeEntry", "physical - base >= PAGE_SIZE",
-               "storage.ept_tables[level] + (physical - base)",
+              {"bool ReadResidentProbeEntry", "view.frames.physical[level]",
+               "physical - base >= PAGE_SIZE", "view.storage.ept_tables[level] + (physical - base)",
                "NTSTATUS VerifyResidentProbeTables", "MmGetPhysicalAddress(ResidentPage(storage, index))",
                "BuildVmxProbeEptImage", "RtlCopyMemory(storage.ept_tables[level]",
                "storage.image.entries[level], PAGE_SIZE",
-               "VerifyVmxProbeEptTableCopy(storage.image, readback)"}) &&
+               "ResidentEptReadback view{storage, frames}",
+               "VerifyVmxProbeEptTableCopy(storage.image, readback)",
+               "VerifyVmxProbeCombinedTranslations(space, storage.guest_tables"}) &&
               !Contains(test_driver, "MmMapIoSpace") && !Contains(test_driver, "__vmx"));
     Check(state, "isolated EPT self-test releases its temporary pages before device publication",
           ContainsInOrder(test_driver,
               {"ResidentProbeSelftestResult RunResidentProbeSelftest()", "ExAllocatePool2(POOL_FLAG_NON_PAGED",
                "PrepareVmxProbeGuestTables(storage->guest_tables)",
                "VerifyVmxProbeGuestTranslations(space, storage->guest_tables)",
-               "VerifyResidentProbeTables(*storage)", "ExFreePoolWithTag(pool, kProbeReadbackTag)",
+               "VerifyResidentProbeTables(*storage, space, combined)",
+               "ExFreePoolWithTag(pool, kProbeReadbackTag)",
                "NTSTATUS DriverEntry", "RunResidentProbeSelftest()",
                "return knhv::KnHvInitializeControlDriver"}));
     Check(state, "failed isolated registration returns the slot without publishing its key",

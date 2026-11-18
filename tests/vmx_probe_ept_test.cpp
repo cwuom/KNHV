@@ -332,6 +332,55 @@ void CheckGuestPageTables(TestState& state) {
           !knhv::VerifyVmxProbeGuestTranslations(space, *tables));
 }
 
+void CheckCombinedProbeTranslations(TestState& state) {
+    auto inventory = MakeImageInventory();
+    for (knhv::u32 index = 0; index < knhv::kVmxProbeGuestPageCount; ++index) {
+        inventory.pages[index].guest_physical -= kImageWindow;
+    }
+    auto tables = std::make_unique<knhv::VmxProbeGuestPageTables>();
+    const auto space = knhv::PrepareVmxProbeGuestTables(*tables);
+    auto resident = std::make_unique<knhv::VmxProbeEptImage>();
+    const auto eptp = MakeEptp();
+    const bool prepared = knhv::BuildVmxProbeEptImage(
+        inventory, kIdentity, eptp, kPhysicalBits, kTableFrames, *resident);
+    const knhv::Ept12Memory memory{resident.get(), ReadImageEntry};
+    const auto verify = [&] {
+        return knhv::VerifyVmxProbeCombinedTranslations(
+            space, *tables, inventory, eptp, kPhysicalBits, memory);
+    };
+    Check(state, "combined probe walk resolves private page tables and final payload frames",
+          prepared && verify());
+
+    auto& leaves = resident->entries[3];
+    const auto root = leaves[4];
+    leaves[4] = leaves[5];
+    Check(state, "combined probe walk rejects a guest table routed to another owned table",
+          !verify());
+    leaves[4] = root;
+    const auto result = leaves[3];
+    leaves[3] = leaves[2];
+    Check(state, "combined probe walk rejects a result routed to the equally writable stack",
+          !verify());
+    leaves[3] = result & ~knhv::kEptPermissionWrite;
+    Check(state, "combined probe walk requires EPT write access for the result",
+          !verify());
+    leaves[3] = result;
+    leaves[1] |= knhv::kEptPermissionWrite;
+    Check(state, "combined probe walk rejects an overly permissive EPT code leaf",
+          !verify());
+    leaves[1] &= ~knhv::kEptPermissionWrite;
+    tables->entries[0][0] = 0x2003;
+    Check(state, "combined probe walk rejects a payload page as a guest table",
+          !verify());
+    tables->entries[0][0] = 0x5003;
+    inventory.pages[1].guest_physical = 0x4000;
+    inventory.pages[3].guest_physical = 0x2000;
+    const bool rebuilt = knhv::BuildVmxProbeEptImage(
+        inventory, kIdentity, eptp, kPhysicalBits, kTableFrames, *resident);
+    Check(state, "combined probe walk rejects swapped guest-table and stack registrations",
+          rebuilt && !verify());
+}
+
 }  // namespace
 
 void RunVmxProbeEptContract(TestState& state) {
@@ -342,6 +391,7 @@ void RunVmxProbeEptContract(TestState& state) {
     CheckTreeImageRejections(state);
     CheckTableReadback(state);
     CheckGuestPageTables(state);
+    CheckCombinedProbeTranslations(state);
 }
 
 }  // namespace knhv_tests

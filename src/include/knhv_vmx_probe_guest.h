@@ -13,6 +13,11 @@ constexpr u64 kVmxProbeCodeGpa = VmxProbeGuestPageGpa(0);
 constexpr u64 kVmxProbeStackGpa = VmxProbeGuestPageGpa(1);
 constexpr u64 kVmxProbeResultGpa = VmxProbeGuestPageGpa(2);
 constexpr u64 kVmxProbeGuestTableBase = VmxProbeGuestPageGpa(kVmxProbePayloadPageCount);
+constexpr VmxProbePageRole kVmxProbeGuestPageRoles[kVmxProbeGuestPageCount] = {
+    VmxProbePageRole::Code, VmxProbePageRole::Stack, VmxProbePageRole::Result,
+    VmxProbePageRole::GuestTable, VmxProbePageRole::GuestTable,
+    VmxProbePageRole::GuestTable, VmxProbePageRole::GuestTable,
+};
 
 struct VmxProbeGuestPageTables {
     u64 entries[kVmxProbeGuestTablePages][kVmxProbeEptEntriesPerTable];
@@ -23,5 +28,12 @@ GuestAddressSpace PrepareVmxProbeGuestTables(VmxProbeGuestPageTables& tables);
 
 bool VerifyVmxProbeGuestTranslations(const GuestAddressSpace& space,
                                      const VmxProbeGuestPageTables& tables);
+
+// readback resolves only the separately registered EPT control frames
+bool VerifyVmxProbeCombinedTranslations(const GuestAddressSpace& space,
+                                        const VmxProbeGuestPageTables& tables,
+                                        const VmxProbePageInventory& inventory,
+                                        const EptpConfig& eptp, u32 physical_bits,
+                                        const Ept12Memory& readback);
 
 }  // namespace knhv
