@@ -130,11 +130,13 @@ void CheckRoundTrip(TestState& state) {
           Rejected(run.Authorize(kResumeRequest, kTimer)));
     run.WriteSlots(kRun.ticket, 0);
     const auto reads_before_first = run.Backing().read_calls;
+    const auto lookups_before_first = run.Backing().lookup_calls;
     const auto first = run.Observe(kLaunchExit);
     Check(state, "the exact first exit awaits authorization without disclosing a continuation",
           first.action == VmxProbeRoundAction::AwaitResume && HasNoEntryPermit(first));
-    Check(state, "the first exit leaves table readback for the next entry check",
-          run.Backing().read_calls == reads_before_first);
+    Check(state, "the first exit resolves the result once and leaves tables for the next entry check",
+          run.Backing().read_calls == reads_before_first &&
+              run.Backing().lookup_calls == lookups_before_first + 1U);
     run.Backing().guest_copy.entries[3][3] |= (1ULL << 5) | (1ULL << 6);
     const auto permit = run.Authorize(kResumeRequest, kTimer);
     Check(state, "resume accepts guest A/D updates and uses the same deadline once",
@@ -791,6 +793,35 @@ void CheckChangedResumePayload(TestState& state) {
           rejects(kVmxProbePayloadCodeBytes));
 }
 
+void CheckFirstExitReadback(TestState& state) {
+    {
+        auto storage = std::make_unique<ProbeRun>();
+        auto& run = *storage;
+        const bool launched = run.Start();
+        run.WriteSlots(kRun.ticket, 0);
+        auto other = std::make_unique<ProbeBackingFixture>(kRun.identity, run.code, run.result);
+        const auto lookups_before = run.Backing().lookup_calls;
+        const auto rejected = run.trip.Observe(kLaunchExit, other->View());
+        Check(state, "the first exit rejects a substitute owner without looking up any payload",
+              launched && Rejected(rejected) && other->read_calls == 0 && other->lookup_calls == 0 &&
+                  run.Backing().lookup_calls == lookups_before && Rejected(run.Observe(kLaunchExit)) &&
+                  ConfirmRecoveryForEntry(run, kLaunchRequest.entry_sequence,
+                                          kResumeRequest.entry_sequence));
+    }
+    {
+        auto storage = std::make_unique<ProbeRun>();
+        auto& run = *storage;
+        const bool launched = run.Start();
+        run.WriteSlots(kRun.ticket, 0);
+        run.Backing().result = &run.code;
+        const auto rejected = run.Observe(kLaunchExit);
+        Check(state, "the first exit rejects a changed result mapping despite the original marker",
+              launched && Rejected(rejected) && Rejected(run.Authorize(kResumeRequest, kTimer)) &&
+                  ConfirmRecoveryForEntry(run, kLaunchRequest.entry_sequence,
+                                          kResumeRequest.entry_sequence));
+    }
+}
+
 void CheckFinalExitBacking(TestState& state) {
     const auto rejects = [](auto mutate) {
         ProbeRun run;
@@ -915,6 +946,7 @@ void RunVmxProbeRoundTripContract(TestState& state) {
     CheckChangedEntryRegistration(state);
     CheckEntryVerificationSequence(state);
     CheckChangedResumePayload(state);
+    CheckFirstExitReadback(state);
     CheckFinalExitBacking(state);
     CheckFinalExitReadback(state);
     CheckRecoveryAfterResume(state);

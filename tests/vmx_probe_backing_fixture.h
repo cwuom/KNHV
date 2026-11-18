@@ -24,6 +24,7 @@ struct ProbeBackingFixture {
     knhv::VmxProbeCapabilityObservation vmcs_observation{};
     knhv::VmxProbeVmcsPage vmcs_page{};
     knhv::u64 read_calls = 0;
+    knhv::u64 lookup_calls = 0;
     const knhv::VmxProbePayloadPage* code;
     const knhv::VmxProbePayloadPage* result;
 

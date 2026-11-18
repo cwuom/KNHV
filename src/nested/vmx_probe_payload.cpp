@@ -251,13 +251,19 @@ VmxProbeBackingStatus VmxProbeRoundTrip::VerifyEntryBacking(
     return status;
 }
 
+bool VmxProbeRoundTrip::MatchesRetainedBackingRegistration(
+    const VmxProbeResidentBacking& backing) const {
+    return MatchesPageInventory(backing.inventory, retained_inventory_) &&
+           memcmp(backing.frames.physical, retained_frames_.physical,
+                  sizeof(retained_frames_.physical)) == 0 &&
+           backing.readback.context == retained_readback_.context &&
+           backing.readback.read == retained_readback_.read &&
+           backing.lookup_payload == retained_lookup_;
+}
+
 VmxProbeBackingStatus VmxProbeRoundTrip::CheckRetainedBacking(
     const VmxProbeResidentBacking& backing, u32 first_marker, u32 second_marker) const {
-    if (!MatchesPageInventory(backing.inventory, retained_inventory_) ||
-        memcmp(backing.frames.physical, retained_frames_.physical,
-               sizeof(retained_frames_.physical)) != 0 ||
-        backing.readback.context != retained_readback_.context ||
-        backing.readback.read != retained_readback_.read || backing.lookup_payload != retained_lookup_) {
+    if (!MatchesRetainedBackingRegistration(backing)) {
         return VmxProbeBackingStatus::EptRejected;
     }
     if (!MatchesProbeAddressSpace(backing.space, retained_space_)) {
@@ -364,7 +370,9 @@ VmxProbeRoundDecision VmxProbeRoundTrip::Observe(const VmxProbeRoundExit& observ
         if (status != VmxProbeBackingStatus::Ready) return {};
         return {VmxProbeRoundAction::Complete, 0, {}};
     }
-    if (!MatchesResultPage(*result_, request_.ticket, 0)) {
+    if (!MatchesRetainedBackingRegistration(backing) ||
+        ResolveResidentPayload(backing, kVmxProbeResultGpa, VmxProbePageRole::Result) != result_ ||
+        !MatchesResultPage(*result_, request_.ticket, 0)) {
         Abort();
         return {};
     }

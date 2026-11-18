@@ -111,7 +111,7 @@ public:
     // verify and retain the private pages before any operation could expose them to hardware
     bool RetainForHardware(const VmxProbeHardwareBinding& binding,
                            const VmxProbeResidentBacking& backing);
-    // after the final exit the owner keeps the retained pages stable until verification returns
+    // after each exit the owner keeps the retained pages stable until verification returns
     VmxProbeRoundDecision Observe(const VmxProbeRoundExit& observation,
                                    const VmxProbeResidentBacking& backing);
 
@@ -134,6 +134,7 @@ public:
 
 private:
     bool IsWithinTimeWindow(u64 now_tsc) const noexcept;
+    bool MatchesRetainedBackingRegistration(const VmxProbeResidentBacking& backing) const;
     VmxProbeBackingStatus CheckRetainedBacking(const VmxProbeResidentBacking& backing,
                                                 u32 first_marker, u32 second_marker) const;
 

@@ -656,7 +656,8 @@ bool ProbeBackingFixture::Read(void* context, knhv::u64 physical, void* destinat
 }
 
 const knhv::VmxProbePayloadPage* ProbeBackingFixture::Lookup(void* context, knhv::u64 frame) {
-    const auto& fixture = *static_cast<const ProbeBackingFixture*>(context);
+    auto& fixture = *static_cast<ProbeBackingFixture*>(context);
+    ++fixture.lookup_calls;
     if (frame == fixture.inventory_.pages[0].backing_physical) return fixture.code;
     if (frame == fixture.inventory_.pages[2].backing_physical) return fixture.result;
     return nullptr;
