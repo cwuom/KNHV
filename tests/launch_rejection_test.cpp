@@ -130,6 +130,13 @@ void CheckPublication(TestState& state) {
 void CheckRollbackDiagnostics(const fs::path& root, TestState& state) {
     const auto lifecycle = ReadText(root / "src/core/vmm.cpp", state);
     const auto crash = ReadText(root / "src/vmx/vmx_crash.cpp", state);
+    const auto capability = ReadText(root / "src/vmx/nested_capability_probe.cpp", state);
+    Check(state, "native capability publication rejects a complete matrix from a previous launch",
+          ContainsInOrder(capability, {"bool PublishNestedCapabilityObservation()",
+              "g_NestedCapabilityGeneration", "knhv::BuildVmxCapabilityMatrix(",
+              "if (matrix.valid_count != 0 && matrix.generation != generation)",
+              "knhv::NestedRuntimeReason::GenerationInvalid", "return false;",
+              "knhv::BuildNestedRuntimeProfile(", "g_NestedCapabilityMatrix = matrix;"}));
     Check(state, "early startup rejection runs rollback under the lifecycle owner",
           ContainsInOrder(lifecycle, {"auto rejectStart = [](NTSTATUS status)",
               "StopHypervisorInternal(true);", "return status;",

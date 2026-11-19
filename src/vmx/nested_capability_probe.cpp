@@ -106,8 +106,9 @@ bool PublishNestedCapabilityObservation() {
             if (first_eligible_cpu < 0) first_eligible_cpu = static_cast<int>(index);
             ++eligible_count;
         }
-        if (timer.generation == 0 || timer.generation != sample.generation ||
-            timer.logical_index != index) continue;
+        if (timer.generation == 0 || timer.generation != generation ||
+            timer.generation != sample.generation || timer.logical_index != index ||
+            timer.rate_shift > knhv::kVmxProbeTimerMaxRateShift) continue;
         ++timer_sample_count;
         if (timer.rate_shift < timer_min_shift) timer_min_shift = timer.rate_shift;
         if (timer.rate_shift > timer_max_shift) timer_max_shift = timer.rate_shift;
@@ -121,21 +122,26 @@ bool PublishNestedCapabilityObservation() {
         samples, sample_count, expected, &matrix);
     ExFreePoolWithTag(samples, TAG_HV00);
     if (!matrix_built) {
-        InitializeBlockedProfile(knhv::NestedRuntimeReason::MatrixInvalid,
-                                  expected);
+        InitializeBlockedProfile(knhv::NestedRuntimeReason::MatrixInvalid, 0);
+        return false;
+    }
+    if (matrix.valid_count != 0 && matrix.generation != generation) {
+        InitializeBlockedProfile(knhv::NestedRuntimeReason::GenerationInvalid, expected);
+        KNHV_PASSIVE_PRINT(
+            "[KNHV] nested capability generation mismatch: observed=%llu current=%llu\n",
+            matrix.generation, generation);
         return false;
     }
 
     const bool profile_built = knhv::BuildNestedRuntimeProfile(
         &matrix, false, &g_NestedRuntimeProfile);
-    g_NestedCapabilityMatrix = matrix;
-    MemoryBarrier();
     if (!profile_built ||
         !knhv::IsNestedRuntimeProfileValid(&g_NestedRuntimeProfile)) {
-        InitializeBlockedProfile(knhv::NestedRuntimeReason::MatrixInvalid,
-                                  expected);
+        InitializeBlockedProfile(knhv::NestedRuntimeReason::MatrixInvalid, 0);
         return false;
     }
+    g_NestedCapabilityMatrix = matrix;
+    MemoryBarrier();
 
     KNHV_PASSIVE_PRINT(
         "[KNHV] nested capability observation: state=%lu reason=%lu "

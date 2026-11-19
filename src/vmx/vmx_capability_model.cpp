@@ -73,8 +73,7 @@ bool SameControl(const VmxControlCapability& left,
 
 bool SameIdentity(const VmxCapabilitySample& left,
                   const VmxCapabilitySample& right) {
-    return left.generation == right.generation &&
-           left.vmx_basic == right.vmx_basic &&
+    return left.vmx_basic == right.vmx_basic &&
            left.feature_control == right.feature_control &&
            left.ept_vpid_cap == right.ept_vpid_cap &&
            SameControl(left.pin_controls, right.pin_controls) &&
@@ -373,6 +372,8 @@ bool BuildVmxCapabilityMatrix(const VmxCapabilitySample* samples,
             matrix->generation = sample.generation;
             continue;
         }
+        if (sample.generation != matrix->generation) return false;
+
         matrix->feature_intersection &= features;
         matrix->feature_union |= features;
         matrix->ept_vpid_intersection &= sample.ept_vpid_cap;

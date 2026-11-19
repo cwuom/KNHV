@@ -343,6 +343,18 @@ void CheckMatrixPath(TestState& state) {
               static_cast<std::uint32_t>(cpu_samples.size()), vmx_samples.data(),
               static_cast<std::uint32_t>(vmx_samples.size())) ==
               knhv::TargetEvidenceSnapshotStatus::GenerationMismatch);
+
+    auto previous = vmx_samples;
+    --previous[1].generation;
+    auto legacy = snapshot;
+    legacy.verdict = static_cast<std::uint32_t>(knhv::TargetEvidenceVerdict::Blocked);
+    legacy.vmx_matrix.state =
+        static_cast<std::uint32_t>(knhv::VmxCapabilityMatrixState::CompleteMixed);
+    legacy.vmx_matrix.flags &= ~knhv::kVmxMatrixIdentityUniform;
+    Check(state, "blocked snapshot rejects a previous generation hidden in a mixed matrix",
+          knhv::ValidateTargetEvidenceSnapshot(
+              &legacy, cpu_samples.data(), 2U, previous.data(), 2U) ==
+              knhv::TargetEvidenceSnapshotStatus::VmxEvidenceInvalid);
 }
 
 void CheckCrossMatrixCoverage(TestState& state) {

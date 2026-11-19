@@ -417,6 +417,15 @@ void CheckMatrixContract(TestState& state) {
                   knhv::VmxCapabilityMatrixState::CompleteMixed) &&
               !knhv::IsVmxCapabilityMatrixUniform(&matrix, 0, 0));
 
+    samples[1] = MakeSample(1);
+    ++samples[1].generation;
+    Check(state, "complete VMX matrix rejects samples from different generations",
+          !knhv::BuildVmxCapabilityMatrix(samples, 2, 2, &matrix) &&
+              !knhv::IsVmxCapabilityMatrixValid(&matrix));
+    Check(state, "partial VMX matrix also rejects mixed generations",
+          !knhv::BuildVmxCapabilityMatrix(samples, 2, 3, &matrix) &&
+              !knhv::IsVmxCapabilityMatrixValid(&matrix));
+
     auto failed = knhv::VmxCapabilitySample{};
     failed.size = sizeof(failed);
     failed.version = knhv::kVmxCapabilityContractVersion;
