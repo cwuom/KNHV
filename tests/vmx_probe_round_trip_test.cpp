@@ -9,10 +9,13 @@ namespace {
 
 using namespace knhv;
 
-constexpr VmxProbeRoundRequest kRun{{{123, 5, 0}, 91, 2}, 17, 0xA123B456U, 100, 200, 9};
+constexpr VmxProbeEptIdentity kRunIdentity{{123, 5, 0}, 91, 2};
+constexpr VmxProbeRoundRequest kRun{kRunIdentity, 17, 0xA123B456U, 100, 200,
+                                   kRunIdentity.generation};
 constexpr VmxProbeHardwareBinding kHardware{kRun.identity, kRun.launch_sequence, kProbeVmcsFrame,
                                             kProbeBackingEptPointer};
-constexpr VmxProbeTimerCapability kTimer{9, 2, kProbeBackingTimerRateShift};
+constexpr VmxProbeTimerCapability kTimer{kRun.capability_generation, kRun.identity.logical_index,
+                                         kProbeBackingTimerRateShift};
 constexpr VmxProbeEntryRequest kLaunchRequest{kRun.identity, 17, 110, VmxProbeRoundEntry::Launch};
 constexpr VmxProbeRoundExit kLaunchExit{
     kRun.identity, 17, 0x1000, 0x100A, VmxProbeRoundEntry::Launch, 10, 2, 130,
@@ -647,6 +650,26 @@ void CheckHardwareCapabilityRetention(TestState& state) {
           rejects([](auto& capture) { capture.timer = {}; }));
 }
 
+void CheckRequestedTimerGeneration(TestState& state) {
+    ProbeRun run;
+    auto request = kRun;
+    --request.capability_generation;
+    const bool prepared = run.Prepare() && run.trip.Begin(request, run.code, run.result);
+    auto& fixture = run.Backing();
+    const auto reads = fixture.read_calls;
+    auto stale = kTimer;
+    stale.generation = request.capability_generation;
+    const bool retained = prepared && run.Retain();
+    Check(state, "retention rejects a request for a prior timer capture before reading backing",
+          prepared && stale.rate_shift == fixture.vmcs_observation.timer.rate_shift &&
+              !retained && fixture.read_calls == reads);
+    Check(state, "a prior timer capture with the same rate cannot authorize entry",
+          prepared && Rejected(run.Authorize(kLaunchRequest, stale)));
+    run.trip.Abort();
+    Check(state, "rejecting a prior capture leaves trial pages releasable without hardware recovery",
+          prepared && run.trip.TryReleasePages());
+}
+
 void CheckHardwareRecovery(TestState& state) {
     ProbeRun run;
     using Step = VmxProbeRecoveryStep;
@@ -1063,6 +1086,7 @@ void RunVmxProbeRoundTripContract(TestState& state) {
     CheckHardwareBinding(state);
     CheckPrivateVmcsBinding(state);
     CheckHardwareCapabilityRetention(state);
+    CheckRequestedTimerGeneration(state);
     CheckHardwareRecovery(state);
     CheckRetainedVmcsEntries(state);
     CheckRetainedVmcsExits(state);

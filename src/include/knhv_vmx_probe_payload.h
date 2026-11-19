@@ -28,7 +28,7 @@ struct VmxProbeRoundRequest {
     // one physical TSC window covers both entries of the trial
     u64 start_tsc;
     u64 deadline_tsc;
-    // the timer capability sample has its own generation
+    // retention verifies this generation against the captured timer capability
     u64 capability_generation;
 };
 

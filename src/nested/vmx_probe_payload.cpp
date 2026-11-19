@@ -222,7 +222,8 @@ bool VmxProbeRoundTrip::RetainForHardware(const VmxProbeHardwareBinding& binding
     }
 
     const auto& observation = vmcs->observation;
-    if (observation.address.physical_bits != backing.space.max_physical_address_bits ||
+    if (observation.timer.generation != request_.capability_generation ||
+        observation.address.physical_bits != backing.space.max_physical_address_bits ||
         ClassifyVmxProbeCapabilityGaps(observation.sample, observation.timer, observation.address,
             binding.identity.generation, binding.identity.logical_index) != 0 ||
         !VerifyUnexposedVmxProbeVmcs(*vmcs, backing.inventory) ||
