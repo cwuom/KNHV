@@ -29,11 +29,6 @@ bool IsShootdownStateValidValue(u32 value) {
     return value <= static_cast<u32>(ShootdownStateKind::Quarantined);
 }
 
-bool IsContextShootdown(u32 type) {
-    return type == static_cast<u32>(ShootdownType::SingleContext) ||
-           type == static_cast<u32>(ShootdownType::SingleContextRetainGlobals);
-}
-
 void InitializeFreeLease(VpidLease* lease) {
     *lease = {};
     lease->size = sizeof(*lease);
@@ -69,7 +64,9 @@ bool ShootdownCoversVpid(const ShootdownState& state, u32 vpid) {
     if (state.type == static_cast<u32>(ShootdownType::AllContext)) {
         return true;
     }
-    return IsContextShootdown(state.type) && state.vpid == vpid;
+    // a lease may be reused only after invalidation that covers global translations
+    return state.type == static_cast<u32>(ShootdownType::SingleContext) &&
+           state.vpid == vpid;
 }
 
 bool IsVpidUsed(const VpidLease* existing, u32 count, u32 vpid) {
@@ -242,9 +239,6 @@ bool IsShootdownStateValid(const ShootdownState* state) {
     if (state_kind == ShootdownStateKind::Completed) {
         return state->acknowledged_cpu_mask == state->target_cpu_mask;
     }
-    if (state_kind == ShootdownStateKind::TimedOut) {
-        return state->acknowledged_cpu_mask != state->target_cpu_mask;
-    }
     return true;
 }
 
@@ -279,6 +273,7 @@ bool CompleteShootdown(ShootdownState* state, u64 now_tsc) {
         state->state != static_cast<u32>(ShootdownStateKind::Pending)) {
         return false;
     }
+    // the deadline bounds acceptance even if every target has acknowledged
     if (now_tsc > state->deadline_tsc) {
         state->state = static_cast<u32>(ShootdownStateKind::TimedOut);
         return false;

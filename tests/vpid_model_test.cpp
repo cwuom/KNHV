@@ -175,6 +175,55 @@ void CheckShootdownBounds(TestState& state) {
                                         knhv::ShootdownStateKind::Quarantined));
 }
 
+void CheckCompletedAcknowledgementsAfterDeadline(TestState& state) {
+    using namespace knhv;
+    auto lease = MakeLease(1, VpidLeaseState::Retiring);
+    constexpr u32 cpu = 2;
+    const auto request = MakeShootdown(ShootdownType::SingleContext, lease.vpid, 0, 1ULL << cpu);
+    ShootdownState flush{};
+    const bool acknowledged = BeginShootdown(&request, &flush) && AcknowledgeShootdown(&flush, cpu);
+    Check(state, "late completion preserves all acknowledgements in a valid timeout",
+          acknowledged && !CompleteShootdown(&flush, request.deadline_tsc + 1U) &&
+              flush.state == static_cast<u32>(ShootdownStateKind::TimedOut) &&
+              flush.acknowledged_cpu_mask == request.target_cpu_mask &&
+              IsShootdownStateValid(&flush));
+    Check(state, "a timed-out completion stays closed and does not release the VPID",
+          !AcknowledgeShootdown(&flush, cpu) && !CompleteShootdown(&flush, request.deadline_tsc) &&
+              !ReclaimVpid(&lease, lease.generation, &flush) &&
+              lease.state == static_cast<u32>(VpidLeaseState::Retiring));
+    Check(state, "a timeout with all acknowledgements can still enter quarantine",
+          QuarantineShootdown(&flush) &&
+              flush.state == static_cast<u32>(ShootdownStateKind::Quarantined) &&
+              flush.acknowledged_cpu_mask == request.target_cpu_mask &&
+              QuarantineVpid(&lease, lease.generation));
+    const auto another = MakeRequest(43, 8, 1);
+    VpidLease output{};
+    Check(state, "the allocator preserves the quarantined identifier",
+          AllocateVpid(&another, &lease, 1, &output) == VpidStatus::Exhausted);
+}
+
+void CheckVpidReclaimScope(TestState& state) {
+    using namespace knhv;
+    constexpr u32 cpu = 2;
+    const auto verify = [&](ShootdownType type, u32 flags, bool should_reclaim) {
+        auto lease = MakeLease(1, VpidLeaseState::Retiring);
+        const auto request = MakeShootdown(type, type == ShootdownType::AllContext ? 0 : lease.vpid,
+                                          flags, 1ULL << cpu);
+        ShootdownState flush{};
+        if (!BeginShootdown(&request, &flush) || !AcknowledgeShootdown(&flush, cpu) ||
+            !CompleteShootdown(&flush, request.deadline_tsc)) return false;
+        const bool reclaimed = ReclaimVpid(&lease, lease.generation, &flush);
+        const auto expected = should_reclaim ? VpidLeaseState::Free : VpidLeaseState::Retiring;
+        return reclaimed == should_reclaim && lease.state == static_cast<u32>(expected);
+    };
+    Check(state, "a completed operation that retains globals cannot release a VPID",
+          verify(ShootdownType::SingleContextRetainGlobals, kShootdownRetainGlobals, false));
+    Check(state, "an individual address invalidation cannot release a VPID",
+          verify(ShootdownType::SingleAddress, 0, false));
+    Check(state, "all-context invalidation can release the VPID with explicit opt-in",
+          verify(ShootdownType::AllContext, kShootdownAllowAllContext, true));
+}
+
 void CheckQuarantineAndInvalidInputs(TestState& state) {
     knhv::VpidLease lease = MakeLease(3);
     Check(state, "VPID quarantine preserves a live identifier for diagnosis",
@@ -202,6 +251,8 @@ void RunVpidModelContract(TestState& state) {
     CheckAllocation(state);
     CheckLeaseLifecycle(state);
     CheckShootdownBounds(state);
+    CheckCompletedAcknowledgementsAfterDeadline(state);
+    CheckVpidReclaimScope(state);
     CheckQuarantineAndInvalidInputs(state);
 }
 
