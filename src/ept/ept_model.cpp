@@ -115,11 +115,16 @@ const EptMapping* FindMapping(const EptMapping* mappings, u32 count,
     return nullptr;
 }
 
-bool IsProtectedTargetAddress(const EptMapping* mappings, u32 count,
-                              u64 target_address) {
+EptCompositionStatus CheckTargetAliases(const EptMapping* mappings, u32 count,
+                                        u64 target_address,
+                                        const u32* expected_memory_type) {
+    bool memory_type_conflict = false;
     for (u32 index = 0; index < count; ++index) {
         const auto& mapping = mappings[index];
-        if ((mapping.flags & kEptMappingFlagHostOwned) == 0 ||
+        const bool host_owned = (mapping.flags & kEptMappingFlagHostOwned) != 0;
+        const bool conflicting_type = expected_memory_type != nullptr &&
+                                      mapping.memory_type != *expected_memory_type;
+        if ((!host_owned && !conflicting_type) ||
             target_address < mapping.host_physical) {
             continue;
         }
@@ -127,10 +132,12 @@ bool IsProtectedTargetAddress(const EptMapping* mappings, u32 count,
         u64 span = 0;
         if (!MappingSpan(&mapping, &page_size, &span) ||
             target_address - mapping.host_physical < span) {
-            return true;
+            if (host_owned) return EptCompositionStatus::HostOwned;
+            memory_type_conflict = true;
         }
     }
-    return false;
+    return memory_type_conflict ? EptCompositionStatus::MemoryTypeConflict
+                                : EptCompositionStatus::Hit;
 }
 
 EptCompositionResult MakeCompositionResult(EptCompositionStatus status,
@@ -455,7 +462,8 @@ EptCompositionResult ResolveEptComposition(
         result.generation = 0;
         return result;
     }
-    if (IsProtectedTargetAddress(l1_mappings, l1_count, l1_guest_physical)) {
+    if (CheckTargetAliases(l1_mappings, l1_count, l1_guest_physical, nullptr) ==
+        EptCompositionStatus::HostOwned) {
         result.status = static_cast<u32>(EptCompositionStatus::HostOwned);
         return result;
     }
@@ -491,8 +499,10 @@ EptCompositionResult ResolveEptComposition(
         result.generation = 0;
         return result;
     }
-    if (IsProtectedTargetAddress(root_mappings, root_count, host_physical)) {
-        result.status = static_cast<u32>(EptCompositionStatus::HostOwned);
+    const auto alias_status = CheckTargetAliases(root_mappings, root_count,
+                                                 host_physical, &root_mapping->memory_type);
+    if (alias_status != EptCompositionStatus::Hit) {
+        result.status = static_cast<u32>(alias_status);
         return result;
     }
     result.status = static_cast<u32>(EptCompositionStatus::Hit);

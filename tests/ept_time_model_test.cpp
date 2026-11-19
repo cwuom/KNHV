@@ -323,6 +323,52 @@ void CheckEptCompositionIsolation(TestState& state) {
               (large_hit.flags & large_flags) == large_flags);
 }
 
+void CheckEptAliasMemoryTypes(TestState& state) {
+    using knhv::EptCompositionStatus;
+    constexpr auto read = knhv::kEptPermissionRead;
+    knhv::EptMapping l1[] = {
+        MakeMapping(0, 0x2000, 3, 0, read), MakeMapping(0x4000, 0x10000, 1, 0, read),
+    };
+    knhv::EptMapping root[] = {
+        MakeMapping(0x2000, 0x8000, 3, 0, read), MakeMapping(0x10000, 0x9000, 1, 0, read),
+    };
+    l1[1].memory_type = knhv::kEptMemoryTypeUc;
+    root[1].memory_type = knhv::kEptMemoryTypeUc;
+    knhv::EptCompositionQuery query{sizeof(query), knhv::kEptCompositionContractVersion,
+        1U, 0, static_cast<knhv::u32>(knhv::EptAccess::Read),
+        knhv::kEptCompositionRequireMemoryTypeMatch, {}};
+    const auto resolve = [&](knhv::u64 address) {
+        query.l2_guest_physical = address;
+        return knhv::ResolveEptComposition(l1, 2, root, 2, &query);
+    };
+    const auto is_conflict = [](const knhv::EptCompositionResult& result) {
+        return result.status == static_cast<knhv::u32>(EptCompositionStatus::MemoryTypeConflict) &&
+               result.host_physical == 0 && result.permissions == 0 &&
+               knhv::IsEptCompositionResultValid(&result);
+    };
+    Check(state, "EPT rejects conflicting cache types through either physical alias",
+          is_conflict(resolve(0x1000)) && is_conflict(resolve(0x4000)));
+    query.flags = 0;
+    Check(state, "relaxed EPT lookup still rejects a physical alias cache conflict",
+          is_conflict(resolve(0x1FFF)));
+
+    const auto before = resolve(0x0FFF);
+    const auto after = resolve(0x2000);
+    Check(state, "a cache alias conflict leaves adjacent physical addresses available",
+          before.status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
+              before.host_physical == 0x8FFF &&
+              after.status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
+              after.host_physical == 0xA000);
+
+    root[1].flags |= knhv::kEptMappingFlagHostOwned;
+    Check(state, "EPT keeps host ownership denial for a conflicting cache alias",
+          resolve(0x1000).status == static_cast<knhv::u32>(EptCompositionStatus::HostOwned));
+    root[1].flags &= ~knhv::kEptMappingFlagHostOwned;
+    root[1].memory_type = knhv::kEptMemoryTypeWb;
+    Check(state, "EPT still resolves same-type physical aliases",
+          resolve(0x1000).status == static_cast<knhv::u32>(EptCompositionStatus::Hit));
+}
+
 void CheckEptHookContract(TestState& state) {
     knhv::EptHookLease lease = {};
     lease.size = sizeof(lease);
@@ -715,6 +761,7 @@ void RunEptTimeModelContract(TestState& state) {
     CheckEptMappingContract(state);
     CheckEptCompositionContract(state);
     CheckEptCompositionIsolation(state);
+    CheckEptAliasMemoryTypes(state);
     CheckEptHookContract(state);
     CheckEptHookTransactionContract(state);
     CheckEptGenerationContract(state);
