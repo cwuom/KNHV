@@ -62,7 +62,8 @@ knhv::VmxCapabilitySample MakeVmxSample(std::uint32_t index,
     sample.processor_number = index;
     sample.status = knhv::kVmxCapabilitySampleCollected;
     sample.generation = generation;
-    sample.vmx_basic = 1ULL | knhv::kVmxBasicTrueControls;
+    sample.vmx_basic = 1ULL | knhv::kVmxBasicTrueControls |
+                       (4096ULL << 32U) | (6ULL << 50U);
     sample.feature_control = knhv::kVmxFeatureControlLock |
                              knhv::kVmxFeatureControlVmxonOutsideSmx;
     sample.ept_vpid_cap = knhv::kVmxEptVpidCapBasicEpt |
@@ -467,6 +468,37 @@ void CheckNativeFirmwareCapability(TestState& state) {
     }
 }
 
+void CheckNativeVmxRegionFormat(TestState& state) {
+    const std::array<knhv::CpuMatrixSample, 2> cpu_samples = {
+        MakeCpuSample(0U), MakeCpuSample(1U)};
+    constexpr knhv::u64 revision_and_controls = 1ULL | knhv::kVmxBasicTrueControls;
+    constexpr knhv::u64 unsupported_formats[] = {
+        6ULL << 50U,
+        (4097ULL << 32U) | (6ULL << 50U),
+        4096ULL << 32U,
+    };
+    using Status = knhv::TargetEvidenceSnapshotStatus;
+
+    for (const auto format : unsupported_formats) {
+        std::array<knhv::VmxCapabilitySample, 2> vmx_samples = {
+            MakeVmxSample(0U, 19U), MakeVmxSample(1U, 19U)};
+        for (auto& sample : vmx_samples) sample.vmx_basic = revision_and_controls | format;
+        auto snapshot = MakeNativeCapability(cpu_samples, vmx_samples);
+        Check(state, "native capability requires a supported VMX region format",
+              knhv::ValidateTargetEvidenceSnapshot(
+                  &snapshot, cpu_samples.data(), 2U, vmx_samples.data(), 2U) ==
+                  Status::CoverageIncomplete);
+
+        snapshot.verdict = static_cast<std::uint32_t>(knhv::TargetEvidenceVerdict::Blocked);
+        knhv::TargetEvidenceSnapshotResult result{};
+        Check(state, "blocked VMX region evidence remains readable without CapabilityComplete",
+              knhv::BuildTargetEvidenceManifestFromSnapshot(
+                  &snapshot, cpu_samples.data(), 2U, vmx_samples.data(), 2U, &result) &&
+                  result.status == static_cast<std::uint32_t>(Status::Success) &&
+                  (result.manifest.flags & knhv::kTargetEvidenceFlagCapabilityComplete) == 0U);
+    }
+}
+
 void CheckNativeCapabilityVendor(TestState& state) {
     std::array<knhv::CpuMatrixSample, 2> cpu_samples = {
         MakeCpuSample(0U), MakeCpuSample(1U)};
@@ -754,6 +786,7 @@ void RunTargetEvidenceSnapshotContract(TestState& state) {
     CheckMatrixPath(state);
     CheckCrossMatrixCoverage(state);
     CheckNativeFirmwareCapability(state);
+    CheckNativeVmxRegionFormat(state);
     CheckNativeCapabilityVendor(state);
     CheckReleaseAndOwnerPath(state);
     CheckOwnerEvidenceAgreement(state);

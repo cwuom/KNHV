@@ -149,6 +149,18 @@ bool HaveMatchingProcessorSamples(const CpuMatrixSample* cpu_samples,
     return true;
 }
 
+bool IsNativeVmxRegionFormatSupported(u64 basic) {
+    constexpr u32 kRegionSizeShift = 32U;
+    constexpr u64 kRegionSizeMask = 0x1FFFULL;
+    constexpr u64 kRegionPageBytes = 4096ULL;
+    constexpr u32 kMemoryTypeShift = 50U;
+    constexpr u64 kMemoryTypeMask = 0xFULL;
+    constexpr u64 kWriteBack = 6ULL;
+    const u64 bytes = (basic >> kRegionSizeShift) & kRegionSizeMask;
+    const u64 memory_type = (basic >> kMemoryTypeShift) & kMemoryTypeMask;
+    return bytes != 0U && bytes <= kRegionPageBytes && memory_type == kWriteBack;
+}
+
 bool IsCapabilityComplete(const TargetEvidenceSnapshot& snapshot,
                           const CpuMatrixSample* cpu_samples,
                           const VmxCapabilitySample* vmx_samples) {
@@ -163,6 +175,7 @@ bool IsCapabilityComplete(const TargetEvidenceSnapshot& snapshot,
     constexpr u32 kIntelVendorEbx = 0x756E6547U;
     constexpr u32 kIntelVendorEcx = 0x6C65746EU;
     constexpr u32 kIntelVendorEdx = 0x49656E69U;
+    // a complete uniform matrix has matching VMX_BASIC values on every processor
     return cpu.vendor_ebx == kIntelVendorEbx && cpu.vendor_ecx == kIntelVendorEcx &&
            cpu.vendor_edx == kIntelVendorEdx &&
            (cpu.flags & kCpuMatrixSummaryAllVmx) != 0U &&
@@ -171,7 +184,8 @@ bool IsCapabilityComplete(const TargetEvidenceSnapshot& snapshot,
                                         kVmxFeatureVmx | kVmxFeatureControlReady, 0U) &&
            cpu.sample_count == snapshot.vmx_matrix.sample_count &&
            HaveMatchingProcessorSamples(cpu_samples, vmx_samples,
-                                        cpu.sample_count);
+                                        cpu.sample_count) &&
+           IsNativeVmxRegionFormatSupported(vmx_samples[0].vmx_basic);
 }
 
 u32 BuildManifestFlags(const TargetEvidenceSnapshot& snapshot,

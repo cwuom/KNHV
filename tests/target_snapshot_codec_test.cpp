@@ -63,7 +63,8 @@ knhv::VmxCapabilitySample MakeVmxSample() {
     sample.processor_number = 0U;
     sample.status = knhv::kVmxCapabilitySampleCollected;
     sample.generation = 23U;
-    sample.vmx_basic = 1ULL | knhv::kVmxBasicTrueControls;
+    sample.vmx_basic = 1ULL | knhv::kVmxBasicTrueControls |
+                       (4096ULL << 32U) | (6ULL << 50U);
     sample.feature_control = knhv::kVmxFeatureControlLock |
                              knhv::kVmxFeatureControlVmxonOutsideSmx;
     sample.ept_vpid_cap = knhv::kVmxEptVpidCapBasicEpt |
@@ -132,9 +133,9 @@ void WriteHeader(knhv::u8* bytes,
 }
 
 void CheckAbiAndSizing(TestState& state) {
-    Check(state, "snapshot codec header ABI is fixed",
-          sizeof(knhv::TargetEvidenceSnapshotWireHeader) == 64U &&
-              knhv::kTargetEvidenceSnapshotWireHeaderSize == 64U);
+    static_assert(sizeof(knhv::TargetEvidenceSnapshotWireHeader) == 64U &&
+                  knhv::kTargetEvidenceSnapshotWireHeaderSize == 64U,
+                  "snapshot codec header ABI is fixed");
     Check(state, "snapshot codec reports bounded package sizes",
           knhv::GetTargetEvidenceSnapshotWireSize(0U, 0U) == 640U &&
               knhv::GetTargetEvidenceSnapshotWireSize(

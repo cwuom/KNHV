@@ -648,10 +648,12 @@ matrices and the owner decision from raw evidence, and checks the evidence
 generation before forwarding a candidate to the writer. Complete native Intel
 capabilities require the `GenuineIntel` vendor, CPUID VMX support and
 `IA32_FEATURE_CONTROL` locked with VMX enabled outside SMX on every processor.
-They also require complete logical indices in the range `[0, processor_count)`
-and matching processor groups and group-local numbers across both matrices.
-Blocked snapshots can retain firmware evidence for diagnosis. The adapter
-runs on the host. Privileged collection and hardware execution run on the target.
+The native driver requires `IA32_VMX_BASIC` to report a region size of 1 to 4096
+bytes and the write-back memory type. The CPU and VMX matrices must cover
+`[0, processor_count)` and agree on processor groups and group-local
+numbers. Blocked snapshots retain unsupported firmware or region values for
+diagnosis. The adapter runs on the host. Privileged collection and hardware
+execution run on the target.
 
 A native owner claim requires agreement with the attached CPU evidence. A
 hypervisor presence bit in a collected processor sample or a positive matrix
