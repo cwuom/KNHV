@@ -161,6 +161,41 @@ void CheckStaleInterruptDecision(TestState& state) {
               interrupts.next_sequence == 3);
 }
 
+void CheckNmiInjectionWindow(TestState& state) {
+    using knhv::InterruptStatus;
+    const auto nmi = MakeEvent(knhv::InterruptKind::Nmi, 2U, 1U);
+    constexpr knhv::u32 blocking[] = {
+        knhv::kInterruptBlockBySti, knhv::kInterruptBlockByMovSs, knhv::kInterruptBlockNmi,
+    };
+    for (const auto mask : blocking) {
+        auto interrupts = MakeState();
+        interrupts.virtual_apic_tpr = 0xFFU;
+        knhv::InterruptDecision selected{};
+        Check(state, "an unblocked NMI is eligible at the maximum TPR",
+              knhv::EnqueueInterrupt(&interrupts, &nmi) == InterruptStatus::Ready &&
+                  knhv::SelectInterrupt(&interrupts, 9U, &selected) == InterruptStatus::Ready);
+
+        interrupts.interruptibility = mask;
+        knhv::InterruptDecision waiting{};
+        Check(state, "NMI injection waits while its entry window is closed",
+              knhv::SelectInterrupt(&interrupts, 9U, &waiting) == InterruptStatus::Blocked &&
+                  waiting.action == static_cast<knhv::u32>(knhv::InterruptAction::WaitWindow));
+
+        auto late = interrupts;
+        Check(state, "an NMI blocked after selection cannot be consumed by commit",
+              !knhv::CommitInterruptInjection(&late, &selected) &&
+                  std::memcmp(&late, &interrupts, sizeof(late)) == 0);
+
+        interrupts.interruptibility = 0;
+        Check(state, "reopening the window lets the pending NMI commit exactly once",
+              knhv::SelectInterrupt(&interrupts, 9U, &selected) == InterruptStatus::Ready &&
+                  knhv::CommitInterruptInjection(&interrupts, &selected) &&
+                  interrupts.pending_count == 0U &&
+                  interrupts.interruptibility == knhv::kInterruptBlockNmi &&
+                  !knhv::CommitInterruptInjection(&interrupts, &selected));
+    }
+}
+
 void CheckDeadlineQueueHandoff(TestState& state) {
     using knhv::InterruptStatus;
     using knhv::NestedTimeResultCode;
@@ -365,6 +400,7 @@ void RunInterruptModelContract(TestState& state) {
     CheckEventQueue(state);
     CheckBlockingAndBounds(state);
     CheckStaleInterruptDecision(state);
+    CheckNmiInjectionWindow(state);
     CheckDeadlineQueueHandoff(state);
     CheckDeadlineQueueRetry(state);
     CheckDeadlineSampleGeneration(state);

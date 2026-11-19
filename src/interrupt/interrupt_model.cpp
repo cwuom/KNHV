@@ -51,13 +51,14 @@ u32 Priority(const InterruptEvent& event) {
 }
 
 bool IsBlocked(const InterruptState& state, const InterruptEvent& event) {
+    constexpr u32 kInterruptShadow = kInterruptBlockBySti | kInterruptBlockByMovSs;
     const auto kind = static_cast<InterruptKind>(event.kind);
     if (kind == InterruptKind::Nmi) {
-        return (state.interruptibility & kInterruptBlockNmi) != 0;
+        // explicit NMI injection also requires the instruction shadow to be clear
+        return (state.interruptibility & (kInterruptShadow | kInterruptBlockNmi)) != 0;
     }
     if (kind == InterruptKind::External || kind == InterruptKind::Virtual) {
-        if ((state.interruptibility &
-             (kInterruptBlockBySti | kInterruptBlockByMovSs)) != 0) {
+        if ((state.interruptibility & kInterruptShadow) != 0) {
             return true;
         }
         return (event.vector >> 4U) <= (state.virtual_apic_tpr >> 4U);
