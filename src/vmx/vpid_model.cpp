@@ -114,12 +114,24 @@ bool IsVpidLeaseValid(const VpidLease* lease) {
 VpidStatus AllocateVpid(const VpidRequest* request,
                         const VpidLease* existing, u32 existing_count,
                         VpidLease* lease) {
-    if (lease == nullptr) return VpidStatus::InvalidParameter;
-    InitializeFreeLease(lease);
-    if (!IsVpidRequestValid(request) || existing_count > kVpidMaxLeases ||
+    if (lease == nullptr || existing_count > kVpidMaxLeases ||
         (existing_count != 0 && existing == nullptr)) {
         return VpidStatus::InvalidParameter;
     }
+    const bool valid_request = IsVpidRequestValid(request);
+    bool in_place = false;
+    for (u32 index = 0; index < existing_count; ++index) {
+        if (lease != &existing[index]) continue;
+        if (!valid_request || !IsVpidLeaseValid(lease)) return VpidStatus::InvalidParameter;
+        if (lease->state != static_cast<u32>(VpidLeaseState::Free)) {
+            return VpidStatus::StateConflict;
+        }
+        in_place = true;
+        break;
+    }
+    // defer initialization of inventory slots until allocation succeeds
+    if (!in_place) InitializeFreeLease(lease);
+    if (!valid_request) return VpidStatus::InvalidParameter;
     for (u32 index = 0; index < existing_count; ++index) {
         if (!IsVpidLeaseValid(&existing[index])) {
             return VpidStatus::InvalidParameter;
@@ -139,6 +151,7 @@ VpidStatus AllocateVpid(const VpidRequest* request,
     for (u32 candidate = kVpidMinimum; candidate <= request->max_vpid;
          ++candidate) {
         if (IsVpidUsed(existing, existing_count, candidate)) continue;
+        if (in_place) InitializeFreeLease(lease);
         lease->vpid = candidate;
         lease->kind = request->kind;
         lease->state = static_cast<u32>(VpidLeaseState::Active);

@@ -118,6 +118,7 @@ struct ShootdownState {
 
 bool IsVpidRequestValid(const VpidRequest* request);
 bool IsVpidLeaseValid(const VpidLease* lease);
+// callers serialize the inventory and may use a valid free slot as the output
 VpidStatus AllocateVpid(const VpidRequest* request,
                         const VpidLease* existing, u32 existing_count,
                         VpidLease* lease);

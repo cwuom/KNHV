@@ -1,6 +1,7 @@
 #include "test_support.h"
 
 #include <array>
+#include <cstring>
 
 #include "knhv_vpid.h"
 
@@ -97,6 +98,69 @@ void CheckAllocation(TestState& state) {
     Check(state, "VPID allocator rejects duplicate live identifiers",
           knhv::AllocateVpid(&request, duplicate.data(), 2, &output) ==
               knhv::VpidStatus::Conflict);
+}
+
+void CheckInPlaceAllocation(TestState& state) {
+    using namespace knhv;
+    const auto request = MakeRequest(43, 8, 2);
+    const auto sameLease = [](const VpidLease& actual, const VpidLease& expected) {
+        return std::memcmp(&actual, &expected, sizeof(actual)) == 0;
+    };
+    const auto rejectsOccupied = [&](VpidLeaseState leaseState) {
+        std::array<VpidLease, 2> slots{MakeLease(2), MakeLease(1, leaseState)};
+        const auto before = slots[1];
+        return AllocateVpid(&request, slots.data(), 2, &slots[1]) == VpidStatus::StateConflict &&
+               sameLease(slots[1], before);
+    };
+    Check(state, "in-place VPID allocation preserves an active lease",
+          rejectsOccupied(VpidLeaseState::Active));
+    Check(state, "in-place VPID allocation preserves a lease awaiting invalidation",
+          rejectsOccupied(VpidLeaseState::Retiring));
+    Check(state, "in-place VPID allocation preserves a quarantined identifier",
+          rejectsOccupied(VpidLeaseState::Quarantined));
+
+    auto occupied = MakeLease(1);
+    const auto before = occupied;
+    Check(state, "invalid allocation requests cannot clear an occupied output slot",
+          AllocateVpid(nullptr, &occupied, 1, &occupied) == VpidStatus::InvalidParameter &&
+              sameLease(occupied, before));
+    occupied = before;
+    Check(state, "an oversized lease inventory is rejected without clearing the output slot",
+          AllocateVpid(&request, &occupied, kVpidMaxLeases + 1U, &occupied) ==
+              VpidStatus::InvalidParameter && sameLease(occupied, before));
+
+    auto malformed = MakeFreeLease();
+    malformed.flags = 1U;
+    const auto malformedBefore = malformed;
+    Check(state, "in-place allocation preserves a malformed inventory slot for diagnosis",
+          AllocateVpid(&request, &malformed, 1, &malformed) == VpidStatus::InvalidParameter &&
+              sameLease(malformed, malformedBefore));
+
+    std::array<VpidLease, 2> available{MakeLease(1), MakeFreeLease()};
+    Check(state, "in-place VPID allocation can use a valid free slot",
+          AllocateVpid(&request, available.data(), 2, &available[1]) == VpidStatus::Success &&
+              available[1].vpid == 2 && available[1].owner_id == request.owner_id &&
+              sameLease(available[0], before));
+    available[1] = MakeFreeLease();
+    const auto bounded = MakeRequest(43, 8, 1);
+    Check(state, "exhaustion keeps the in-place free slot available",
+          AllocateVpid(&bounded, available.data(), 2, &available[1]) == VpidStatus::Exhausted &&
+              sameLease(available[0], before) && sameLease(available[1], MakeFreeLease()));
+
+    struct ExtendedInventory {
+        std::array<VpidLease, 2> slots;
+        u64 extension;
+    } extended{available, 0x1234U};
+    auto& extendedSlot = extended.slots[1];
+    extendedSlot.size += sizeof(extended.extension);
+    const auto extendedBefore = extendedSlot;
+    Check(state, "a bad request preserves a validated free slot with an extended header",
+          AllocateVpid(nullptr, extended.slots.data(), 2, &extendedSlot) == VpidStatus::InvalidParameter &&
+              sameLease(extendedSlot, extendedBefore) && extended.extension == 0x1234U);
+    extendedSlot = extendedBefore;
+    Check(state, "exhaustion preserves a validated free slot with an extended header",
+          AllocateVpid(&bounded, extended.slots.data(), 2, &extendedSlot) == VpidStatus::Exhausted &&
+              sameLease(extendedSlot, extendedBefore) && extended.extension == 0x1234U);
 }
 
 void CheckLeaseLifecycle(TestState& state) {
@@ -249,6 +313,7 @@ void CheckQuarantineAndInvalidInputs(TestState& state) {
 
 void RunVpidModelContract(TestState& state) {
     CheckAllocation(state);
+    CheckInPlaceAllocation(state);
     CheckLeaseLifecycle(state);
     CheckShootdownBounds(state);
     CheckCompletedAcknowledgementsAfterDeadline(state);
