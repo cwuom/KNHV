@@ -40,6 +40,7 @@ NestedTscStatus EvaluateVmxTsc(const VmxTscTransform* transform,
 NestedTscStatus EvaluateNestedTsc(const VmxTscTransform* outer,
                                   const VmxTscTransform* inner,
                                   u64 physical_tsc, u64* guest_tsc);
+// a unit inner scale lets both offsets follow the same rounding in a single transform
 // software plans use both caller-owned transforms through EvaluateNestedTsc
 NestedTscStatus BuildNestedTscPlan(const VmxTscTransform* outer,
                                    const VmxTscTransform* inner,

@@ -86,9 +86,15 @@ NestedTscStatus BuildNestedTscPlan(const VmxTscTransform* outer,
     if (IsIdentity(effective_outer)) {
         candidate.kind = NestedTscPlanKind::HardwareSingle;
         candidate.hardware_transform = effective_inner;
-    } else if (IsIdentity(effective_inner)) {
+    } else if (effective_inner.multiplier_q48 == kNestedTscScaleOneQ48) {
         candidate.kind = NestedTscPlanKind::HardwareSingle;
         candidate.hardware_transform = effective_outer;
+        auto& combined = candidate.hardware_transform;
+        // both offsets follow the same rounding and wrap modulo 2^64
+        combined.offset += effective_inner.offset;
+        combined.controls =
+            (combined.controls & kNestedTscControlScaling) |
+            (combined.offset != 0 ? kNestedTscControlOffset : 0U);
     } else {
         candidate.kind = NestedTscPlanKind::SoftwareExact;
     }

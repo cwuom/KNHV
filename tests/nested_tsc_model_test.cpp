@@ -135,6 +135,55 @@ void CheckPlan(TestState& state) {
                   knhv::NestedTscStatus::Success && value == ~0ULL);
 }
 
+void CheckOffsetOnlyInnerPlan(TestState& state) {
+    using knhv::NestedTscPlanKind;
+    using knhv::NestedTscStatus;
+    struct Sample {
+        const char* name;
+        knhv::VmxTscTransform outer;
+        knhv::VmxTscTransform inner;
+        knhv::u64 multiplier;
+        knhv::u64 offset;
+        knhv::u32 controls;
+    };
+    const Sample samples[] = {
+        {"TSC plan adds two offsets modulo 64 bits",
+         {0, ~0ULL, kOffset, 0}, {0, 3, kOffset, 0}, kOne, 2, kOffset},
+        {"TSC plan removes the offset control when offsets cancel",
+         {0, ~0ULL, kOffset, 0}, {kOne, 1, kOffset | kScaling, 0}, kOne, 0, 0},
+        {"TSC plan preserves the outer fractional scale and offset wrap",
+         {kOne / 2, ~0ULL, kScaling | kOffset, 0}, {0, 3, kOffset, 0},
+         kOne / 2, 2, kScaling | kOffset},
+        {"TSC plan preserves a wide product when only scaling remains",
+         {~0ULL, 7, kScaling | kOffset, 0}, {0, ~6ULL, kOffset, 0},
+         ~0ULL, 0, kScaling},
+        {"TSC plan takes the effective offset after disabled fields are resolved",
+         {2 * kOne, 77, kScaling, 0}, {~0ULL, 5, kOffset, 0},
+         2 * kOne, 5, kScaling | kOffset},
+    };
+    constexpr knhv::u64 ticks[] = {0, 1, 3, 0x8000000000000000ULL, ~0ULL - 1, ~0ULL};
+    for (const auto& sample : samples) {
+        knhv::NestedTscPlan plan{};
+        const auto status = knhv::BuildNestedTscPlan(&sample.outer, &sample.inner, &plan);
+        const auto& transform = plan.hardware_transform;
+        Check(state, sample.name,
+              status == NestedTscStatus::Success && plan.kind == NestedTscPlanKind::HardwareSingle &&
+                  transform.multiplier_q48 == sample.multiplier && transform.offset == sample.offset &&
+                  transform.controls == sample.controls && transform.reserved == 0);
+        bool same_ticks = true;
+        for (const auto source : ticks) {
+            knhv::u64 planned = 0;
+            knhv::u64 reference = 0;
+            same_ticks = same_ticks &&
+                knhv::EvaluateVmxTsc(&transform, source, &planned) == NestedTscStatus::Success &&
+                knhv::EvaluateNestedTsc(&sample.outer, &sample.inner, source, &reference) ==
+                    NestedTscStatus::Success && planned == reference;
+        }
+        Check(state, "single-stage TSC plan matches two-stage reference samples",
+              same_ticks);
+    }
+}
+
 void CheckInvalidInput(TestState& state) {
     knhv::VmxTscTransform valid = {kOne, 0, kScaling, 0};
     const knhv::VmxTscTransform invalid[] = {
@@ -194,6 +243,7 @@ void RunNestedTscModelContract(TestState& state) {
     CheckSingleTransform(state);
     CheckNestedTransform(state);
     CheckPlan(state);
+    CheckOffsetOnlyInnerPlan(state);
     CheckInvalidInput(state);
 }
 
