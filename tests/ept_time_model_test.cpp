@@ -369,6 +369,94 @@ void CheckEptAliasMemoryTypes(TestState& state) {
           resolve(0x1000).status == static_cast<knhv::u32>(EptCompositionStatus::Hit));
 }
 
+knhv::EptCompositionQuery MakeReadCompositionQuery(knhv::u64 address) {
+    return {sizeof(knhv::EptCompositionQuery), knhv::kEptCompositionContractVersion,
+        1U, address, static_cast<knhv::u32>(knhv::EptAccess::Read),
+        knhv::kEptCompositionRequireMemoryTypeMatch, {}};
+}
+
+void CheckEptRangeCoverage(TestState& state) {
+    using knhv::EptCompositionStatus;
+    constexpr auto read = knhv::kEptPermissionRead;
+    auto l1 = MakeMapping(0, 0x2000, 3, 0, read);
+    knhv::EptMapping root[] = {
+        MakeMapping(0x2000, 0x8000, 3, 0, read), MakeMapping(0x3000, 0x9000, 2, 0, read),
+    };
+    auto query = MakeReadCompositionQuery(0x0FFF);
+    const auto range = [&](knhv::u64 bytes, knhv::u32 root_count = 1U) {
+        return knhv::ResolveEptCompositionRange(&l1, 1U, root, root_count, &query, bytes);
+    };
+    const auto point = knhv::ResolveEptComposition(&l1, 1U, root, 1U, &query);
+    const auto one = range(1U);
+    const auto crossing = range(2U);
+    Check(state, "EPT range resolves both bytes across pages in a single mapping",
+          std::memcmp(&point, &one, sizeof(point)) == 0 &&
+              crossing.status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
+              crossing.host_physical == 0x8FFF && knhv::IsEptCompositionResultValid(&crossing));
+
+    l1.page_count = 1U;
+    const auto inner_boundary = range(2U);
+    l1.page_count = 3U;
+    root[0].page_count = 1U;
+    const auto outer_boundary = range(2U, 2U);
+    Check(state, "EPT range requires one covering mapping at each layer",
+          inner_boundary.status == static_cast<knhv::u32>(EptCompositionStatus::NotPresent) &&
+              outer_boundary.status == static_cast<knhv::u32>(EptCompositionStatus::NotPresent) &&
+              knhv::IsEptCompositionResultValid(&inner_boundary) &&
+              knhv::IsEptCompositionResultValid(&outer_boundary));
+
+    constexpr knhv::u64 limit = 1ULL << knhv::kEptMaxPhysicalAddressBits;
+    l1 = MakeMapping(limit - knhv::kEptPageSize, 0x2000, 1, 0, read);
+    query.l2_guest_physical = limit - 1U;
+    Check(state, "an EPT range may end at the last physical byte",
+          range(1U).status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
+              range(1U).host_physical == 0x8FFF);
+    Check(state, "EPT range rejects zero length and both address overflow cases",
+          range(0U).status == static_cast<knhv::u32>(EptCompositionStatus::Invalid) &&
+              range(2U).status == static_cast<knhv::u32>(EptCompositionStatus::Invalid) &&
+              range(~0ULL).status == static_cast<knhv::u32>(EptCompositionStatus::Invalid));
+}
+
+void CheckEptRangeAliases(TestState& state) {
+    using knhv::EptCompositionStatus;
+    constexpr auto read = knhv::kEptPermissionRead;
+    knhv::EptMapping l1[] = {
+        MakeMapping(0, 0x200000, 1, 1, read), MakeMapping(0x800000, 0x201000, 1, 0, read),
+    };
+    knhv::EptMapping root[] = {
+        MakeMapping(0x200000, 0x400000, 1, 1, read), MakeMapping(0x800000, 0x401000, 1, 0, read),
+    };
+    l1[1].flags |= knhv::kEptMappingFlagHostOwned;
+    root[1].flags |= knhv::kEptMappingFlagHostOwned;
+    const auto query = MakeReadCompositionQuery(0);
+    const auto last = MakeReadCompositionQuery(0x1FFFFF);
+    const auto first_point = knhv::ResolveEptComposition(l1, 2, root, 2, &query);
+    const auto last_point = knhv::ResolveEptComposition(l1, 2, root, 2, &last);
+    const auto denied = [](const knhv::EptCompositionResult& result,
+                           EptCompositionStatus status) {
+        return result.status == static_cast<knhv::u32>(status) &&
+               knhv::IsEptCompositionResultValid(&result);
+    };
+    Check(state, "EPT scans the interior of both translated ranges for protected aliases",
+          first_point.status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
+              last_point.status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
+              denied(knhv::ResolveEptCompositionRange(l1, 2, root, 1, &query, 0x200000),
+                     EptCompositionStatus::HostOwned) &&
+              denied(knhv::ResolveEptCompositionRange(l1, 1, root, 2, &query, 0x200000),
+                     EptCompositionStatus::HostOwned));
+    root[1].flags &= ~knhv::kEptMappingFlagHostOwned;
+    root[1].memory_type = knhv::kEptMemoryTypeUc;
+    Check(state, "EPT range rejects cache conflicts at the last byte and in the interior",
+          denied(knhv::ResolveEptCompositionRange(l1, 1, root, 2, &query, 0x1001),
+                 EptCompositionStatus::MemoryTypeConflict) &&
+              denied(knhv::ResolveEptCompositionRange(l1, 1, root, 2, &query, 0x200000),
+                     EptCompositionStatus::MemoryTypeConflict));
+    const auto neighboring = knhv::ResolveEptCompositionRange(l1, 2, root, 2, &query, 0x1000);
+    Check(state, "EPT range remains available immediately before a denied alias",
+          neighboring.status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
+              neighboring.host_physical == 0x400000);
+}
+
 void CheckEptHookContract(TestState& state) {
     knhv::EptHookLease lease = {};
     lease.size = sizeof(lease);
@@ -762,6 +850,8 @@ void RunEptTimeModelContract(TestState& state) {
     CheckEptCompositionContract(state);
     CheckEptCompositionIsolation(state);
     CheckEptAliasMemoryTypes(state);
+    CheckEptRangeCoverage(state);
+    CheckEptRangeAliases(state);
     CheckEptHookContract(state);
     CheckEptHookTransactionContract(state);
     CheckEptGenerationContract(state);

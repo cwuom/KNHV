@@ -263,6 +263,12 @@ EptCompositionResult ResolveEptComposition(
     const EptMapping* l1_mappings, u32 l1_count,
     const EptMapping* root_mappings, u32 root_count,
     const EptCompositionQuery* query);
+// a hit covers byte_count bytes starting at the query address in stable snapshots
+// each layer must cover the entire range with a single input mapping
+EptCompositionResult ResolveEptCompositionRange(
+    const EptMapping* l1_mappings, u32 l1_count,
+    const EptMapping* root_mappings, u32 root_count,
+    const EptCompositionQuery* query, u64 byte_count);
 
 bool IsEptHookLeaseValid(const EptHookLease* lease);
 bool IsEptHookRequestValid(const EptHookRequest* request);
