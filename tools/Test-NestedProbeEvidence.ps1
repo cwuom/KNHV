@@ -10,7 +10,8 @@ param(
     [switch]$RequireResidentSessionLifecycle,
     [switch]$RequireVmcsPagePreparation,
     [string]$ExpectedDriverImagePath,
-    [switch]$RequireSyntheticQuarantine
+    [switch]$RequireSyntheticQuarantine,
+    [string]$ExpectedDriverBinary
 )
 
 Set-StrictMode -Version Latest
@@ -417,7 +418,8 @@ function Read-ScmConfigField([string[]]$Lines, [string]$Field) {
     return ($actual[0] -ireplace $prefix, '').Trim()
 }
 
-function Read-LoadedDriverEvidence([string]$Config, [string[]]$KdLines, [string]$ExpectedPath, [int]$Start) {
+function Read-LoadedDriverEvidence([string]$Config, [string[]]$KdLines, [string]$ExpectedPath, [int]$Start,
+                                   [hashtable]$ExpectedPe) {
     $configLines = $Config -split '\r?\n'
     if ((Read-ScmConfigField $configLines 'SERVICE_NAME') -ine $ServiceName -or
         (Read-ScmConfigField $configLines 'TYPE') -inotmatch '\A1[ \t]+KERNEL_DRIVER\z') {
@@ -435,28 +437,50 @@ function Read-LoadedDriverEvidence([string]$Config, [string[]]$KdLines, [string]
     $prompt = '^[ \t]*(?:[0-9]+:[ \t]*)?kd>[ \t]*'
     $query = $prompt + 'lmof[ \t]+m[ \t]+(?:KNHV\*|KNHV[-_]NestedTest)[ \t]*$'
     $address = '(?:[0-9a-f]{8,16}|[0-9a-f]{8}\x60[0-9a-f]{8})'
-    $row = '^[ \t]*' + $address + '[ \t]+' + $address + '[ \t]+(KNHV[-_]NestedTest)[ \t]+(.+)$'
+    $row = '^[ \t]*(' + $address + ')[ \t]+(' + $address + ')[ \t]+(KNHV[-_]NestedTest)[ \t]+(.+)$'
     $session = $kdRecordPrefix + 'probe session (?:backing|VMCS page|release):'
     $queryCount = 0
     $reading = $false
+    $sessionStart = $end
     $records = @(for ($i = $start + 1; $i -lt $end; ++$i) {
         $line = $KdLines[$i]
-        if ($line -cmatch $session) { break }
+        if ($line -cmatch $session) {
+            $sessionStart = $i
+            break
+        }
         if ($line -imatch $prompt) {
             $reading = $line -imatch $query
             if ($reading) { ++$queryCount }
         } elseif ($line -imatch '^[ \t]*Unloaded modules[ \t]*:') {
             $reading = $false
         } elseif ($reading -and $line -imatch $row) {
-            [ordered]@{ module = $Matches[1]; image_path = ConvertTo-IsolatedDriverImagePath $Matches[2] }
+            @{
+                start = [Convert]::ToUInt64($Matches[1].Replace([string][char]0x60, ''), 16)
+                end = [Convert]::ToUInt64($Matches[2].Replace([string][char]0x60, ''), 16)
+                module = $Matches[3]
+                image_path = ConvertTo-IsolatedDriverImagePath $Matches[4]
+                line_index = $i
+            }
         }
     })
     if ($queryCount -ne 1) { throw 'expected one WinDbg loaded-module query between readiness and session activity' }
     if ($records.Count -ne 1) { throw 'expected one WinDbg loaded module record for KNHV-NestedTest' }
-    if (![string]::Equals($records[0].image_path, $ExpectedPath, [StringComparison]::OrdinalIgnoreCase)) {
+    $record = $records[0]
+    if (![string]::Equals($record.image_path, $ExpectedPath, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'WinDbg loaded module path does not match the expected candidate path'
     }
-    return $records[0]
+    $loaded = [ordered]@{ module = $record.module; image_path = $record.image_path }
+    if ($null -ne $ExpectedPe) {
+        if ($record.start -eq 0 -or $record.end -le $record.start) {
+            throw 'invalid WinDbg loaded module address range'
+        }
+        $moduleName = 'KNHV-NestedTest'
+        $fields = Read-KdPeFields $KdLines ($record.line_index + 1) $sessionStart $moduleName
+        Assert-KdPeIdentity $fields $record $ExpectedPe $moduleName
+        $loaded.base_address = '0x{0:X16}' -f $record.start
+        $loaded.end_address = '0x{0:X16}' -f $record.end
+    }
+    return $loaded
 }
 
 $report = [ordered]@{
@@ -468,6 +492,7 @@ $report = [ordered]@{
     log_sha256 = [ordered]@{}
 }
 $needsLoadedDriver = $PSBoundParameters.ContainsKey('ExpectedDriverImagePath')
+$verifyLoadedPe = $PSBoundParameters.ContainsKey('ExpectedDriverBinary')
 $needsSessionLifecycle = $RequireResidentSessionLifecycle -or $RequireVmcsPagePreparation -or
     $RequireSyntheticQuarantine -or $needsLoadedDriver
 $needsResident = $RequireResidentSelftests -or $RequireVmxCapabilityObservation -or $needsSessionLifecycle
@@ -491,6 +516,7 @@ if ($RequireVmcsPagePreparation) {
     $report.vmcs_page_preparation = $null
 }
 if ($needsLoadedDriver) { $report.loaded_driver = $null }
+if ($verifyLoadedPe) { $report.archived_driver_pe = $null }
 if ($RequireSyntheticQuarantine) { $report.synthetic_quarantine_session = $null }
 try {
     $shaPattern = '\A[0-9a-fA-F]{64}\z'
@@ -499,6 +525,13 @@ try {
         throw 'invalid expected artifact or service identity'
     }
     if ($needsLoadedDriver) { $expectedPath = ConvertTo-IsolatedDriverImagePath $ExpectedDriverImagePath }
+    $expectedPe = $null
+    if ($verifyLoadedPe) {
+        if (!$needsLoadedDriver) { throw 'ExpectedDriverBinary requires ExpectedDriverImagePath' }
+        . (Join-Path $PSScriptRoot 'DriverImageEvidence.ps1')
+        $expectedPe = Read-ArchivedDriverPe $ExpectedDriverBinary $ExpectedDriverSha256
+        $report.archived_driver_pe = $expectedPe
+    }
     $captureFile = Read-CaptureArtifact $EvidenceDirectory 'capture.json'
     $report.capture_sha256 = $captureFile.sha256
     . (Join-Path $PSScriptRoot 'EvidenceJson.ps1')
@@ -535,7 +568,7 @@ try {
     if ($needsLoadedDriver) {
         $ready = Read-KdSelftestRecord $kdLines 'control device ready' 'nested=1'
         $readyIndex = [Array]::IndexOf($kdLines, $ready.Value)
-        $report.loaded_driver = Read-LoadedDriverEvidence $logs.service_config $kdLines $expectedPath $readyIndex
+        $report.loaded_driver = Read-LoadedDriverEvidence $logs.service_config $kdLines $expectedPath $readyIndex $expectedPe
     }
     $exitFields = @('caps_exit', 'v1_exit', 'v2_exit', 'stop_exit', 'service_query_exit')
     foreach ($key in $exitFields) {
@@ -639,6 +672,7 @@ try {
         }
     }
     if ($needsLoadedDriver) { $report.reason += ' with the expected loaded driver path' }
+    if ($verifyLoadedPe) { $report.reason += ' and matching resident PE fields' }
     $report.verdict = 'pass'
 } catch {
     $report.reason = $_.Exception.Message

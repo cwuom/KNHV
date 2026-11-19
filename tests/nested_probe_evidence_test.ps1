@@ -3,6 +3,7 @@ param([Parameter(Mandatory)][string]$FixtureDirectory)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'driver_pe_fixture.ps1')
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $tool = Join-Path $repoRoot 'tools/Test-NestedProbeEvidence.ps1'
 $driverHash = 'a' * 64
@@ -60,6 +61,16 @@ $kdModuleQuery = '10: kd> lmof m KNHV*'
 $kdModuleRow = 'fffff800`00100000 fffff800`0011e000 KNHV_NestedTest ' + $candidateImagePath
 $kdModuleBlock = (@($kdModuleQuery, 'start end module name',
     'fffff800`00080000 fffff800`000a0000 KNHV C:\Other\KNHV.sys', $kdModuleRow) -join "`r`n") + "`r`n"
+$kdPeBlock = (@(
+    '10: kd> !lmi KNHV_NestedTest'
+    'Loaded Module Info: [KNHV_NestedTest]'
+    '         Module: KNHV_NestedTest'
+    '   Base Address: fffff800`00100000'
+    '     Time Stamp: 638f9f4e (reproducible build)'
+    '           Size: 1e000'
+    '       CheckSum: 123456'
+    '     Image Type: MEMORY - Image read successfully from loaded memory.'
+) -join "`r`n") + "`r`n"
 $quarantineRecord = 'probe quarantine: client=11 generation=9'
 
 function Check([string]$Name, [bool]$Condition) {
@@ -140,13 +151,15 @@ function New-Fixture {
         encoding = 'utf8'
         expected_shift = 0
         expected_image_path = $candidateImagePath
+        expected_driver_sha256 = $driverHash
     }
 }
 
 function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
                      [scriptblock]$Mutate = {}, [switch]$Paging, [switch]$Resident,
                      [switch]$Vmx, [switch]$SessionLifecycle, [switch]$VmcsPage, [switch]$LoadedDriver,
-                     [switch]$Quarantine, [string]$Reason = '', [scriptblock]$ChangeCaptureJson) {
+                     [switch]$Quarantine, [string]$Reason = '', [scriptblock]$ChangeCaptureJson,
+                     [switch]$VerifyLoadedImage) {
     $fixture = New-Fixture
     $withSessions = $SessionLifecycle -or $VmcsPage -or $LoadedDriver -or $Quarantine
     if ($Resident -or $Vmx -or $withSessions) {
@@ -156,6 +169,7 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
     if ($VmcsPage) { $fixture.logs.kd += "$kdVmcsPage`r`n" }
     if ($LoadedDriver) {
         $fixture.logs.kd += "$kdReady`r`n$kdModuleBlock"
+        if ($VerifyLoadedImage) { $fixture.logs.kd += $kdPeBlock }
         $fixture.logs.service_config = (@('[SC] QueryServiceConfig SUCCESS',
             "SERVICE_NAME: $serviceName", '  TYPE : 1 KERNEL_DRIVER',
             ('  BINARY_PATH_NAME : "\??\' + $candidateImagePath + '"')) -join "`r`n") + "`r`n"
@@ -165,10 +179,16 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
         $session = 'probe session: client=11 generation=9 phase=1'
         $fixture.logs.v2 = $fixture.logs.v2.Replace($session, "$session`r`n$quarantineRecord")
     }
-    [void](& $Mutate $fixture)
     ++$script:caseSequence
     $directory = Join-Path $FixtureDirectory "case-$script:caseSequence-$fixtureRun"
     [void](New-Item -ItemType Directory -Path $directory -Force)
+    if ($VerifyLoadedImage) {
+        $fixture.driver_file = Join-Path $directory 'archive.sys'
+        New-CandidatePeFixture $fixture.driver_file 0x1e000
+        $fixture.expected_driver_sha256 = (Get-FileHash -LiteralPath $fixture.driver_file -Algorithm SHA256).Hash
+        $fixture.capture.driver_sha256 = $fixture.expected_driver_sha256
+    }
+    [void](& $Mutate $fixture)
     $encoding = switch ($fixture.encoding) {
         'utf16le' { [Text.UnicodeEncoding]::new($false, $true, $true) }
         'utf8bom' { [Text.UTF8Encoding]::new($true, $true) }
@@ -206,7 +226,7 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
     try {
         $arguments = @{
             EvidenceDirectory = $directory
-            ExpectedDriverSha256 = $driverHash
+            ExpectedDriverSha256 = $fixture.expected_driver_sha256
             ExpectedProbeSha256 = $probeHash
             ServiceName = $serviceName
         }
@@ -216,6 +236,7 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
         if ($SessionLifecycle) { $arguments.RequireResidentSessionLifecycle = $true }
         if ($VmcsPage) { $arguments.RequireVmcsPagePreparation = $true }
         if ($LoadedDriver) { $arguments.ExpectedDriverImagePath = $fixture.expected_image_path }
+        if ($VerifyLoadedImage) { $arguments.ExpectedDriverBinary = $fixture.driver_file }
         if ($Quarantine) { $arguments.RequireSyntheticQuarantine = $true }
         $output = & $tool @arguments | Out-String
         $code = $LASTEXITCODE
@@ -262,6 +283,12 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
             if ($LoadedDriver) {
                 $matches = $matches -and $report.loaded_driver.image_path -ieq $candidateImagePath -and
                     $report.log_sha256.service_config -ceq $fixture.capture.log_sha256.service_config
+            }
+            if ($VerifyLoadedImage) {
+                $matches = $matches -and $report.loaded_driver.base_address -ceq '0xFFFFF80000100000' -and
+                    $report.archived_driver_pe.time_date_stamp -eq 0x638f9f4e -and
+                    $report.archived_driver_pe.size_of_image -eq 0x1e000 -and
+                    $report.archived_driver_pe.checksum -eq 0x123456
             }
             if ($Quarantine) { $matches = $matches -and $report.synthetic_quarantine_session -ceq '11/9' }
         }
@@ -896,6 +923,40 @@ Invoke-Case 'a module query after session activity does not establish the probe 
     $fixture.logs.kd = $fixture.logs.kd.Replace($kdModuleBlock, '').
         Replace($firstRelease, "$firstRelease$kdModuleBlock")
 } -LoadedDriver -Reason 'loaded-module query'
+
+Invoke-Case 'loaded PE evidence binds the archived image and the recorded mapping' 'pass' 0 -LoadedDriver -VerifyLoadedImage
+Invoke-Case 'loaded PE evidence composes with isolated VMCS preparation' 'pass' 0 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('KNHV_NestedTest', 'KNHV-NestedTest').
+        Replace('Loaded Module Info: [KNHV-NestedTest]', 'Loaded Module Info: [fffff80000100000]')
+} -LoadedDriver -VerifyLoadedImage -VmcsPage -Vmx
+Invoke-Case 'an archived binary requires the independent expected loaded path' 'blocked' 2 `
+    -VerifyLoadedImage -Reason 'ExpectedDriverBinary requires ExpectedDriverImagePath'
+Invoke-Case 'a different resident COFF stamp blocks a same-path isolated capture' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('638f9f4e', '638f9f4f')
+} -LoadedDriver -VerifyLoadedImage -Reason 'WinDbg !lmi Time Stamp'
+Invoke-Case 'path-only validation accepts the legacy capture without matching PE fields' 'pass' 0 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdModuleBlock,
+        $kdModuleBlock + $kdPeBlock.Replace('638f9f4e', '638f9f4f'))
+} -LoadedDriver
+Invoke-Case 'a WinDbg header from a disk image cannot satisfy loaded PE evidence' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('MEMORY - Image read successfully from loaded memory.', 'DISK')
+} -LoadedDriver -VerifyLoadedImage -Reason 'image header must be read from the loaded'
+Invoke-Case 'isolated loaded PE requires an !lmi query during the load window' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdPeBlock, '') + $kdPeBlock
+} -LoadedDriver -VerifyLoadedImage -Reason 'expected one !lmi KNHV-NestedTest query'
+Invoke-Case 'the isolated mapping extent must match the archived virtual image size' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace('0011e000', '0011f000')
+} -LoadedDriver -VerifyLoadedImage -Reason 'address range does not match the archived SizeOfImage'
+Invoke-Case 'the isolated archive must match the independent expected digest' 'blocked' 2 {
+    param($fixture)
+    [IO.File]::AppendAllText($fixture.driver_file, 'changed')
+} -LoadedDriver -VerifyLoadedImage -Reason 'archived driver SHA-256'
 
 Invoke-Case 'a failed nested exit code cannot be overwritten by a duplicate key' 'blocked' 2 -ChangeCaptureJson {
     param($json)

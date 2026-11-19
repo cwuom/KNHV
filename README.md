@@ -271,6 +271,7 @@ finite p50 throughput values. The percentage is a host diagnostic.
 `Test-NestedProbeEvidence.ps1`、`Test-NativeVmxSmokeEvidence.ps1` 或
 `Compare-NestedPerformance.ps1` 放在同一目录。两类 `capture.json`
 中的每个对象都须使用唯一字段名，忽略大小写并解码后同名也会阻止验收。
+使用 `-ExpectedDriverBinary` 时，验收脚本同目录还须有 `DriverImageEvidence.ps1`。
 
 Keep the original `caps.txt`, `nested-v1.txt`, `nested-v2.txt`, and
 `service-stopped.txt` from one run of the candidate on the isolated VHD.
@@ -367,6 +368,13 @@ R3 探针。脚本在判定探针结果前核对服务名、驱动类型、配�
 该选项同时要求逐会话释放证据，可与 `-RequireVmcsPagePreparation` 一起使用。
 它校验捕获记录中的路径一致性，候选二进制的哈希仍取自独立部署记录。
 [WinDbg 模块命令](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/lm--list-loaded-modules-)
+
+若需核对驻留 PE 头，同时传入 `-ExpectedDriverBinary $archivedDriverPath`，
+其中路径指向独立归档的最终候选 SYS。设备就绪后，在同一份 WinDbg 日志中
+先执行 `lmof m KNHV*`，再执行 `!lmi KNHV_NestedTest`，随后运行 R3 探针。
+脚本核对归档的 SHA-256，再比较内存映像头的基址、时间戳、大小、校验和及
+模块地址范围。驻留头缺失、来源无法确认或字段不匹配时返回 2。
+[WinDbg `!lmi` 文档](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/-lmi)
 
 验收隔离状态和句柄回收时，用 `KNHV_NestedProbe.exe --exit-v2 --verify-quarantine`
 生成 `nested-v2.txt`，并为离线校验加上 `-RequireSyntheticQuarantine`。

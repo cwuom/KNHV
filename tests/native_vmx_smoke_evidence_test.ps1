@@ -3,6 +3,7 @@ param([Parameter(Mandatory)][string]$FixtureDirectory)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'driver_pe_fixture.ps1')
 $tool = Join-Path (Split-Path -Parent $PSScriptRoot) 'tools/Test-NativeVmxSmokeEvidence.ps1'
 $driverHash = 'a' * 64
 $probeHash = 'b' * 64
@@ -54,20 +55,6 @@ function New-Round([string]$Id) {
     }
 }
 
-function New-CandidatePeFixture([string]$File) {
-    $bytes = [byte[]]::new(512)
-    [BitConverter]::GetBytes([uint16]0x5a4d).CopyTo($bytes, 0)
-    [BitConverter]::GetBytes([uint32]0x80).CopyTo($bytes, 0x3c)
-    [BitConverter]::GetBytes([uint32]0x4550).CopyTo($bytes, 0x80)
-    [BitConverter]::GetBytes([uint16]0x8664).CopyTo($bytes, 0x84)
-    [BitConverter]::GetBytes([uint32]0x638f9f4e).CopyTo($bytes, 0x88)
-    [BitConverter]::GetBytes([uint16]0xf0).CopyTo($bytes, 0x94)
-    [BitConverter]::GetBytes([uint16]0x020b).CopyTo($bytes, 0x98)
-    [BitConverter]::GetBytes([uint32]0x30000).CopyTo($bytes, 0xd0)
-    [BitConverter]::GetBytes([uint32]0x123456).CopyTo($bytes, 0xd8)
-    [IO.File]::WriteAllBytes($File, $bytes)
-}
-
 $lmiOutput = @(
     '10: kd> !lmi KNHV'
     'Loaded Module Info: [KNHV]'
@@ -97,7 +84,7 @@ function Invoke-Case([string]$Name, [int]$Expected, [scriptblock]$Change = {},
     }
     if ($VerifyLoadedImage) {
         $fixture.driver_file = Join-Path $dir 'archive.sys'
-        New-CandidatePeFixture $fixture.driver_file
+        New-CandidatePeFixture $fixture.driver_file 0x30000
         $fixture.driver_sha256 = (Get-FileHash -LiteralPath $fixture.driver_file).Hash
         $fixture.expected_driver_sha256 = $fixture.driver_sha256
         foreach ($round in $fixture.rounds) {
