@@ -524,6 +524,98 @@ void CheckEptUnorderedMappingOverlap(TestState& state) {
           resolve().status == static_cast<knhv::u32>(EptCompositionStatus::Ambiguous));
 }
 
+void CheckEptBatchEquivalence(TestState& state) {
+    using knhv::EptCompositionStatus;
+    constexpr auto read = knhv::kEptPermissionRead;
+    auto l1 = MakeMapping(0, 0x2000, 3, 0, read);
+    knhv::EptMapping root[] = {
+        MakeMapping(0x2000, 0x8000, 3, 0, read), MakeMapping(0x10000, 0x9000, 1, 0, read),
+    };
+    root[1].flags |= knhv::kEptMappingFlagHostOwned;
+    knhv::EptCompositionRangeQuery queries[] = {
+        {MakeReadCompositionQuery(0), 0x1000}, {MakeReadCompositionQuery(0), 0x2000},
+        {MakeReadCompositionQuery(0), 0}, {MakeReadCompositionQuery(0), 1},
+        {MakeReadCompositionQuery(0x4000), 1}, {MakeReadCompositionQuery(0x2000), 1},
+    };
+    queries[3].query.generation = 2;
+    queries[5].query.access = static_cast<knhv::u32>(knhv::EptAccess::Write);
+    constexpr knhv::u32 count = sizeof(queries) / sizeof(queries[0]);
+    knhv::EptCompositionResult results[count]{};
+    const auto match = [&] {
+        if (!knhv::ResolveEptCompositionBatch(&l1, 1, root, 2, queries, count, results, count)) {
+            return false;
+        }
+        for (knhv::u32 index = 0; index < count; ++index) {
+            const auto expected = knhv::ResolveEptCompositionRange(
+                &l1, 1, root, 2, &queries[index].query, queries[index].byte_count);
+            if (std::memcmp(&expected, &results[index], sizeof(expected)) != 0) return false;
+        }
+        return true;
+    };
+    Check(state, "EPT batch keeps each query's range, access and generation separate",
+          match() && results[0].status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
+              results[1].status == static_cast<knhv::u32>(EptCompositionStatus::HostOwned) &&
+              results[3].status == static_cast<knhv::u32>(EptCompositionStatus::Stale) &&
+              results[4].status == static_cast<knhv::u32>(EptCompositionStatus::NotPresent) &&
+              results[5].status == static_cast<knhv::u32>(EptCompositionStatus::PermissionDenied));
+    root[1].generation = 2;
+    Check(state, "EPT batch rejects a mixed-generation table for all valid queries",
+          match() && results[0].status == static_cast<knhv::u32>(EptCompositionStatus::Stale));
+    root[1].guest_physical = 0x3000;
+    Check(state, "EPT batch preserves query and table failure precedence",
+          match() && results[0].status == static_cast<knhv::u32>(EptCompositionStatus::Ambiguous) &&
+              results[2].status == static_cast<knhv::u32>(EptCompositionStatus::Invalid));
+    root[1].permissions = 0;
+    Check(state, "malformed EPT tables precede both overlap and staleness",
+          match() && results[0].status == static_cast<knhv::u32>(EptCompositionStatus::Invalid));
+}
+
+void CheckEptBatchBuffers(TestState& state) {
+    constexpr auto read = knhv::kEptPermissionRead;
+    auto l1 = MakeMapping(0, 0x2000, 1, 0, read);
+    const auto root = MakeMapping(0x2000, 0x8000, 1, 0, read);
+    knhv::EptCompositionRangeQuery queries[] = {{MakeReadCompositionQuery(0), 1}};
+    knhv::EptCompositionResult results[2]{};
+    results[1].host_physical = 0x12345;
+    const auto before = results[1];
+    const auto before_query = queries[0];
+    const auto before_mapping = l1;
+    constexpr auto too_many = knhv::kEptCompositionMaxBatchQueries + 1U;
+    Check(state, "invalid EPT batch buffers leave outputs and snapshots untouched",
+          !knhv::ResolveEptCompositionBatch(&l1, 1, &root, 1, queries, 1, &results[1], 0) &&
+              !knhv::ResolveEptCompositionBatch(&l1, 1, &root, 1, nullptr, 1, &results[1], 1) &&
+              !knhv::ResolveEptCompositionBatch(&l1, 1, &root, 1, queries, 1, nullptr, 1) &&
+              !knhv::ResolveEptCompositionBatch(&l1, 1, &root, 1, queries, 0, &results[1], 1) &&
+              !knhv::ResolveEptCompositionBatch(&l1, 1, &root, 1, queries, too_many,
+                                                &results[1], too_many) &&
+              !knhv::ResolveEptCompositionBatch(&l1, 1, &root, 1, queries, 1,
+                  reinterpret_cast<knhv::EptCompositionResult*>(queries), 1) &&
+              !knhv::ResolveEptCompositionBatch(&l1, 1, &root, 1, queries, 1,
+                  reinterpret_cast<knhv::EptCompositionResult*>(&l1), 1) &&
+              std::memcmp(&results[1], &before, sizeof(before)) == 0 &&
+              std::memcmp(&queries[0], &before_query, sizeof(before_query)) == 0 &&
+              std::memcmp(&l1, &before_mapping, sizeof(before_mapping)) == 0);
+    Check(state, "EPT batch writes only requested results for an empty snapshot",
+          knhv::ResolveEptCompositionBatch(nullptr, 0, nullptr, 0, queries, 1, results, 2) &&
+              results[0].status == static_cast<knhv::u32>(knhv::EptCompositionStatus::NotPresent) &&
+              std::memcmp(&results[1], &before, sizeof(before)) == 0);
+}
+
+void CheckEptBatchGenerationBoundary(TestState& state) {
+    auto root = MakeMapping(0x2000, 0x8000, 1, 0, knhv::kEptPermissionRead);
+    root.generation = ~0ULL;
+    knhv::EptCompositionRangeQuery queries[] = {
+        {MakeReadCompositionQuery(0), 1}, {MakeReadCompositionQuery(0), 1},
+    };
+    queries[1].query.generation = root.generation;
+    knhv::EptCompositionResult results[2]{};
+    Check(state, "a nonempty EPT layer uses its full 64-bit generation",
+          knhv::ResolveEptCompositionBatch(nullptr, 0, &root, 1, queries, 2, results, 2) &&
+              results[0].status == static_cast<knhv::u32>(knhv::EptCompositionStatus::Stale) &&
+              results[1].status == static_cast<knhv::u32>(knhv::EptCompositionStatus::NotPresent) &&
+              results[1].generation == root.generation);
+}
+
 void CheckEptHookContract(TestState& state) {
     knhv::EptHookLease lease = {};
     lease.size = sizeof(lease);
@@ -921,6 +1013,9 @@ void RunEptTimeModelContract(TestState& state) {
     CheckEptRangeAliases(state);
     CheckEptOrderedMappingOverlap(state);
     CheckEptUnorderedMappingOverlap(state);
+    CheckEptBatchEquivalence(state);
+    CheckEptBatchBuffers(state);
+    CheckEptBatchGenerationBoundary(state);
     CheckEptHookContract(state);
     CheckEptHookTransactionContract(state);
     CheckEptGenerationContract(state);

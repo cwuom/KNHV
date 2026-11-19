@@ -70,6 +70,7 @@ enum class EptLookupStatus : u32 {
 
 constexpr u32 kEptCompositionContractVersion = 1U;
 constexpr u32 kEptCompositionMaxMappings = 1024U;
+constexpr u32 kEptCompositionMaxBatchQueries = 1024U;
 constexpr u32 kEptCompositionRequireMemoryTypeMatch = 1U << 0;
 constexpr u32 kEptCompositionKnownQueryFlagMask =
     kEptCompositionRequireMemoryTypeMatch;
@@ -156,6 +157,11 @@ struct EptCompositionQuery {
     u32 access;
     u32 flags;
     u32 reserved[2];
+};
+
+struct EptCompositionRangeQuery {
+    EptCompositionQuery query;
+    u64 byte_count;
 };
 
 struct EptCompositionResult {
@@ -269,6 +275,14 @@ EptCompositionResult ResolveEptCompositionRange(
     const EptMapping* l1_mappings, u32 l1_count,
     const EptMapping* root_mappings, u32 root_count,
     const EptCompositionQuery* query, u64 byte_count);
+// keep the input snapshots stable for the call and give the result buffer exclusive access
+// a valid batch writes one result per query, including any query or mapping errors
+// an invalid batch size or buffer leaves the output untouched
+bool ResolveEptCompositionBatch(
+    const EptMapping* l1_mappings, u32 l1_count,
+    const EptMapping* root_mappings, u32 root_count,
+    const EptCompositionRangeQuery* queries, u32 query_count,
+    EptCompositionResult* results, u32 result_capacity);
 
 bool IsEptHookLeaseValid(const EptHookLease* lease);
 bool IsEptHookRequestValid(const EptHookRequest* request);

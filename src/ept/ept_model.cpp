@@ -156,6 +156,57 @@ struct PhysicalRange {
     u64 last;
 };
 
+struct CompositionTables {
+    const EptMapping* l1;
+    u32 l1_count;
+    const EptMapping* root;
+    u32 root_count;
+};
+
+struct CompositionTableValidation {
+    EptCompositionStatus status;
+    u64 generation;
+};
+
+CompositionTableValidation ValidateCompositionTables(const CompositionTables& tables) {
+    if (!IsMappingTableShapeValid(tables.l1, tables.l1_count) ||
+        !IsMappingTableShapeValid(tables.root, tables.root_count)) {
+        return {EptCompositionStatus::Invalid, 0};
+    }
+    if (HasMappingOverlap(tables.l1, tables.l1_count) ||
+        HasMappingOverlap(tables.root, tables.root_count)) {
+        return {EptCompositionStatus::Ambiguous, 0};
+    }
+
+    u64 generation = 0;
+    if (tables.l1_count != 0) generation = tables.l1[0].generation;
+    else if (tables.root_count != 0) generation = tables.root[0].generation;
+    if (HasGenerationMismatch(tables.l1, tables.l1_count, generation) ||
+        HasGenerationMismatch(tables.root, tables.root_count, generation)) {
+        return {EptCompositionStatus::Stale, 0};
+    }
+    return {EptCompositionStatus::Hit, generation};
+}
+
+bool BuildRequestedRange(const EptCompositionQuery& query, u64 byte_count,
+                         PhysicalRange& requested) {
+    if (!IsEptCompositionQueryValid(&query) || byte_count == 0 ||
+        AddOverflow(query.l2_guest_physical, byte_count - 1ULL, &requested.last) ||
+        !IsPhysicalAddress(requested.last, kEptMaxPhysicalAddressBits)) {
+        return false;
+    }
+    requested.first = query.l2_guest_physical;
+    return true;
+}
+
+bool IsDisjointInput(const void* input, u64 bytes, u64 output_first, u64 output_last) {
+    if (input == nullptr || bytes == 0) return true;
+    const auto first = reinterpret_cast<u64>(input);
+    u64 last = 0;
+    return !AddOverflow(first, bytes - 1ULL, &last) &&
+           !RangesOverlap(first, last, output_first, output_last);
+}
+
 const EptMapping* FindCoveringMapping(const EptMapping* mappings, u32 count,
                                      const PhysicalRange& range) {
     for (u32 index = 0; index < count; ++index) {
@@ -487,44 +538,31 @@ EptCompositionResult ResolveEptComposition(
                                       root_count, query, 1U);
 }
 
-EptCompositionResult ResolveEptCompositionRange(
-    const EptMapping* l1_mappings, u32 l1_count,
-    const EptMapping* root_mappings, u32 root_count,
-    const EptCompositionQuery* query, u64 byte_count) {
-    EptCompositionResult result =
-        MakeCompositionResult(EptCompositionStatus::Invalid, 0);
-    PhysicalRange requested{};
-    if (query == nullptr || !IsEptCompositionQueryValid(query) || byte_count == 0 ||
-        AddOverflow(query->l2_guest_physical, byte_count - 1ULL, &requested.last) ||
-        !IsPhysicalAddress(requested.last, kEptMaxPhysicalAddressBits) ||
-        !IsMappingTableShapeValid(l1_mappings, l1_count) ||
-        !IsMappingTableShapeValid(root_mappings, root_count)) {
-        return result;
+namespace {
+
+EptCompositionResult ResolveValidatedRange(const CompositionTables& tables,
+                                           const CompositionTableValidation& validation,
+                                           const EptCompositionQuery& query,
+                                           const PhysicalRange& requested) {
+    if (validation.status != EptCompositionStatus::Hit) {
+        const u64 generation = validation.status == EptCompositionStatus::Invalid
+                                   ? 0 : query.generation;
+        return MakeCompositionResult(validation.status, generation);
     }
-    requested.first = query->l2_guest_physical;
-    result.generation = query->generation;
-    if (HasMappingOverlap(l1_mappings, l1_count) ||
-        HasMappingOverlap(root_mappings, root_count)) {
-        result.status = static_cast<u32>(EptCompositionStatus::Ambiguous);
-        return result;
+    // generation zero represents two empty tables, which accept any valid query generation
+    if (validation.generation != 0 && validation.generation != query.generation) {
+        return MakeCompositionResult(EptCompositionStatus::Stale, query.generation);
     }
-    if (HasGenerationMismatch(l1_mappings, l1_count, query->generation) ||
-        HasGenerationMismatch(root_mappings, root_count, query->generation)) {
-        result.status = static_cast<u32>(EptCompositionStatus::Stale);
-        return result;
-    }
+    auto result = MakeCompositionResult(EptCompositionStatus::NotPresent, query.generation);
 
     const EptMapping* l1_mapping =
-        FindCoveringMapping(l1_mappings, l1_count, requested);
-    if (l1_mapping == nullptr) {
-        result.status = static_cast<u32>(EptCompositionStatus::NotPresent);
-        return result;
-    }
+        FindCoveringMapping(tables.l1, tables.l1_count, requested);
+    if (l1_mapping == nullptr) return result;
     if ((l1_mapping->flags & kEptMappingFlagHostOwned) != 0) {
         result.status = static_cast<u32>(EptCompositionStatus::HostOwned);
         return result;
     }
-    const EptAccess access = static_cast<EptAccess>(query->access);
+    const EptAccess access = static_cast<EptAccess>(query.access);
     if (!IsEptAccessAllowed(l1_mapping->permissions, access)) {
         result.status =
             static_cast<u32>(EptCompositionStatus::PermissionDenied);
@@ -534,18 +572,15 @@ EptCompositionResult ResolveEptCompositionRange(
     if (!TranslateCoveredRange(*l1_mapping, requested, l1_range)) {
         return MakeCompositionResult(EptCompositionStatus::Invalid, 0);
     }
-    if (CheckTargetAliases(l1_mappings, l1_count, l1_range, nullptr) ==
+    if (CheckTargetAliases(tables.l1, tables.l1_count, l1_range, nullptr) ==
         EptCompositionStatus::HostOwned) {
         result.status = static_cast<u32>(EptCompositionStatus::HostOwned);
         return result;
     }
 
     const EptMapping* root_mapping =
-        FindCoveringMapping(root_mappings, root_count, l1_range);
-    if (root_mapping == nullptr) {
-        result.status = static_cast<u32>(EptCompositionStatus::NotPresent);
-        return result;
-    }
+        FindCoveringMapping(tables.root, tables.root_count, l1_range);
+    if (root_mapping == nullptr) return result;
     if ((root_mapping->flags & kEptMappingFlagHostOwned) != 0) {
         result.status = static_cast<u32>(EptCompositionStatus::HostOwned);
         return result;
@@ -555,7 +590,7 @@ EptCompositionResult ResolveEptCompositionRange(
             static_cast<u32>(EptCompositionStatus::PermissionDenied);
         return result;
     }
-    if ((query->flags & kEptCompositionRequireMemoryTypeMatch) != 0 &&
+    if ((query.flags & kEptCompositionRequireMemoryTypeMatch) != 0 &&
         l1_mapping->memory_type != root_mapping->memory_type) {
         result.status = static_cast<u32>(
             EptCompositionStatus::MemoryTypeConflict);
@@ -566,8 +601,8 @@ EptCompositionResult ResolveEptCompositionRange(
     if (!TranslateCoveredRange(*root_mapping, l1_range, host_range)) {
         return MakeCompositionResult(EptCompositionStatus::Invalid, 0);
     }
-    const auto alias_status = CheckTargetAliases(root_mappings, root_count,
-                                                 host_range, &root_mapping->memory_type);
+    const auto alias_status = CheckTargetAliases(tables.root, tables.root_count,
+                                                host_range, &root_mapping->memory_type);
     if (alias_status != EptCompositionStatus::Hit) {
         result.status = static_cast<u32>(alias_status);
         return result;
@@ -587,6 +622,50 @@ EptCompositionResult ResolveEptCompositionRange(
         result.flags |= kEptCompositionResultAccessDirty;
     }
     return result;
+}
+
+}  // namespace
+
+EptCompositionResult ResolveEptCompositionRange(
+    const EptMapping* l1_mappings, u32 l1_count,
+    const EptMapping* root_mappings, u32 root_count,
+    const EptCompositionQuery* query, u64 byte_count) {
+    PhysicalRange requested{};
+    if (query == nullptr || !BuildRequestedRange(*query, byte_count, requested)) {
+        return MakeCompositionResult(EptCompositionStatus::Invalid, 0);
+    }
+    const CompositionTables tables{l1_mappings, l1_count, root_mappings, root_count};
+    return ResolveValidatedRange(tables, ValidateCompositionTables(tables), *query, requested);
+}
+
+bool ResolveEptCompositionBatch(
+    const EptMapping* l1_mappings, u32 l1_count,
+    const EptMapping* root_mappings, u32 root_count,
+    const EptCompositionRangeQuery* queries, u32 query_count,
+    EptCompositionResult* results, u32 result_capacity) {
+    if (queries == nullptr || results == nullptr || query_count == 0 ||
+        query_count > kEptCompositionMaxBatchQueries || result_capacity < query_count) {
+        return false;
+    }
+    const auto first = reinterpret_cast<u64>(results);
+    u64 last = 0;
+    if (AddOverflow(first, query_count * sizeof(*results) - 1ULL, &last) ||
+        !IsDisjointInput(queries, query_count * sizeof(*queries), first, last) ||
+        !IsDisjointInput(l1_mappings, l1_count * sizeof(*l1_mappings), first, last) ||
+        !IsDisjointInput(root_mappings, root_count * sizeof(*root_mappings), first, last)) {
+        return false;
+    }
+
+    const CompositionTables tables{l1_mappings, l1_count, root_mappings, root_count};
+    const auto validation = ValidateCompositionTables(tables);
+    for (u32 index = 0; index < query_count; ++index) {
+        const auto& entry = queries[index];
+        PhysicalRange requested{};
+        results[index] = BuildRequestedRange(entry.query, entry.byte_count, requested)
+            ? ResolveValidatedRange(tables, validation, entry.query, requested)
+            : MakeCompositionResult(EptCompositionStatus::Invalid, 0);
+    }
+    return true;
 }
 
 bool IsEptHookLeaseValid(const EptHookLease* lease) {
