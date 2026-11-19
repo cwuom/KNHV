@@ -70,6 +70,7 @@ NestedExecutionStatus PrepareNestedExecution(
     const InterruptState* interrupt_state, u64 vmcs12_id, u64 vmcs02_id,
     NestedExecutionContext* context);
 
+// the context transitions are structural, use the tracker to acquire live VPID references
 NestedExecutionStatus BeginNestedExecution(NestedExecutionContext* context,
                                             u64 expected_generation);
 
@@ -89,7 +90,23 @@ struct NestedExecutionEntryFailure {
     u64 qualification;
 };
 
-// own one prepared lifetime and serialize packet recording and consumption
+struct NestedVpidExecutionInputs {
+    const Vmcs12Model& vmcs12;
+    const NestedCapabilities& capabilities;
+    const Vmcs02Policy& policy;
+    const Vmcs02Image& image;
+    const Vmcs02EptBinding* ept_binding;
+    const Vmcs02VpidBinding& vpid_binding;
+    const NestedTimeState& time;
+    const InterruptState& interrupt;
+    u64 vmcs12_id;
+    u64 vmcs02_id;
+    u64 l0_generation;
+    u64 vcpu_id;
+};
+
+// own one prepared lifetime and serialize transitions with the VPID residency owner
+// keep each entry reference alive until callbacks for that entry have drained
 class NestedExecutionTracker {
 public:
     NestedExecutionTracker() = default;
@@ -102,10 +119,21 @@ public:
     // the VMCS12 identity for this path is the current VMCS12 region GPA
     bool InitializeForSyntheticReflection(const NestedExecutionContext& prepared,
                                           u64 l0_generation, NestedVcpu& vcpu);
+    // prepare and bind together, then keep the lease and residency alive through exit
+    NestedExecutionStatus PrepareVpid(const NestedVpidExecutionInputs& inputs,
+                                       const VpidLease& lease, VpidResidency& residency);
     NestedExecutionStatus Begin();
+    NestedExecutionStatus BeginOnCpu(u32 logical_cpu_index, VpidCpuReference& reference);
     NestedExecutionStatus Record(const NestedExitPacketV2& packet,
                                   const ExitPolicy& policy, u64 sequence);
+    NestedExecutionStatus RecordOnCpu(const NestedExitPacketV2& packet, const ExitPolicy& policy,
+                                       u64 sequence, u32 logical_cpu_index,
+                                       VpidCpuReference& reference);
     NestedExecutionStatus Resume(u64 sequence);
+    NestedExecutionStatus ResumeOnCpu(u64 sequence, u32 logical_cpu_index,
+                                       VpidCpuReference& reference);
+    // call after independent confirmation that the owning CPU has stopped this use
+    NestedExecutionStatus ConfirmVpidQuiescent(u32 logical_cpu_index, VpidCpuReference& reference);
     // acknowledge a committed L1 reflection and retire the prepared lifetime
     NestedExecutionStatus CompleteReflection(u64 sequence);
     NestedExecutionStatus CommitSyntheticReflection(NestedVcpu& vcpu, u64 sequence);
@@ -120,6 +148,14 @@ public:
     const NestedExecutionEntryFailure& EntryFailure() const { return entry_failure_; }
 
 private:
+    bool InitializeContext(const NestedExecutionContext& prepared, u64 l0_generation,
+                            u64 vcpu_id, u32 physical_bits, u32 linear_bits);
+    NestedExecutionStatus RecordExit(const NestedExitPacketV2& packet,
+                                     const ExitPolicy& policy, u64 sequence);
+    NestedExecutionStatus AcquireVpidUse(const NestedExecutionContext& next,
+                                          u32 logical_cpu_index, VpidCpuReference& reference);
+    bool MatchesVpidUse(u32 logical_cpu_index, const VpidCpuReference& reference) const;
+    bool ReleaseVpidUse();
     NestedExecutionStatus ConsumePendingExit(u64 sequence, ExitAction action);
     NestedExecutionStatus StagePendingExit(u64 sequence, ExitAction action,
                                            NestedExecutionContext& next) const;
@@ -131,6 +167,10 @@ private:
     NestedExecutionEntryFailure entry_failure_ = {};
     const NestedVcpu* synthetic_vcpu_ = nullptr;
     const NestedVmcs12* synthetic_vmcs12_ = nullptr;
+    const VpidLease* vpid_lease_ = nullptr;
+    VpidResidency* vpid_residency_ = nullptr;
+    VpidCpuReference* vpid_reference_ = nullptr;
+    u32 vpid_cpu_index_ = 0;
     u64 l0_generation_ = 0;
     u64 vcpu_id_ = 0;
     u64 last_sequence_ = 0;

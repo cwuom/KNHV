@@ -297,6 +297,13 @@ NestedExecutionStatus QuarantineNestedExecution(
 bool NestedExecutionTracker::Initialize(
     const NestedExecutionContext& prepared, u64 l0_generation, u64 vcpu_id,
     u32 physical_bits, u32 linear_bits) {
+    return (prepared.flags & kNestedExecutionFlagVpidBound) == 0 &&
+           InitializeContext(prepared, l0_generation, vcpu_id, physical_bits, linear_bits);
+}
+
+bool NestedExecutionTracker::InitializeContext(
+    const NestedExecutionContext& prepared, u64 l0_generation, u64 vcpu_id,
+    u32 physical_bits, u32 linear_bits) {
     if (context_.generation != 0 || l0_generation == 0 || vcpu_id == 0 ||
         physical_bits < 12U || physical_bits > 52U ||
         linear_bits < 48U || linear_bits > 63U ||
@@ -329,10 +336,21 @@ bool NestedExecutionTracker::InitializeForSyntheticReflection(
 }
 
 NestedExecutionStatus NestedExecutionTracker::Begin() {
+    if ((context_.flags & kNestedExecutionFlagVpidBound) != 0) {
+        return NestedExecutionStatus::StateConflict;
+    }
     return BeginNestedExecution(&context_, context_.generation);
 }
 
 NestedExecutionStatus NestedExecutionTracker::Record(
+    const NestedExitPacketV2& packet, const ExitPolicy& policy, u64 sequence) {
+    if ((context_.flags & kNestedExecutionFlagVpidBound) != 0) {
+        return NestedExecutionStatus::StateConflict;
+    }
+    return RecordExit(packet, policy, sequence);
+}
+
+NestedExecutionStatus NestedExecutionTracker::RecordExit(
     const NestedExitPacketV2& packet, const ExitPolicy& policy, u64 sequence) {
     if (!IsNestedExecutionContextValid(&context_) || sequence == 0) {
         return NestedExecutionStatus::InvalidParameter;
@@ -379,18 +397,23 @@ NestedExecutionStatus NestedExecutionTracker::Record(
         return NestedExecutionStatus::InvalidParameter;
     }
 
-    const auto status = RecordNestedExecutionExit(&context_, context_.generation,
+    auto next = context_;
+    const auto status = RecordNestedExecutionExit(&next, context_.generation,
         packet.basic_reason, sequence, packet.qualification);
-    if (status == NestedExecutionStatus::Success) {
-        pending_packet_ = packet;
-        pending_packet_.size = sizeof(pending_packet_);
-        pending_decision_ = decision;
-        last_sequence_ = sequence;
-    }
-    return status;
+    if (status != NestedExecutionStatus::Success) return status;
+    if (!ReleaseVpidUse()) return NestedExecutionStatus::StateConflict;
+    context_ = next;
+    pending_packet_ = packet;
+    pending_packet_.size = sizeof(pending_packet_);
+    pending_decision_ = decision;
+    last_sequence_ = sequence;
+    return NestedExecutionStatus::Success;
 }
 
 NestedExecutionStatus NestedExecutionTracker::Resume(u64 sequence) {
+    if ((context_.flags & kNestedExecutionFlagVpidBound) != 0) {
+        return NestedExecutionStatus::StateConflict;
+    }
     return ConsumePendingExit(sequence, ExitAction::ResumeGuest);
 }
 

@@ -198,11 +198,29 @@ struct ExecutionFixture {
                             lease, vpid_binding, time_state, interrupt_state);
     }
 
-    knhv::NestedExecutionStatus Prepare(knhv::NestedExecutionContext& context) {
+    knhv::NestedExecutionStatus Prepare(knhv::NestedExecutionContext& context, bool with_vpid = true) {
+        if (!with_vpid) {
+            vmcs12.secondary_controls &= ~knhv::kNestedSecondaryEnableVpid;
+            vmcs12.vpid = 0;
+            if (knhv::BuildVmcs02ModelWithEpt(&vmcs12, &capabilities, &policy,
+                                              &ept_binding, &image) != knhv::Vmcs02BuildStatus::Success) {
+                return knhv::NestedExecutionStatus::InvalidParameter;
+            }
+        }
         return knhv::PrepareNestedExecution(
-            &vmcs12, &capabilities, &policy, &image, &ept_binding, &lease,
-            &vpid_binding, &time_state, &interrupt_state, 0x12, 0x34,
+            &vmcs12, &capabilities, &policy, &image, &ept_binding, with_vpid ? &lease : nullptr,
+            with_vpid ? &vpid_binding : nullptr, &time_state, &interrupt_state, 0x12, 0x34,
             &context);
+    }
+
+    knhv::NestedVpidExecutionInputs VpidInputs() const {
+        return {vmcs12, capabilities, policy, image, &ept_binding, vpid_binding,
+                time_state, interrupt_state, 0x12, 0x34, 7, 2};
+    }
+
+    bool PrepareVpid(knhv::NestedExecutionTracker& tracker, knhv::VpidResidency& residency) {
+        return residency.Bind(lease) &&
+            tracker.PrepareVpid(VpidInputs(), lease, residency) == knhv::NestedExecutionStatus::Success;
     }
 };
 
@@ -305,7 +323,7 @@ void CheckTrackedExitSequence(TestState& state) {
     knhv::NestedExecutionContext prepared = {};
     knhv::NestedExecutionTracker execution;
     Check(state, "tracked exits start from a prepared software lifetime",
-          fixture.Prepare(prepared) == NestedExecutionStatus::Success &&
+          fixture.Prepare(prepared, false) == NestedExecutionStatus::Success &&
               execution.Initialize(prepared, 7, 2, 52, 48) &&
               execution.Begin() == NestedExecutionStatus::Success);
     const auto packet = MakeExecutionExit(prepared, knhv::ExitReason::ExternalInterrupt);
@@ -354,13 +372,100 @@ void CheckTrackedExitSequence(TestState& state) {
               execution.Record(packet, policy, 1) == NestedExecutionStatus::StateConflict);
 }
 
+void CheckRetiredVpidCannotStartPreparedExecution(TestState& state) {
+    using namespace knhv;
+    ExecutionFixture fixture;
+    NestedExecutionTracker tracker;
+    NestedExecutionTracker detached;
+    VpidResidency residency;
+    VpidCpuReference reference;
+    auto another = fixture.lease;
+    ++another.owner_id;
+    VpidResidency unrelated;
+    Check(state, "VPID execution preparation rejects a different owner of the same number",
+          unrelated.Bind(another) &&
+              tracker.PrepareVpid(fixture.VpidInputs(), another, unrelated) ==
+                  NestedExecutionStatus::InvalidParameter);
+    const bool ready = fixture.PrepareVpid(tracker, residency);
+    Check(state, "a copied prepared VPID context cannot be initialized without its original binding",
+          ready && !detached.Initialize(tracker.Context(), 7, 2, 52, 48));
+    const bool retired = ready &&
+        BeginVpidRetire(&fixture.lease, fixture.lease.generation);
+    Check(state, "prepared execution cannot enter after the VPID lease starts retirement",
+          retired && tracker.Begin() == NestedExecutionStatus::StateConflict &&
+              tracker.BeginOnCpu(0, reference) == NestedExecutionStatus::StateConflict &&
+              tracker.Context().state == static_cast<u32>(NestedExecutionState::Prepared));
+}
+
+void CheckVpidExecutionReferences(TestState& state) {
+    using namespace knhv;
+    ExecutionFixture fixture;
+    NestedExecutionTracker tracker;
+    VpidResidency residency;
+    VpidCpuReference first;
+    VpidCpuReference second;
+    const bool ready = fixture.PrepareVpid(tracker, residency);
+    const auto prepared = tracker.Context();
+    Check(state, "a VPID-bound execution requires an owning CPU and reference at entry",
+          ready && tracker.Begin() == NestedExecutionStatus::StateConflict &&
+              tracker.BeginOnCpu(2, first) == NestedExecutionStatus::Success);
+
+    const auto policy = MakeExecutionExitPolicy(prepared.generation);
+    const auto exit = MakeExecutionExit(prepared, ExitReason::ExternalInterrupt);
+    auto foreign = exit;
+    ++foreign.vcpu_id;
+    Check(state, "wrong CPU and foreign exits retain the current VPID use",
+          tracker.Record(exit, policy, 9) == NestedExecutionStatus::StateConflict &&
+              tracker.RecordOnCpu(exit, policy, 9, 4, first) == NestedExecutionStatus::StateConflict &&
+              tracker.RecordOnCpu(foreign, policy, 9, 2, first) == NestedExecutionStatus::GenerationMismatch &&
+              tracker.RecordOnCpu(exit, policy, 9, 2, first) == NestedExecutionStatus::Success);
+    Check(state, "VPID-bound resume requires a fresh use and preserves a rejected pending exit",
+          tracker.Resume(9) == NestedExecutionStatus::StateConflict &&
+              tracker.ResumeOnCpu(9, 4, first) == NestedExecutionStatus::StateConflict &&
+              tracker.Context().pending_exit_sequence == 9 &&
+              tracker.ResumeOnCpu(9, 4, second) == NestedExecutionStatus::Success);
+    Check(state, "an old reference cannot release a new CPU use even with a higher exit sequence",
+          tracker.RecordOnCpu(exit, policy, 10, 4, first) == NestedExecutionStatus::StateConflict &&
+              tracker.Context().state == static_cast<u32>(NestedExecutionState::Running));
+
+    auto denied = MakeExecutionExit(prepared, ExitReason::EptViolation);
+    denied.flags = kNestedExitPacketFlagHostOwned;
+    u64 targets = 0;
+    Check(state, "quarantined exit cannot clear current VPID use without CPU quiescence",
+          residency.BeginDrain(fixture.lease) &&
+              tracker.RecordOnCpu(denied, policy, 10, 4, second) == NestedExecutionStatus::QuarantineRequired &&
+              !residency.GetRetirementTargets(fixture.lease, targets) &&
+              tracker.ConfirmVpidQuiescent(4, first) == NestedExecutionStatus::StateConflict &&
+              tracker.ConfirmVpidQuiescent(4, second) == NestedExecutionStatus::Success &&
+              residency.GetRetirementTargets(fixture.lease, targets) && targets == 0x14);
+}
+
+void CheckVpidResumeDuringDrain(TestState& state) {
+    using namespace knhv;
+    ExecutionFixture fixture;
+    NestedExecutionTracker tracker;
+    VpidResidency residency;
+    VpidCpuReference first;
+    VpidCpuReference renewed;
+    const bool ready = fixture.PrepareVpid(tracker, residency) &&
+        tracker.BeginOnCpu(2, first) == NestedExecutionStatus::Success;
+    const auto prepared = tracker.Context();
+    const auto policy = MakeExecutionExitPolicy(prepared.generation);
+    const auto exit = MakeExecutionExit(prepared, ExitReason::ExternalInterrupt);
+    Check(state, "a VPID drain prevents resuming a pending exit without consuming it",
+          ready && tracker.RecordOnCpu(exit, policy, 9, 2, first) == NestedExecutionStatus::Success &&
+              residency.BeginDrain(fixture.lease) &&
+              tracker.ResumeOnCpu(9, 4, renewed) == NestedExecutionStatus::StateConflict &&
+              tracker.Context().pending_exit_sequence == 9 && tracker.PendingPacket() != nullptr);
+}
+
 void CheckTrackedEventPacket(TestState& state) {
     using knhv::NestedExecutionStatus;
     ExecutionFixture fixture;
     knhv::NestedExecutionContext prepared = {};
     knhv::NestedExecutionTracker execution;
     Check(state, "running execution has no pending packet before an exit",
-          fixture.Prepare(prepared) == NestedExecutionStatus::Success &&
+          fixture.Prepare(prepared, false) == NestedExecutionStatus::Success &&
               execution.Initialize(prepared, 7, 2, 52, 48) &&
               execution.Begin() == NestedExecutionStatus::Success &&
               execution.PendingPacket() == nullptr);
@@ -410,7 +515,7 @@ void CheckTrackedReflection(TestState& state) {
     ExecutionFixture fixture;
     knhv::NestedExecutionContext prepared = {};
     knhv::NestedExecutionTracker execution;
-    const bool running = fixture.Prepare(prepared) == NestedExecutionStatus::Success &&
+    const bool running = fixture.Prepare(prepared, false) == NestedExecutionStatus::Success &&
         execution.Initialize(prepared, 7, 2, 52, 48) &&
         execution.Begin() == NestedExecutionStatus::Success;
     auto packet = MakeExecutionExit(prepared, knhv::ExitReason::EptViolation);
@@ -455,7 +560,7 @@ void CheckTrackedFailedEntry(TestState& state) {
     using knhv::NestedExecutionStatus;
     ExecutionFixture fixture;
     knhv::NestedExecutionContext prepared = {};
-    const bool prepared_ok = fixture.Prepare(prepared) == NestedExecutionStatus::Success;
+    const bool prepared_ok = fixture.Prepare(prepared, false) == NestedExecutionStatus::Success;
     const auto policy = MakeExecutionExitPolicy(prepared.generation);
 
     for (const auto reason : {ExitReason::InvalidGuestState, ExitReason::MsrLoading,
@@ -508,6 +613,9 @@ void RunNestedExecutionContract(TestState& state) {
     CheckControlSnapshotMismatch(state);
     CheckLateBindingFailureAndRecovery(state);
     CheckTrackedExitSequence(state);
+    CheckRetiredVpidCannotStartPreparedExecution(state);
+    CheckVpidExecutionReferences(state);
+    CheckVpidResumeDuringDrain(state);
     CheckTrackedEventPacket(state);
     CheckTrackedReflection(state);
     CheckTrackedFailedEntry(state);

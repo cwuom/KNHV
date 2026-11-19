@@ -346,6 +346,7 @@ set(KNHV_NESTED_MODEL_SOURCES
         src/nested/guest_memory_walk.cpp
         src/nested/nested_instructions.cpp
         src/nested/nested_execution.cpp
+        src/nested/nested_execution_vpid.cpp
         src/nested/nested_exit.cpp
         src/nested/synthetic_exit.cpp
         src/boot/boot_contract.cpp
@@ -549,6 +550,7 @@ if(KNHV_BUILD_TESTS)
             src/control/synthetic_guest_backing.cpp
             src/nested/nested_instructions.cpp
             src/nested/nested_execution.cpp
+            src/nested/nested_execution_vpid.cpp
             src/nested/nested_exit.cpp
             src/nested/synthetic_exit.cpp
             src/boot/boot_contract.cpp)

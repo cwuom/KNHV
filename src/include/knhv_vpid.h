@@ -168,6 +168,7 @@ public:
 
 private:
     friend class VpidRetirement;
+    friend class NestedExecutionTracker;
     bool MatchesActiveLease(const VpidLease& lease) const;
 
     const VpidLease* lease_ = nullptr;
