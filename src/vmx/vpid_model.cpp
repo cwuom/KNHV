@@ -304,6 +304,54 @@ bool QuarantineShootdown(ShootdownState* state) {
     return true;
 }
 
+bool VpidResidency::Bind(const VpidLease& lease) {
+    if (lease_ != nullptr || !IsVpidLeaseValid(&lease) ||
+        lease.state != static_cast<u32>(VpidLeaseState::Active)) return false;
+    lease_ = &lease;
+    binding_ = lease;
+    return true;
+}
+
+bool VpidResidency::MatchesActiveLease(const VpidLease& lease) const {
+    return &lease == lease_ && IsVpidLeaseValid(&lease) &&
+           lease.state == static_cast<u32>(VpidLeaseState::Active) &&
+           lease.owner_id == binding_.owner_id && lease.generation == binding_.generation &&
+           lease.allocation_sequence == binding_.allocation_sequence && lease.vpid == binding_.vpid;
+}
+
+bool VpidResidency::Acquire(const VpidLease& lease, u32 logical_cpu_index,
+                            VpidCpuReference& reference) {
+    if (draining_ || reference.cpu_bit_ != 0 || logical_cpu_index >= kVpidMaxCpus ||
+        !MatchesActiveLease(lease)) return false;
+    const u64 bit = 1ULL << logical_cpu_index;
+    if ((active_cpu_mask_ & bit) != 0) return false;
+    reference.owner_ = this;
+    reference.cpu_bit_ = bit;
+    used_cpu_mask_ |= bit;
+    active_cpu_mask_ |= bit;
+    return true;
+}
+
+bool VpidResidency::Release(VpidCpuReference& reference) {
+    if (reference.owner_ != this || (active_cpu_mask_ & reference.cpu_bit_) == 0) return false;
+    active_cpu_mask_ &= ~reference.cpu_bit_;
+    reference.owner_ = nullptr;
+    return true;
+}
+
+bool VpidResidency::BeginDrain(const VpidLease& lease) {
+    if (draining_ || !MatchesActiveLease(lease)) return false;
+    draining_ = true;
+    return true;
+}
+
+bool VpidResidency::GetRetirementTargets(const VpidLease& lease, u64& target_mask) const {
+    if (!draining_ || retirement_started_ || active_cpu_mask_ != 0 ||
+        !MatchesActiveLease(lease)) return false;
+    target_mask = used_cpu_mask_;
+    return true;
+}
+
 bool VpidRetirement::Begin(VpidLease& lease, const ShootdownRequest& request,
                            VpidRetirementIdentity& identity) {
     if (lease_ != nullptr || request.request_id <= identity_.request_id ||
@@ -319,6 +367,16 @@ bool VpidRetirement::Begin(VpidLease& lease, const ShootdownRequest& request,
     shootdown_ = staged;
     lease_ = &lease;
     identity = identity_;
+    return true;
+}
+
+bool VpidRetirement::Begin(VpidLease& lease, VpidResidency& residency,
+                           const ShootdownRequest& request, VpidRetirementIdentity& identity) {
+    u64 targets = 0;
+    if (!residency.GetRetirementTargets(lease, targets) ||
+        (targets & ~request.target_cpu_mask) != 0 ||
+        !Begin(lease, request, identity)) return false;
+    residency.retirement_started_ = true;
     return true;
 }
 

@@ -410,6 +410,69 @@ void CheckVpidRetirementSequenceLimit(TestState& state) {
           rejectedLast && !retirement.Begin(other, request, identity));
 }
 
+void CheckRetirementRequiresUsedCpuCoverage(TestState& state) {
+    using namespace knhv;
+    auto lease = MakeLease(1);
+    const auto partial = MakeShootdown(ShootdownType::SingleContext, lease.vpid, 0, 0x4);
+    auto complete = partial;
+    complete.target_cpu_mask |= 1U;
+    VpidResidency residency;
+    VpidCpuReference first;
+    VpidCpuReference migrated;
+    VpidCpuReference late;
+    VpidRetirement retirement;
+    VpidRetirementIdentity identity{};
+    u64 targets = ~u64{0};
+    Check(state, "VPID retirement requires a drain even while CPUs are idle",
+          residency.Bind(lease) && !retirement.Begin(lease, residency, complete, identity));
+    Check(state, "migration preserves history and drain blocks entry before active use has ended",
+          residency.Acquire(lease, 0, first) && residency.Release(first) &&
+              residency.Acquire(lease, 2, migrated) && residency.BeginDrain(lease) &&
+              !residency.Acquire(lease, 0, late) &&
+              !residency.GetRetirementTargets(lease, targets) && targets == ~u64{0} &&
+              !retirement.Begin(lease, residency, complete, identity) &&
+              residency.Release(migrated));
+    Check(state, "retirement after migration rejects a request missing the prior CPU",
+          !retirement.Begin(lease, residency, partial, identity) && identity.request_id == 0 &&
+              lease.state == static_cast<u32>(VpidLeaseState::Active));
+    Check(state, "a migrated lease requires acknowledgement from its previous and last CPU",
+          residency.GetRetirementTargets(lease, targets) && targets == complete.target_cpu_mask &&
+              retirement.Begin(lease, residency, complete, identity) &&
+              retirement.Acknowledge({identity, 2, true}) &&
+              retirement.Reclaim(lease, identity, complete.deadline_tsc) == VpidStatus::ShootdownIncomplete &&
+              retirement.Acknowledge({identity, 0, true}) &&
+              retirement.Reclaim(lease, identity, complete.deadline_tsc) == VpidStatus::Success);
+    const auto same = MakeRequest(42, complete.generation, 1);
+    ++complete.request_id;
+    Check(state, "a retired residency cannot authorize another allocation in the same slot",
+          AllocateVpid(&same, &lease, 1, &lease) == VpidStatus::Success &&
+              !residency.Bind(lease) && !residency.Acquire(lease, 0, late) &&
+              !retirement.Begin(lease, residency, complete, identity) &&
+              lease.state == static_cast<u32>(VpidLeaseState::Active));
+}
+
+void CheckVpidCpuReferences(TestState& state) {
+    using namespace knhv;
+    auto lease = MakeLease(1);
+    auto copy = lease;
+    VpidResidency residency;
+    VpidResidency unrelated;
+    VpidCpuReference previous;
+    VpidCpuReference current;
+    VpidCpuReference extra;
+    Check(state, "VPID CPU use belongs to the bound lease slot and a representable CPU",
+          residency.Bind(lease) && unrelated.Bind(copy) &&
+              !residency.Acquire(copy, 0, previous) &&
+              !residency.Acquire(lease, kVpidMaxCpus, previous) &&
+              residency.Acquire(lease, 0, previous) &&
+              !unrelated.Release(previous) &&
+              !residency.Acquire(lease, 0, current) && residency.Release(previous));
+    Check(state, "a delayed prior release cannot clear the next use on the same CPU",
+          !residency.Acquire(lease, 0, previous) && residency.Acquire(lease, 0, current) &&
+              !residency.Release(previous) && !residency.Acquire(lease, 0, extra) &&
+              residency.Release(current));
+}
+
 void CheckQuarantineAndInvalidInputs(TestState& state) {
     knhv::VpidLease lease = MakeLease(3);
     Check(state, "VPID quarantine preserves a live identifier for diagnosis",
@@ -444,6 +507,8 @@ void RunVpidModelContract(TestState& state) {
     CheckBoundVpidRetirementReceipts(state);
     CheckBoundVpidRetirementTimeout(state);
     CheckVpidRetirementSequenceLimit(state);
+    CheckRetirementRequiresUsedCpuCoverage(state);
+    CheckVpidCpuReferences(state);
     CheckQuarantineAndInvalidInputs(state);
 }
 

@@ -135,6 +135,49 @@ bool AcknowledgeShootdown(ShootdownState* state, u32 cpu_index);
 bool CompleteShootdown(ShootdownState* state, u64 now_tsc);
 bool QuarantineShootdown(ShootdownState* state);
 
+class VpidResidency;
+
+// use one reference per entry and keep it alive through the matching release
+class VpidCpuReference {
+public:
+    VpidCpuReference() = default;
+    VpidCpuReference(const VpidCpuReference&) = delete;
+    VpidCpuReference& operator=(const VpidCpuReference&) = delete;
+
+private:
+    friend class VpidResidency;
+    VpidResidency* owner_ = nullptr;
+    u64 cpu_bit_ = 0;
+};
+
+// the lease owner serializes one residency object per allocation with retirement
+// record every entry before the CPU can use the VPID, including entry attempts
+// use stable logical processor identities for the lifetime of the lease
+class VpidResidency {
+public:
+    VpidResidency() = default;
+    VpidResidency(const VpidResidency&) = delete;
+    VpidResidency& operator=(const VpidResidency&) = delete;
+
+    bool Bind(const VpidLease& lease);
+    bool Acquire(const VpidLease& lease, u32 logical_cpu_index, VpidCpuReference& reference);
+    bool Release(VpidCpuReference& reference);
+    bool BeginDrain(const VpidLease& lease);
+    // a zero history still requires a nonempty request in the shootdown contract
+    bool GetRetirementTargets(const VpidLease& lease, u64& target_mask) const;
+
+private:
+    friend class VpidRetirement;
+    bool MatchesActiveLease(const VpidLease& lease) const;
+
+    const VpidLease* lease_ = nullptr;
+    VpidLease binding_ = {};
+    u64 used_cpu_mask_ = 0;
+    u64 active_cpu_mask_ = 0;
+    bool draining_ = false;
+    bool retirement_started_ = false;
+};
+
 struct VpidRetirementIdentity {
     u64 request_id;
     u64 owner_id;
@@ -158,7 +201,12 @@ public:
     VpidRetirement(const VpidRetirement&) = delete;
     VpidRetirement& operator=(const VpidRetirement&) = delete;
 
+    // use this overload after independent admission closure and drain
+    // the caller freezes a target set covering all historical CPU users
     bool Begin(VpidLease& lease, const ShootdownRequest& request,
+               VpidRetirementIdentity& identity);
+    // use the recorded CPU history to validate retirement after draining entries
+    bool Begin(VpidLease& lease, VpidResidency& residency, const ShootdownRequest& request,
                VpidRetirementIdentity& identity);
     bool Acknowledge(const VpidRetirementReceipt& receipt);
     VpidStatus Reclaim(VpidLease& lease, const VpidRetirementIdentity& identity, u64 now_tsc);
