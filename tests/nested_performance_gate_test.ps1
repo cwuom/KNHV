@@ -619,6 +619,51 @@ Check 'an unrelated QPC conflict preserves a bound candidate failure' (
     @($report.report.functional_failures).Count -eq 1 -and
     $report.report.functional_failures[0].run_id -ceq 'run-N1-2')
 
+$overlappingWindow = {
+    param($run)
+    if ($run.run_id -ceq 'run-N1-4') {
+        $run.qpc_start = 20000001
+        $run.qpc_end = 20500001
+    }
+}
+$report = Invoke-ClockCase -Pairs 30 -ChangeRun $overlappingWindow
+Check "partially overlapping runs cannot pass the performance gate (verdict=$($report.report.verdict))" (
+    $report.code -eq 2 -and $report.report.reason -like '*QPC intervals overlap*')
+
+$report = Invoke-ClockCase -Pairs 4 -ChangeRun {
+    param($run)
+    if ($run.run_id -ceq 'run-N1-4') {
+        $run.qpc_start = 20500000
+        $run.qpc_end = 21000000
+    }
+} -ReverseRows
+Check 'consecutive runs can share only the boundary counter' (
+    $report.code -eq 3 -and $report.report.comparisons[0].pairs -eq 4)
+
+$containedFailures = {
+    param($run)
+    if ($run.run_id -ceq 'run-N1-1') { $run.qpc_end = 26700000 }
+    if ($run.run_id -cin @('run-N1-4', 'run-N1-7')) { $run.status = 'fail' }
+}
+$ordered = Invoke-ClockCase -Pairs 7 -ChangeRun $containedFailures
+$reversed = Invoke-ClockCase -Pairs 7 -ChangeRun $containedFailures -ReverseRows
+Check 'all runs inside a disputed interval lose failure attribution in both row orders' (
+    $ordered.code -eq 2 -and $reversed.code -eq 2 -and
+    $ordered.report.reason -like '*QPC intervals overlap*' -and
+    $reversed.report.reason -like '*QPC intervals overlap*' -and
+    @($ordered.report.functional_failures).Count -eq 0 -and
+    @($reversed.report.functional_failures).Count -eq 0)
+
+$report = Invoke-ClockCase -Pairs 7 -ChangeRun {
+    param($run)
+    & $containedFailures $run
+    if ($run.run_id -ceq 'run-N1-2') { $run.status = 'fail' }
+} -ReverseRows
+Check 'an overlap preserves a separately timed candidate failure' (
+    $report.code -eq 1 -and $report.report.reason -like '*QPC intervals overlap*' -and
+    @($report.report.functional_failures).Count -eq 1 -and
+    $report.report.functional_failures[0].run_id -ceq 'run-N1-2')
+
 $report = Invoke-ClockCase -MultipleMetrics
 Check 'multiple metrics from one run reuse its QPC interval' (
     $report.code -eq 3 -and $report.report.comparisons.Count -eq 4 -and

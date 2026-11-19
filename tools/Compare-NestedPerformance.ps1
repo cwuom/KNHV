@@ -221,6 +221,29 @@ function Confirm-RunClock($Row, $Run, $Policy, [string]$Directory, [hashtable]$C
     return $frequency
 }
 
+function Find-OverlappingRunWindows([hashtable]$WindowsByBoot, [hashtable]$DisputedRuns) {
+    $reason = $null
+    foreach ($bootId in @($WindowsByBoot.Keys | Sort-Object)) {
+        $furthest = $null
+        $ordered = $WindowsByBoot[$bootId].Values | Sort-Object -Property start, end, run_id
+        foreach ($window in $ordered) {
+            if ($null -ne $furthest -and $window.start -lt $furthest.end -and
+                $window.run_id -cne $furthest.run_id) {
+                $DisputedRuns[$furthest.run_id] = $true
+                $DisputedRuns[$window.run_id] = $true
+                if ($null -eq $reason) {
+                    $reason = if ($window.start -eq $furthest.start -and $window.end -eq $furthest.end) {
+                        "QPC interval reused by different runs on boot: $bootId"
+                    } else { "QPC intervals overlap for different runs on boot: $bootId" }
+                }
+            }
+            # retaining the furthest end also detects runs contained by an earlier window
+            if ($null -eq $furthest -or $window.end -gt $furthest.end) { $furthest = $window }
+        }
+    }
+    return $reason
+}
+
 function Confirm-ArtifactOwnership($Row, [hashtable]$RawRuns, [hashtable]$ClockBoots) {
     $rawHash = $Row.raw_sha256
     $clockHash = $Row.clock_sha256
@@ -294,7 +317,7 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
     $runEvidence = @{}
     $clockEvidence = @{}
     $bootFrequencies = @{}
-    $intervalRuns = @{}
+    $windowsByBoot = @{}
     $rawDigestsByRun = @{}
     $evidenceRawDigests = @{}
     $evidenceClockBoots = @{}
@@ -321,7 +344,6 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
                 $measurement = Read-RowMeasurement $row
                 Confirm-Artifact $Directory $row.raw_file $row.raw_sha256 $artifactHashes
             }
-            $intervalKey = $null
             if ($RequireClockEvidence) {
                 $frequency = Confirm-RunClock $row $raw.record $ClockPolicy $Directory $clockEvidence
                 if ($bootFrequencies.ContainsKey($row.boot_id) -and $bootFrequencies[$row.boot_id] -ne $frequency) {
@@ -329,13 +351,13 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
                     throw "QPC frequency differs within one boot: $($row.boot_id)"
                 }
                 $bootFrequencies[$row.boot_id] = $frequency
-                $intervalKey = "$($row.boot_id)|$($raw.record.qpc_start)|$($raw.record.qpc_end)"
-                if ($intervalRuns.ContainsKey($intervalKey) -and
-                    $intervalRuns[$intervalKey] -cne $row.run_id) {
-                    $intervalRuns[$intervalKey] = $null
-                    $clockConflict = "QPC interval reused by different runs on boot: $($row.boot_id)"
-                } else {
-                    $intervalRuns[$intervalKey] = $row.run_id
+                if (!$windowsByBoot.ContainsKey($row.boot_id)) {
+                    $windowsByBoot[$row.boot_id] = [Collections.Generic.Dictionary[string,object]]::new(
+                        [StringComparer]::Ordinal)
+                }
+                $windowKey = "$($row.run_id)|$($raw.record.qpc_start)|$($raw.record.qpc_end)"
+                $windowsByBoot[$row.boot_id][$windowKey] = [pscustomobject]@{
+                    run_id = $row.run_id; start = [long]$raw.record.qpc_start; end = [long]$raw.record.qpc_end
                 }
             } else {
                 Confirm-Artifact $Directory $row.clock_file $row.clock_sha256 $artifactHashes
@@ -351,7 +373,7 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
                     $clockConflict = "clock record digest reused across boots: $clockDigest"
                 }
                 if ($row.group -ceq 'N1' -and $raw.status -ceq 'fail') {
-                    $pendingFailures.Add(@{ row = $row; interval_key = $intervalKey })
+                    $pendingFailures.Add($row)
                 }
                 $measurement = Read-RowMeasurement $row
                 if ($raw.status -cne $row.status) { throw "raw run status mismatch: $($row.run_id)" }
@@ -393,10 +415,12 @@ function Add-Observations($Observations, $FrozenPlan, [hashtable]$Metrics,
             if ($null -eq $firstError) { $firstError = $_ }
         }
     }
-    foreach ($pending in $pendingFailures) {
-        $row = $pending.row
+    $disputedRuns = @{}
+    $overlap = Find-OverlappingRunWindows $windowsByBoot $disputedRuns
+    if ($null -eq $clockConflict) { $clockConflict = $overlap }
+    foreach ($row in $pendingFailures) {
         $validClock = !$RequireClockEvidence -or ($null -ne $bootFrequencies[$row.boot_id] -and
-            $intervalRuns[$pending.interval_key] -ceq $row.run_id)
+            !$disputedRuns.ContainsKey($row.run_id))
         if ($validClock -and
             $rawDigestsByRun[$row.run_id] -eq $row.raw_sha256 -and
             $evidenceClockBoots[$row.clock_sha256] -eq $row.boot_id -and

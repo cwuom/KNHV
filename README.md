@@ -565,9 +565,9 @@ values against the archived records.
 单位为纳秒。各计数为非负整数，频率为正整数。同一启动的 QPC 频率须
 一致，运行端点须在已配对的校验区间内。脚本以十进制计算两边的时长，
 按独立参考时长计算误差，并允许误差正好等于冻结上限。
-同一启动内，完全相同的 QPC 起止刻度只能归属一个 `run_id`。一次运行的
-多项指标可以共用该区间。不同运行争用同一完整区间时阻止比较，该区间的
-失败记录也不足以判定候选失败。
+同一启动内，不同 `run_id` 的 QPC 区间须互不重叠。相邻运行可以共享一个
+起止边界，同一次运行的多项指标可以共用完整区间。重叠会阻止数值裁决，
+涉及的运行不能证明候选失败，其他有独立时段和有效证据的失败仍会保留。
 该模式把结果标记为 `statistical-analysis-with-run-and-clock-records`。
 独立参考的实际来源、工作负载配置及目标机运行条件仍需从实机采集确认。
 [Microsoft QPC 文档](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps)
