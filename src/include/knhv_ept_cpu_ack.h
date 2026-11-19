@@ -78,13 +78,16 @@ public:
 
     bool Acquire(EptGenerationReference& reference);
     bool Release(EptGenerationReference& reference);
+    // close admission before waiting for existing readers to release their references
+    bool BeginDrain();
     bool TryRetire(u64* retired_generation);
     // use the backing record's identity when selecting a generation to reclaim
     bool TryRetireFor(u64 owner_id, u64 binding_epoch, u64 generation);
 
 private:
     friend class EptInvalidationUpdate;
-    enum class State { Empty, Open, Frozen, Published, Retired };
+    enum class State { Empty, Open, Draining, Frozen, Published, Retired };
+    bool IsAdmissionOpen() const;
 
     EptGeneration* active_ = nullptr;
     u64 owner_id_ = 0;
@@ -108,7 +111,8 @@ public:
     bool Begin(EptGeneration& current,
                const EptInvalidationIdentity& identity,
                const u32* logical_cpu_indices, u32 cpu_count);
-    // stop new admission and drain readers before requesting terminal invalidation
+    // use BeginDrain before waiting for readers, then begin terminal invalidation
+    // the largest operation ID is reserved for terminal invalidation and cannot be cancelled
     bool BeginRetirement(EptGeneration& current,
                          const EptInvalidationIdentity& identity,
                          const u32* logical_cpu_indices, u32 cpu_count);
@@ -116,7 +120,8 @@ public:
     bool Publish(const EptInvalidationIdentity& identity, EptGeneration* current);
     bool CompleteRetirement(const EptInvalidationIdentity& identity,
                              EptGeneration* current);
-    // cancel only an unpublished update whose active mappings were left intact
+    // cancel only while the active mappings are intact and a fresh operation ID remains
+    // an explicit drain keeps admission closed after cancellation
     bool Cancel(const EptInvalidationIdentity& identity, const EptGeneration* current);
 
 private:

@@ -632,6 +632,82 @@ void CheckCancelledGenerationRetirement(TestState& state) {
               update.CompleteRetirement(next, &current));
 }
 
+void CheckLastOperationReservedForRetirement(TestState& state) {
+    auto current = MakeActive();
+    const knhv::EptInvalidationIdentity last{
+        11, 12, ~0ULL, 14, knhv::EptInvalidationScope::EptContext};
+    auto previous = last;
+    --previous.operation_id;
+    constexpr knhv::u32 cpu = 2;
+    knhv::EptInvalidationUpdate update;
+    Check(state, "an EPT replacement cannot consume the last operation ID",
+          !update.Begin(current, last, &cpu, 1) &&
+              update.Begin(current, previous, &cpu, 1) &&
+              update.Acknowledge({previous, 8, cpu, true}) &&
+              update.Publish(previous, &current));
+    knhv::EptGenerationRundown rundown;
+    Check(state, "the last operation ID can retire an active EPT after replacement",
+          update.TrackGeneration(current, rundown, last.owner_id, last.binding_epoch) &&
+              update.BeginRetirement(current, last, &cpu, 1) &&
+              !update.Acknowledge({previous, current.generation, cpu, true}) &&
+              update.Acknowledge({last, current.generation, cpu, true}) &&
+              update.CompleteRetirement(last, &current) &&
+              rundown.TryRetireFor(last.owner_id, last.binding_epoch, 8));
+}
+
+void CheckLastOperationCannotReopen(TestState& state) {
+    auto current = MakeActive();
+    const knhv::EptInvalidationIdentity last{
+        11, 12, ~0ULL, 14, knhv::EptInvalidationScope::EptContext};
+    constexpr knhv::u32 cpus[] = {2, 4};
+    knhv::EptInvalidationUpdate update;
+    knhv::EptGenerationRundown rundown;
+    knhv::EptGenerationReference late;
+    Check(state, "the final EPT operation cannot reopen an active binding with no unused IDs",
+          update.TrackGeneration(current, rundown, last.owner_id, last.binding_epoch) &&
+              update.BeginRetirement(current, last, cpus, 2) &&
+              update.Acknowledge({last, current.generation, cpus[0], true}) &&
+              !update.Cancel(last, &current) && !rundown.Acquire(late) &&
+              !update.CompleteRetirement(last, &current) &&
+              update.Acknowledge({last, current.generation, cpus[1], true}) &&
+              update.CompleteRetirement(last, &current));
+}
+
+void CheckRetirementDrain(TestState& state) {
+    auto current = MakeActive();
+    const knhv::EptInvalidationIdentity first{
+        21, 22, 23, 24, knhv::EptInvalidationScope::EptContext};
+    auto next = first;
+    ++next.operation_id;
+    constexpr knhv::u32 cpu = 3;
+    knhv::EptInvalidationUpdate update;
+    knhv::EptGenerationRundown rundown;
+    knhv::EptGenerationReference held;
+    knhv::EptGenerationReference late;
+    Check(state, "terminal EPT drain blocks new readers while old references finish",
+          !rundown.BeginDrain() &&
+              update.TrackGeneration(current, rundown, first.owner_id, first.binding_epoch) &&
+              rundown.Acquire(held) && rundown.BeginDrain() && !rundown.BeginDrain() &&
+              !rundown.Acquire(late) && !update.Begin(current, first, &cpu, 1) &&
+              !update.BeginRetirement(current, first, &cpu, 1) &&
+              !update.Acknowledge({first, current.generation, cpu, true}) &&
+              rundown.Release(held));
+    Check(state, "cancelling a terminal EPT attempt keeps admission closed after the drain",
+          update.BeginRetirement(current, first, &cpu, 1) &&
+              update.Acknowledge({first, current.generation, cpu, true}) &&
+              update.Cancel(first, &current) && !rundown.Acquire(late) &&
+              !update.Begin(current, next, &cpu, 1) &&
+              !rundown.TryRetireFor(first.owner_id, first.binding_epoch, current.generation));
+    Check(state, "a drained EPT requires fresh receipts after cancellation before reclamation",
+          update.BeginRetirement(current, next, &cpu, 1) &&
+              !update.Acknowledge({first, current.generation, cpu, true}) &&
+              !update.CompleteRetirement(next, &current) &&
+              update.Acknowledge({next, current.generation, cpu, true}) &&
+              update.CompleteRetirement(next, &current) &&
+              rundown.TryRetireFor(next.owner_id, next.binding_epoch, current.generation) &&
+              !rundown.BeginDrain());
+}
+
 void CheckFullCapacity(TestState& state) {
     constexpr knhv::u32 expected_capacity = 4096;
     std::vector<knhv::u32> cpus(expected_capacity);
@@ -667,6 +743,9 @@ void RunEptCpuAckContract(TestState& state) {
     CheckCancelledUntrackedPublication(state);
     CheckFinalGenerationRetirement(state);
     CheckCancelledGenerationRetirement(state);
+    CheckLastOperationReservedForRetirement(state);
+    CheckLastOperationCannotReopen(state);
+    CheckRetirementDrain(state);
     CheckFullCapacity(state);
 }
 

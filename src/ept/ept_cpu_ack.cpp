@@ -3,6 +3,8 @@
 namespace knhv {
 namespace {
 
+constexpr u64 kLastInvalidationOperationId = ~u64{0};
+
 u32 CountBits(u64 value) {
     u32 count = 0;
     while (value != 0) {
@@ -142,10 +144,13 @@ bool PublishEptGenerationWithCpuAcks(EptGeneration* pending,
     return true;
 }
 
+bool EptGenerationRundown::IsAdmissionOpen() const {
+    return state_ == State::Open && active_ != nullptr &&
+           active_->generation == generation_ && IsActiveGeneration(*active_);
+}
+
 bool EptGenerationRundown::Acquire(EptGenerationReference& reference) {
-    if (state_ != State::Open || active_ == nullptr ||
-        active_->generation != generation_ || !IsActiveGeneration(*active_) ||
-        reference.issued_ || references_ == ~0ULL) {
+    if (!IsAdmissionOpen() || reference.issued_ || references_ == ~0ULL) {
         return false;
     }
     reference.owner_ = this;
@@ -158,6 +163,12 @@ bool EptGenerationRundown::Release(EptGenerationReference& reference) {
     if (reference.owner_ != this || references_ == 0) return false;
     reference.owner_ = nullptr;
     --references_;
+    return true;
+}
+
+bool EptGenerationRundown::BeginDrain() {
+    if (!IsAdmissionOpen()) return false;
+    state_ = State::Draining;
     return true;
 }
 
@@ -224,15 +235,21 @@ bool EptInvalidationUpdate::BeginOperation(
     EptGeneration& current, const EptInvalidationIdentity& identity,
     const u32* logical_cpu_indices, u32 cpu_count, Operation operation) {
     if (operation_ == Operation::Closed || !IsInvalidationIdentityValid(identity) ||
+        (operation == Operation::Replace && identity.operation_id == kLastInvalidationOperationId) ||
         pending_.state == static_cast<u32>(EptGenerationState::Pending)) {
         return false;
     }
-    if (rundown_required_ &&
-        (rundown_ == nullptr || rundown_->state_ != EptGenerationRundown::State::Open ||
-         rundown_->active_ != &current || rundown_->generation_ != current.generation ||
-         rundown_->owner_id_ != identity.owner_id ||
-         rundown_->binding_epoch_ != identity.binding_epoch)) {
-        return false;
+    if (rundown_required_) {
+        if (rundown_ == nullptr || rundown_->active_ != &current ||
+            rundown_->generation_ != current.generation ||
+            rundown_->owner_id_ != identity.owner_id ||
+            rundown_->binding_epoch_ != identity.binding_epoch) {
+            return false;
+        }
+        using State = EptGenerationRundown::State;
+        const bool draining_for_retirement =
+            operation == Operation::Retire && rundown_->state_ == State::Draining;
+        if (rundown_->state_ != State::Open && !draining_for_retirement) return false;
     }
     if (active_generation_ != nullptr &&
         (active_generation_ != &current || !SameBinding(identity_, identity) ||
@@ -260,7 +277,9 @@ bool EptInvalidationUpdate::BeginOperation(
     pending_ = staged;
     identity_ = identity;
     operation_ = operation;
-    if (rundown_ != nullptr) rundown_->state_ = EptGenerationRundown::State::Frozen;
+    if (rundown_ != nullptr && rundown_->state_ == EptGenerationRundown::State::Open) {
+        rundown_->state_ = EptGenerationRundown::State::Frozen;
+    }
     return true;
 }
 
@@ -281,11 +300,15 @@ bool EptInvalidationUpdate::IsPendingFor(const EptInvalidationIdentity& identity
 
 bool EptInvalidationUpdate::Cancel(const EptInvalidationIdentity& identity,
                                    const EptGeneration* current) {
-    if (!IsPendingFor(identity, current)) return false;
+    if (identity.operation_id == kLastInvalidationOperationId || !IsPendingFor(identity, current)) {
+        return false;
+    }
     // keep the last operation identity so the retry cannot consume old receipts
     pending_ = {};
     acks_ = {};
-    if (rundown_ != nullptr) rundown_->state_ = EptGenerationRundown::State::Open;
+    if (rundown_ != nullptr && rundown_->state_ == EptGenerationRundown::State::Frozen) {
+        rundown_->state_ = EptGenerationRundown::State::Open;
+    }
     return true;
 }
 
