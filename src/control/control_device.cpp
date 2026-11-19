@@ -217,6 +217,9 @@ bool CompleteResidentProbeRegistration(KnHvDeviceExtension& extension,
     if (published) {
         KNHV_PASSIVE_PRINT("[KNHV] probe session backing: client=%llu generation=%u prepared=%u\n",
                           key.client_id, key.generation, prepared ? 1U : 0U);
+    } else if (completion == ResidentProbeCompletion::Cancel) {
+        KNHV_PASSIVE_PRINT("[KNHV] probe session cancelled: client=%llu generation=%u prepared=%u\n",
+                          key.client_id, key.generation, prepared ? 1U : 0U);
     }
     return published;
 }

@@ -306,8 +306,33 @@ function Read-KdSessionRecords([string[]]$Lines, [string]$Name, [string]$Fields,
     return $records
 }
 
-function Read-ResidentSessionLifecycle([hashtable]$Sessions, [hashtable]$Prepared, [string[]]$KdLines,
-                                       [int]$ReadyIndex) {
+function Read-CancelledResidentSessions([hashtable]$Sessions, [hashtable]$Cancelled,
+                                        [hashtable]$Releases, [int]$ReleaseStart) {
+    $clientIds = [Collections.Generic.HashSet[string]]::new()
+    foreach ($key in $Sessions.Keys) { [void]$clientIds.Add($key.Split('/')[0]) }
+    $result = @{ discarded = 0; failures = @() }
+    foreach ($key in $Cancelled.Keys) {
+        $record = $Cancelled[$key]
+        if (!$clientIds.Add($key.Split('/')[0])) { throw "cancelled session reuses a client identity: $key" }
+        if ($record.line_index -ge $ReleaseStart) {
+            throw "cancellation record follows the start of the release batch: $key"
+        }
+        if ($record.Groups[3].Value -eq '0') { continue }
+        if (!$Releases.ContainsKey($key)) { throw "missing cancelled session discard receipt: $key" }
+        $release = $Releases[$key]
+        if ($release.Groups[4].Value -eq '0') {
+            $result.failures += "cancelled session pool release failed: $key"
+        } elseif ($release.Groups[3].Value -ne '4') {
+            $result.failures += "unexpected cancelled session release path: $key"
+        } else {
+            ++$result.discarded
+        }
+    }
+    return $result
+}
+
+function Read-ResidentSessionLifecycle([hashtable]$Sessions, [hashtable]$Prepared, [hashtable]$Cancelled,
+                                       [string[]]$KdLines, [int]$ReadyIndex) {
     $releases = Read-KdSessionRecords $KdLines 'probe session release' 'source=([1-4])[ \t]+released=([01])' $ReadyIndex
     $summary = Read-KdSelftestRecord $KdLines 'probe session release summary' $releaseSummaryFields
     if ($summary.Groups[2].Value -ne '0') { throw 'resident session release log overflow' }
@@ -322,12 +347,18 @@ function Read-ResidentSessionLifecycle([hashtable]$Sessions, [hashtable]$Prepare
         $releaseIndex = $releases[$key].line_index
         if ($releaseIndex -ge $summaryIndex) { throw "release record follows the release summary: $key" }
         $releaseStart = [Math]::Min($releaseStart, $releaseIndex)
-        if (!$sessions.ContainsKey($key) -or !$prepared.ContainsKey($key) -or
-            $prepared[$key].Groups[3].Value -eq '0') {
+        $preparation = if ($Cancelled.ContainsKey($key)) { $Cancelled[$key] }
+                       elseif ($Sessions.ContainsKey($key)) { $Prepared[$key] }
+        if ($null -eq $preparation -or $preparation.Groups[3].Value -eq '0') {
             throw "unexpected resident session release identity: $key"
         }
     }
-    $result = [ordered]@{ sessions = $sessions.Count; prepared = 0; released = 0; failures = @() }
+    $cancellations = Read-CancelledResidentSessions $Sessions $Cancelled $releases $releaseStart
+    $result = [ordered]@{
+        sessions = $Sessions.Count; prepared = 0; released = 0
+        cancelled = $Cancelled.Count; discarded = $cancellations.discarded
+        failures = $cancellations.failures
+    }
     foreach ($key in $sessions.Keys) {
         if (!$prepared.ContainsKey($key)) { throw "missing resident session preparation identity: $key" }
         $preparation = $prepared[$key]
@@ -364,11 +395,24 @@ function Read-VmcsPageResult([string]$Status, [string]$Revision) {
     return [ordered]@{ status = "0x$statusHex"; revision = ('0x{0:X8}' -f $revisionValue) }
 }
 
-function Read-VmcsPagePreparation([hashtable]$Prepared, [string[]]$KdLines, [int]$ReadyIndex) {
+function Read-VmcsPagePreparation([hashtable]$Prepared, [hashtable]$Cancelled, [string[]]$KdLines, [int]$ReadyIndex) {
     $fields = 'status=0x([0-9a-fA-F]{8})[ \t]+revision=0x([0-9a-fA-F]{8})'
     $startup = Read-KdSelftestRecord $KdLines 'probe VMCS page prepared' $fields $ReadyIndex
     $startupIndex = [Array]::IndexOf($KdLines, $startup.Value)
     $recorded = Read-KdSessionRecords $KdLines 'probe session VMCS page' $fields $ReadyIndex
+    foreach ($key in $Cancelled.Keys) {
+        $cancellation = $Cancelled[$key]
+        if (!$recorded.ContainsKey($key)) {
+            if ($cancellation.Groups[3].Value -eq '1') { throw "missing cancelled session VMCS page record: $key" }
+            continue
+        }
+        $match = $recorded[$key]
+        if ($match.line_index -le $startupIndex -or $match.line_index -ge $cancellation.line_index) {
+            throw "cancelled session VMCS page is outside the preparation window: $key"
+        }
+        [void](Read-VmcsPageResult $match.Groups[3].Value $match.Groups[4].Value)
+        $recorded.Remove($key)
+    }
     if ($recorded.Count -ne $Prepared.Count) { throw 'incomplete VMCS page session records' }
     $results = [ordered]@{ startup = Read-VmcsPageResult $startup.Groups[1].Value $startup.Groups[2].Value }
     foreach ($key in @($Prepared.Keys | Sort-Object)) {
@@ -438,7 +482,7 @@ function Read-LoadedDriverEvidence([string]$Config, [string[]]$KdLines, [string]
     $query = $prompt + 'lmof[ \t]+m[ \t]+(?:KNHV\*|KNHV[-_]NestedTest)[ \t]*$'
     $address = '(?:[0-9a-f]{8,16}|[0-9a-f]{8}\x60[0-9a-f]{8})'
     $row = '^[ \t]*(' + $address + ')[ \t]+(' + $address + ')[ \t]+(KNHV[-_]NestedTest)[ \t]+(.+)$'
-    $session = $kdRecordPrefix + 'probe session (?:backing|VMCS page|release):'
+    $session = $kdRecordPrefix + 'probe session (?:backing|cancelled|VMCS page|release):'
     $queryCount = 0
     $reading = $false
     $sessionStart = $end
@@ -648,7 +692,8 @@ try {
         if ($needsSessionLifecycle) {
             $sessionEvidence = Read-ProbeSessionKeys $logs
             $prepared = Read-KdSessionRecords $kdLines 'probe session backing' 'prepared=([01])' $readyIndex
-            $lifecycle = Read-ResidentSessionLifecycle $sessionEvidence.release_paths $prepared $kdLines $readyIndex
+            $cancelled = Read-KdSessionRecords $kdLines 'probe session cancelled' 'prepared=([01])' $readyIndex
+            $lifecycle = Read-ResidentSessionLifecycle $sessionEvidence.release_paths $prepared $cancelled $kdLines $readyIndex
             $report.resident_session_lifecycle = $lifecycle
             if ($lifecycle.failures.Count -ne 0) {
                 $report.verdict = 'fail'
@@ -661,7 +706,7 @@ try {
             }
         }
         if ($RequireVmcsPagePreparation) {
-            $vmcsPages = Read-VmcsPagePreparation $prepared $kdLines $readyIndex
+            $vmcsPages = Read-VmcsPagePreparation $prepared $cancelled $kdLines $readyIndex
             $report.vmcs_page_preparation = $vmcsPages
             if ($vmcsPages.failures.Count -ne 0) {
                 $report.verdict = 'fail'

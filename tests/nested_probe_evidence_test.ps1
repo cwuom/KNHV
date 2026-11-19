@@ -72,6 +72,7 @@ $kdPeBlock = (@(
     '     Image Type: MEMORY - Image read successfully from loaded memory.'
 ) -join "`r`n") + "`r`n"
 $quarantineRecord = 'probe quarantine: client=11 generation=9'
+$cancelledKey = 'client=19 generation=9'
 
 function Check([string]$Name, [bool]$Condition) {
     if ($Condition) {
@@ -116,6 +117,21 @@ function Add-ResidentSessionFixture($Fixture, [bool]$WithVmcsPage) {
     $Fixture.logs.kd += "[KNHV] probe session release summary: records=18 overflow=0`r`n"
 }
 
+function Add-CancelledResidentFixture($Fixture, [bool]$Prepared, [bool]$WithVmcsPage) {
+    $lines = @()
+    if ($WithVmcsPage) {
+        $lines += "[KNHV] probe session VMCS page: $cancelledKey status=0x00000000 revision=0x0000001A"
+    }
+    $lines += "[KNHV] probe session cancelled: $cancelledKey prepared=$([int]$Prepared)"
+    $firstRelease = '[KNHV] probe session release: client=1 generation=9 source=1 released=1'
+    $Fixture.logs.kd = $Fixture.logs.kd.Replace($firstRelease, ($lines -join "`r`n") + "`r`n$firstRelease")
+    if ($Prepared) {
+        $summary = '[KNHV] probe session release summary: records=18 overflow=0'
+        $discard = "[KNHV] probe session release: $cancelledKey source=4 released=1"
+        $Fixture.logs.kd = $Fixture.logs.kd.Replace($summary, "$discard`r`n" + $summary.Replace('18', '19'))
+    }
+}
+
 function New-Fixture {
     return @{
         capture = @{
@@ -152,6 +168,8 @@ function New-Fixture {
         expected_shift = 0
         expected_image_path = $candidateImagePath
         expected_driver_sha256 = $driverHash
+        expected_cancelled = 0
+        expected_discarded = 0
     }
 }
 
@@ -289,6 +307,12 @@ function Invoke-Case([string]$Name, [string]$Verdict, [int]$ExitCode,
                     $report.archived_driver_pe.time_date_stamp -eq 0x638f9f4e -and
                     $report.archived_driver_pe.size_of_image -eq 0x1e000 -and
                     $report.archived_driver_pe.checksum -eq 0x123456
+            }
+            if ($fixture.expected_cancelled -gt 0) {
+                $lifecycle = $report.resident_session_lifecycle
+                $matches = $matches -and $lifecycle.cancelled -eq $fixture.expected_cancelled -and
+                    $lifecycle.discarded -eq $fixture.expected_discarded -and
+                    $lifecycle.sessions -eq 18 -and $lifecycle.released -eq 18
             }
             if ($Quarantine) { $matches = $matches -and $report.synthetic_quarantine_session -ceq '11/9' }
         }
@@ -710,6 +734,61 @@ Invoke-Case 'session lifecycle detects a slot carried into driver unload' 'fail'
     $fixture.logs.kd = $fixture.logs.kd.Replace('client=2 generation=9 source=2 released=1',
                                                'client=2 generation=9 source=3 released=1')
 } -SessionLifecycle -Reason 'release path'
+
+Invoke-Case 'a cancelled resident preparation and its discard leave the published count intact' 'pass' 0 {
+    param($fixture)
+    Add-CancelledResidentFixture $fixture $true $true
+    $fixture.expected_cancelled = 1
+    $fixture.expected_discarded = 1
+} -LoadedDriver -VmcsPage
+Invoke-Case 'a cancelled registration with no staged allocation needs no discard record' 'pass' 0 {
+    param($fixture)
+    Add-CancelledResidentFixture $fixture $false $false
+    $fixture.expected_cancelled = 1
+} -SessionLifecycle
+Invoke-Case 'a cancelled staged allocation requires a discard receipt' 'blocked' 2 {
+    param($fixture)
+    Add-CancelledResidentFixture $fixture $true $false
+    $fixture.logs.kd = $fixture.logs.kd.Replace("[KNHV] probe session release: $cancelledKey source=4 released=1`r`n", '').
+        Replace('records=19', 'records=18')
+} -SessionLifecycle -Reason 'missing cancelled session discard receipt'
+Invoke-Case 'an orphan discard cannot count as a tracked cancellation' 'blocked' 2 {
+    param($fixture)
+    Add-CancelledResidentFixture $fixture $true $false
+    $fixture.logs.kd = $fixture.logs.kd.Replace("[KNHV] probe session cancelled: $cancelledKey prepared=1`r`n", '')
+} -SessionLifecycle -Reason 'unexpected resident session release identity'
+Invoke-Case 'a published client cannot also be a cancelled registration of another generation' 'blocked' 2 {
+    param($fixture)
+    Add-CancelledResidentFixture $fixture $false $false
+    $fixture.logs.kd = $fixture.logs.kd.Replace($cancelledKey, 'client=1 generation=10')
+} -SessionLifecycle -Reason 'cancelled session reuses a client identity'
+Invoke-Case 'a cancellation recorded after the unload batch is unbound' 'blocked' 2 {
+    param($fixture)
+    Add-CancelledResidentFixture $fixture $false $false
+    $record = "[KNHV] probe session cancelled: $cancelledKey prepared=0`r`n"
+    $fixture.logs.kd = $fixture.logs.kd.Replace($record, '') + $record
+} -SessionLifecycle -Reason 'cancellation record follows the start of the release batch'
+Invoke-Case 'a failed discard remains a recorded cancellation failure' 'fail' 1 {
+    param($fixture)
+    Add-CancelledResidentFixture $fixture $true $false
+    $fixture.logs.kd = $fixture.logs.kd.Replace("$cancelledKey source=4 released=1", "$cancelledKey source=4 released=0")
+} -SessionLifecycle -Reason 'cancelled session pool release failed'
+Invoke-Case 'a cancelled staging requires the discard release path' 'fail' 1 {
+    param($fixture)
+    Add-CancelledResidentFixture $fixture $true $false
+    $fixture.logs.kd = $fixture.logs.kd.Replace("$cancelledKey source=4", "$cancelledKey source=2")
+} -SessionLifecycle -Reason 'unexpected cancelled session release path'
+Invoke-Case 'VMCS evidence checks the cancelled staging which held an allocation' 'blocked' 2 {
+    param($fixture)
+    Add-CancelledResidentFixture $fixture $true $false
+} -VmcsPage -Reason 'missing cancelled session VMCS page record'
+Invoke-Case 'a cancelled staging must have a prior VMCS observation' 'blocked' 2 {
+    param($fixture)
+    Add-CancelledResidentFixture $fixture $true $true
+    $record = "[KNHV] probe session cancelled: $cancelledKey prepared=1"
+    $vmcs = "[KNHV] probe session VMCS page: $cancelledKey status=0x00000000 revision=0x0000001A"
+    $fixture.logs.kd = $fixture.logs.kd.Replace("$vmcs`r`n$record", "$record`r`n$vmcs")
+} -VmcsPage -Reason 'cancelled session VMCS page is outside the preparation window'
 
 Invoke-Case 'quarantine evidence binds the V2 session to its cleanup release' 'pass' 0 -Quarantine
 Invoke-Case 'quarantine evidence also verifies loaded VMCS preparation' 'pass' 0 -Quarantine -VmcsPage -LoadedDriver

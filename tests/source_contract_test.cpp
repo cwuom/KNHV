@@ -316,13 +316,13 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
                "response.client_id = client_id", "response.generation = generation"}));
     Check(state, "isolated resident preparation runs between reservation and publication",
           ContainsInOrder(control,
-              {"bool CompleteResidentProbeRegistration", "prepare(key)",
+              {"bool CompleteResidentProbeRegistration", "prepare(key)", "const bool prepared = staged != nullptr",
                "KeAcquireSpinLock(&extension.state_lock", "DecideResidentProbeCompletion(session.state",
                "IsControlFileOpen(owner_file)", "SessionMatchesKey",
                "session.resident_probe = staged", "KnHvClientSessionState::Published",
                "ReleaseResidentProbeAllocation(staged", "ResidentProbeReleasePath::Discarded",
                "ResidentProbeCompletion::Cancel", "ReleaseClientSession(extension, &session)",
-               "KeReleaseSpinLock(&extension.state_lock"}) &&
+               "KeReleaseSpinLock(&extension.state_lock", "probe session cancelled:"}) &&
           ContainsInOrder(control,
               {"NTSTATUS HandleRegisterClient", "AllocateSession(extension, owner_file)",
                "KeReleaseSpinLock(&extension->state_lock, old_irql);\n    if (",
