@@ -80,6 +80,52 @@ bool IsMappingTableShapeValid(const EptMapping* mappings, u32 count) {
     return true;
 }
 
+void SiftMappingIndexDown(const EptMapping* mappings, u16* indices,
+                          u32 index, u32 count) {
+    const u16 entry = indices[index];
+    while (index < count / 2U) {
+        u32 child = index * 2U + 1U;
+        const u32 right = child + 1U;
+        if (right < count && mappings[indices[child]].guest_physical <
+                                 mappings[indices[right]].guest_physical) {
+            child = right;
+        }
+        if (mappings[entry].guest_physical >= mappings[indices[child]].guest_physical) break;
+        indices[index] = indices[child];
+        index = child;
+    }
+    indices[index] = entry;
+}
+
+// keep the index storage off the single-pass path's stack frame
+__declspec(noinline) bool HasUnorderedMappingOverlap(const EptMapping* mappings, u32 count) {
+    static_assert(kEptCompositionMaxMappings <= 0x10000U);
+    if (count > kEptCompositionMaxMappings) return true;
+    u16 indices[kEptCompositionMaxMappings];
+    for (u32 index = 0; index < count; ++index) {
+        indices[index] = static_cast<u16>(index);
+    }
+    for (u32 index = count / 2U; index != 0; --index) {
+        SiftMappingIndexDown(mappings, indices, index - 1U, count);
+    }
+
+    u64 next_first = ~0ULL;
+    for (u32 remaining = count; remaining != 0; --remaining) {
+        u64 first = 0;
+        u64 last = 0;
+        // the heap visits ranges in descending start order, including duplicate starts
+        if (!MappingRange(&mappings[indices[0]], &first, &last) || last >= next_first) {
+            return true;
+        }
+        next_first = first;
+        if (remaining > 1U) {
+            indices[0] = indices[remaining - 1U];
+            SiftMappingIndexDown(mappings, indices, 0, remaining - 1U);
+        }
+    }
+    return false;
+}
+
 bool HasMappingOverlap(const EptMapping* mappings, u32 count) {
     u64 seen_first = ~0ULL;
     u64 seen_last = 0;
@@ -87,16 +133,9 @@ bool HasMappingOverlap(const EptMapping* mappings, u32 count) {
         u64 first = 0;
         u64 last = 0;
         if (!MappingRange(&mappings[index], &first, &last)) return true;
-        // outside the enclosing range there is nothing to compare against
+        // disjoint ranges outside the enclosing range can be checked in one pass
         if (index != 0 && RangesOverlap(first, last, seen_first, seen_last)) {
-            for (u32 prior = 0; prior < index; ++prior) {
-                u64 prior_first = 0;
-                u64 prior_last = 0;
-                if (!MappingRange(&mappings[prior], &prior_first, &prior_last) ||
-                    RangesOverlap(first, last, prior_first, prior_last)) {
-                    return true;
-                }
-            }
+            return HasUnorderedMappingOverlap(mappings, count);
         }
         if (first < seen_first) seen_first = first;
         if (last > seen_last) seen_last = last;

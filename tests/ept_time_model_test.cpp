@@ -486,6 +486,19 @@ void CheckEptOrderedMappingOverlap(TestState& state) {
           ascending.status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
               ascending.host_physical == backing + last &&
               std::memcmp(&ascending, &descending, sizeof(ascending)) == 0);
+
+    std::rotate(l1.begin(), l1.begin() + entries / 2U, l1.end());
+    std::rotate(root.begin(), root.begin() + entries / 2U, root.end());
+    const auto before_l1 = l1;
+    const auto before_root = root;
+    const auto unordered = resolve();
+    Check(state, "full unordered EPT tables resolve without changing input order",
+          std::memcmp(&ascending, &unordered, sizeof(ascending)) == 0 &&
+              std::memcmp(l1.data(), before_l1.data(), entries * sizeof(l1[0])) == 0 &&
+              std::memcmp(root.data(), before_root.data(), entries * sizeof(root[0])) == 0);
+    l1[entries / 2U - 2U].guest_physical = 0;
+    Check(state, "EPT overlap at the lowest duplicate start is still detected",
+          resolve().status == static_cast<knhv::u32>(EptCompositionStatus::Ambiguous));
 }
 
 void CheckEptUnorderedMappingOverlap(TestState& state) {
