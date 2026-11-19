@@ -1440,8 +1440,8 @@ void CheckVpidContract(const fs::path& root, TestState& state) {
               Contains(header, "ReclaimVpid") &&
               Contains(source, "CompleteShootdown"));
     Check(state, "VPID reclaim requires a completed matching shootdown",
-          Contains(source, "ShootdownCoversVpid") &&
-              Contains(source, "ShootdownStateKind::Completed") &&
+          ContainsInOrder(source, {"bool ReclaimVpid", "ShootdownStateKind::Completed",
+              "InvalidationCoversVpid"}) &&
               Contains(test, "cannot be reclaimed"));
     Check(state, "VPID model gates all-context invalidation and timeouts",
           Contains(source, "kShootdownAllowAllContext") &&

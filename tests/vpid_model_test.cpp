@@ -288,6 +288,128 @@ void CheckVpidReclaimScope(TestState& state) {
           verify(ShootdownType::AllContext, kShootdownAllowAllContext, true));
 }
 
+void CheckReusedVpidRejectsOldCompletion(TestState& state) {
+    using namespace knhv;
+    const auto rejectsReplay = [](u64 new_owner) {
+        auto lease = MakeLease(1);
+        const auto first = MakeShootdown(ShootdownType::SingleContext, lease.vpid, 0, 1U);
+        VpidRetirement retirement;
+        VpidRetirementIdentity previous{};
+        if (!retirement.Begin(lease, first, previous) ||
+            !retirement.Acknowledge({previous, 0, true}) ||
+            retirement.Reclaim(lease, previous, first.deadline_tsc) != VpidStatus::Success) {
+            return false;
+        }
+        const auto allocation = MakeRequest(new_owner, first.generation, 1);
+        auto request = first;
+        ++request.request_id;
+        VpidRetirementIdentity current{};
+        return AllocateVpid(&allocation, &lease, 1, &lease) == VpidStatus::Success &&
+               !retirement.Begin(lease, first, current) &&
+               retirement.Begin(lease, request, current) &&
+               current.vpid == previous.vpid && current.generation == previous.generation &&
+               current.allocation_sequence == previous.allocation_sequence &&
+               current.owner_id == new_owner && current.request_id == request.request_id &&
+               !retirement.Acknowledge({previous, 0, true}) &&
+               retirement.Reclaim(lease, previous, request.deadline_tsc) == VpidStatus::StateConflict &&
+               retirement.Reclaim(lease, current, request.deadline_tsc) == VpidStatus::ShootdownIncomplete &&
+               retirement.Acknowledge({current, 0, true}) &&
+               retirement.Reclaim(lease, current, request.deadline_tsc) == VpidStatus::Success &&
+               lease.state == static_cast<u32>(VpidLeaseState::Free);
+    };
+    Check(state, "another owner of a reused VPID rejects a previous retirement completion",
+          rejectsReplay(43));
+    Check(state, "reusing an identical lease still requires a new retirement operation",
+          rejectsReplay(42));
+}
+
+void CheckBoundVpidRetirementReceipts(TestState& state) {
+    using namespace knhv;
+    auto lease = MakeLease(1);
+    const auto request = MakeShootdown(ShootdownType::SingleContext, lease.vpid, 0, 0x5);
+    const auto retaining = MakeShootdown(ShootdownType::SingleContextRetainGlobals, lease.vpid,
+                                        kShootdownRetainGlobals);
+    VpidRetirement retirement;
+    VpidRetirementIdentity identity{};
+    Check(state, "retirement refuses a partial invalidation before making the lease retiring",
+          !retirement.Begin(lease, retaining, identity) && identity.request_id == 0 &&
+              lease.state == static_cast<u32>(VpidLeaseState::Active));
+    auto foreign_number = request;
+    ++foreign_number.vpid;
+    Check(state, "retirement requires a full invalidation of the selected VPID",
+          !retirement.Begin(lease, foreign_number, identity) &&
+              retirement.Begin(lease, request, identity));
+    auto wrong = identity;
+    ++wrong.owner_id;
+    Check(state, "VPID retirement accepts successful acknowledgements for its current targets only",
+          !retirement.Acknowledge({wrong, 0, true}) &&
+              !retirement.Acknowledge({identity, 0, false}) &&
+              !retirement.Acknowledge({identity, 1, true}) &&
+              !retirement.Acknowledge({identity, kVpidMaxCpus, true}) &&
+              retirement.Acknowledge({identity, 0, true}) &&
+              !retirement.Acknowledge({identity, 0, true}) &&
+              retirement.Reclaim(lease, identity, 50) == VpidStatus::ShootdownIncomplete);
+    auto copy = lease;
+    Check(state, "retirement accepts all targets but can release only the original lease slot",
+          retirement.Acknowledge({identity, 2, true}) &&
+              retirement.Reclaim(copy, identity, 50) == VpidStatus::StateConflict &&
+              !retirement.Quarantine(copy, identity) &&
+              retirement.Reclaim(lease, identity, 50) == VpidStatus::Success);
+}
+
+void CheckBoundVpidRetirementTimeout(TestState& state) {
+    using namespace knhv;
+    auto lease = MakeLease(1);
+    auto available = MakeLease(2);
+    const auto request = MakeShootdown(ShootdownType::SingleContext, lease.vpid, 0, 1);
+    auto next = MakeShootdown(ShootdownType::SingleContext, available.vpid, 0, 1);
+    VpidRetirement retirement;
+    VpidRetirementIdentity identity{};
+    VpidRetirementIdentity next_identity{};
+    Check(state, "late completion for a bound retirement reports timeout and keeps the lease occupied",
+          retirement.Begin(lease, request, identity) &&
+              retirement.Acknowledge({identity, 0, true}) &&
+              retirement.Reclaim(lease, identity, request.deadline_tsc + 1U) == VpidStatus::Timeout &&
+              retirement.Reclaim(lease, identity, request.deadline_tsc) == VpidStatus::Timeout &&
+              lease.state == static_cast<u32>(VpidLeaseState::Retiring));
+    ++next.request_id;
+    Check(state, "timed-out retirement blocks the next operation until the lease is quarantined",
+          !retirement.Begin(available, next, next_identity) && next_identity.request_id == 0 &&
+              retirement.Quarantine(lease, identity) &&
+              lease.state == static_cast<u32>(VpidLeaseState::Quarantined));
+    --next.request_id;
+    const bool rejectedReuse = !retirement.Begin(available, next, next_identity);
+    ++next.request_id;
+    Check(state, "a quarantined operation cannot lend its ID or acknowledgements to a new lease",
+          rejectedReuse && retirement.Begin(available, next, next_identity) &&
+              !retirement.Acknowledge({identity, 0, true}) &&
+              retirement.Reclaim(available, next_identity, next.deadline_tsc) ==
+                  VpidStatus::ShootdownIncomplete &&
+              retirement.Quarantine(available, next_identity));
+}
+
+void CheckVpidRetirementSequenceLimit(TestState& state) {
+    using namespace knhv;
+    auto lease = MakeLease(1);
+    auto other = MakeLease(2);
+    constexpr u32 lastCpu = kVpidMaxCpus - 1U;
+    auto request = MakeShootdown(ShootdownType::AllContext, 0, 0, 1ULL << lastCpu);
+    request.request_id = ~u64{0};
+    VpidRetirement retirement;
+    VpidRetirementIdentity identity{};
+    Check(state, "bound all-context retirement requires explicit opt-in",
+          !retirement.Begin(lease, request, identity));
+    request.flags = kShootdownAllowAllContext;
+    Check(state, "final retirement ID can complete on the highest target CPU",
+          retirement.Begin(lease, request, identity) &&
+              retirement.Acknowledge({identity, lastCpu, true}) &&
+              retirement.Reclaim(lease, identity, request.deadline_tsc) == VpidStatus::Success);
+    const bool rejectedLast = !retirement.Begin(other, request, identity);
+    request.request_id = 1U;
+    Check(state, "final retirement ID cannot be reused or wrapped",
+          rejectedLast && !retirement.Begin(other, request, identity));
+}
+
 void CheckQuarantineAndInvalidInputs(TestState& state) {
     knhv::VpidLease lease = MakeLease(3);
     Check(state, "VPID quarantine preserves a live identifier for diagnosis",
@@ -318,6 +440,10 @@ void RunVpidModelContract(TestState& state) {
     CheckShootdownBounds(state);
     CheckCompletedAcknowledgementsAfterDeadline(state);
     CheckVpidReclaimScope(state);
+    CheckReusedVpidRejectsOldCompletion(state);
+    CheckBoundVpidRetirementReceipts(state);
+    CheckBoundVpidRetirementTimeout(state);
+    CheckVpidRetirementSequenceLimit(state);
     CheckQuarantineAndInvalidInputs(state);
 }
 

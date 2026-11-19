@@ -57,16 +57,13 @@ bool IsShootdownPayloadValid(u32 type, u32 vpid) {
     }
 }
 
-bool ShootdownCoversVpid(const ShootdownState& state, u32 vpid) {
-    if (state.state != static_cast<u32>(ShootdownStateKind::Completed)) {
-        return false;
-    }
-    if (state.type == static_cast<u32>(ShootdownType::AllContext)) {
+bool InvalidationCoversVpid(u32 type, u32 selected_vpid, u32 vpid) {
+    if (type == static_cast<u32>(ShootdownType::AllContext)) {
         return true;
     }
     // a lease may be reused only after invalidation that covers global translations
-    return state.type == static_cast<u32>(ShootdownType::SingleContext) &&
-           state.vpid == vpid;
+    return type == static_cast<u32>(ShootdownType::SingleContext) &&
+           selected_vpid == vpid;
 }
 
 bool IsVpidUsed(const VpidLease* existing, u32 count, u32 vpid) {
@@ -182,8 +179,9 @@ bool ReclaimVpid(VpidLease* lease, u64 generation,
         lease->generation != generation ||
         !IsShootdownStateValid(shootdown) ||
         shootdown->generation != generation ||
+        shootdown->state != static_cast<u32>(ShootdownStateKind::Completed) ||
         shootdown->acknowledged_cpu_mask != shootdown->target_cpu_mask ||
-        !ShootdownCoversVpid(*shootdown, lease->vpid)) {
+        !InvalidationCoversVpid(shootdown->type, shootdown->vpid, lease->vpid)) {
         return false;
     }
     InitializeFreeLease(lease);
@@ -303,6 +301,74 @@ bool QuarantineShootdown(ShootdownState* state) {
         return false;
     }
     state->state = static_cast<u32>(ShootdownStateKind::Quarantined);
+    return true;
+}
+
+bool VpidRetirement::Begin(VpidLease& lease, const ShootdownRequest& request,
+                           VpidRetirementIdentity& identity) {
+    if (lease_ != nullptr || request.request_id <= identity_.request_id ||
+        !InvalidationCoversVpid(request.type, request.vpid, lease.vpid)) {
+        return false;
+    }
+    ShootdownState staged{};
+    if (!BeginShootdown(&request, &staged) || !BeginVpidRetire(&lease, request.generation)) {
+        return false;
+    }
+    identity_ = {request.request_id, lease.owner_id, lease.generation,
+                 lease.allocation_sequence, lease.vpid};
+    shootdown_ = staged;
+    lease_ = &lease;
+    identity = identity_;
+    return true;
+}
+
+bool VpidRetirement::MatchesIdentity(const VpidRetirementIdentity& identity) const {
+    return lease_ != nullptr && identity.request_id == identity_.request_id &&
+           identity.owner_id == identity_.owner_id &&
+           identity.generation == identity_.generation &&
+           identity.allocation_sequence == identity_.allocation_sequence &&
+           identity.vpid == identity_.vpid;
+}
+
+bool VpidRetirement::MatchesLease(const VpidLease& lease) const {
+    return &lease == lease_ && IsVpidLeaseValid(&lease) &&
+           lease.state == static_cast<u32>(VpidLeaseState::Retiring) &&
+           lease.owner_id == identity_.owner_id && lease.generation == identity_.generation &&
+           lease.allocation_sequence == identity_.allocation_sequence &&
+           lease.vpid == identity_.vpid;
+}
+
+bool VpidRetirement::Acknowledge(const VpidRetirementReceipt& receipt) {
+    if (!receipt.succeeded || !MatchesIdentity(receipt.identity) ||
+        receipt.logical_cpu_index >= kVpidMaxCpus) return false;
+    const u64 bit = 1ULL << receipt.logical_cpu_index;
+    return (shootdown_.acknowledged_cpu_mask & bit) == 0 &&
+           AcknowledgeShootdown(&shootdown_, receipt.logical_cpu_index);
+}
+
+VpidStatus VpidRetirement::Reclaim(VpidLease& lease, const VpidRetirementIdentity& identity,
+                                  u64 now_tsc) {
+    if (!MatchesIdentity(identity) || !MatchesLease(lease)) return VpidStatus::StateConflict;
+    auto staged = shootdown_;
+    if (!CompleteShootdown(&staged, now_tsc)) {
+        shootdown_ = staged;
+        return staged.state == static_cast<u32>(ShootdownStateKind::TimedOut)
+                   ? VpidStatus::Timeout : VpidStatus::ShootdownIncomplete;
+    }
+    if (!ReclaimVpid(&lease, identity_.generation, &staged)) return VpidStatus::StateConflict;
+    shootdown_ = staged;
+    lease_ = nullptr;
+    return VpidStatus::Success;
+}
+
+bool VpidRetirement::Quarantine(VpidLease& lease, const VpidRetirementIdentity& identity) {
+    if (!MatchesIdentity(identity) || !MatchesLease(lease)) return false;
+    auto staged = shootdown_;
+    if (!QuarantineShootdown(&staged) || !QuarantineVpid(&lease, identity_.generation)) {
+        return false;
+    }
+    shootdown_ = staged;
+    lease_ = nullptr;
     return true;
 }
 

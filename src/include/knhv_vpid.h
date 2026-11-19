@@ -123,6 +123,7 @@ VpidStatus AllocateVpid(const VpidRequest* request,
                         const VpidLease* existing, u32 existing_count,
                         VpidLease* lease);
 bool BeginVpidRetire(VpidLease* lease, u64 generation);
+// callers of this primitive must already have bound the shootdown to this retirement
 bool ReclaimVpid(VpidLease* lease, u64 generation,
                  const ShootdownState* shootdown);
 bool QuarantineVpid(VpidLease* lease, u64 generation);
@@ -133,6 +134,44 @@ bool BeginShootdown(const ShootdownRequest* request, ShootdownState* state);
 bool AcknowledgeShootdown(ShootdownState* state, u32 cpu_index);
 bool CompleteShootdown(ShootdownState* state, u64 now_tsc);
 bool QuarantineShootdown(ShootdownState* state);
+
+struct VpidRetirementIdentity {
+    u64 request_id;
+    u64 owner_id;
+    u64 generation;
+    u64 allocation_sequence;
+    u32 vpid;
+};
+
+struct VpidRetirementReceipt {
+    VpidRetirementIdentity identity;
+    u32 logical_cpu_index;
+    bool succeeded;
+};
+
+// keep one serialized object for the lifetime of the VPID namespace
+// the caller keeps the lease slot and target CPU set stable while retirement is pending
+// use successful target receipts and a monotonic clock shared with the deadline
+class VpidRetirement {
+public:
+    VpidRetirement() = default;
+    VpidRetirement(const VpidRetirement&) = delete;
+    VpidRetirement& operator=(const VpidRetirement&) = delete;
+
+    bool Begin(VpidLease& lease, const ShootdownRequest& request,
+               VpidRetirementIdentity& identity);
+    bool Acknowledge(const VpidRetirementReceipt& receipt);
+    VpidStatus Reclaim(VpidLease& lease, const VpidRetirementIdentity& identity, u64 now_tsc);
+    bool Quarantine(VpidLease& lease, const VpidRetirementIdentity& identity);
+
+private:
+    bool MatchesIdentity(const VpidRetirementIdentity& identity) const;
+    bool MatchesLease(const VpidLease& lease) const;
+
+    const VpidLease* lease_ = nullptr;
+    VpidRetirementIdentity identity_ = {};
+    ShootdownState shootdown_ = {};
+};
 
 }  // namespace knhv
 
