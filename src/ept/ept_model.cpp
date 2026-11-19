@@ -81,18 +81,25 @@ bool IsMappingTableShapeValid(const EptMapping* mappings, u32 count) {
 }
 
 bool HasMappingOverlap(const EptMapping* mappings, u32 count) {
+    u64 seen_first = ~0ULL;
+    u64 seen_last = 0;
     for (u32 index = 0; index < count; ++index) {
         u64 first = 0;
         u64 last = 0;
         if (!MappingRange(&mappings[index], &first, &last)) return true;
-        for (u32 prior = 0; prior < index; ++prior) {
-            u64 prior_first = 0;
-            u64 prior_last = 0;
-            if (!MappingRange(&mappings[prior], &prior_first, &prior_last) ||
-                RangesOverlap(first, last, prior_first, prior_last)) {
-                return true;
+        // outside the enclosing range there is nothing to compare against
+        if (index != 0 && RangesOverlap(first, last, seen_first, seen_last)) {
+            for (u32 prior = 0; prior < index; ++prior) {
+                u64 prior_first = 0;
+                u64 prior_last = 0;
+                if (!MappingRange(&mappings[prior], &prior_first, &prior_last) ||
+                    RangesOverlap(first, last, prior_first, prior_last)) {
+                    return true;
+                }
             }
         }
+        if (first < seen_first) seen_first = first;
+        if (last > seen_last) seen_last = last;
     }
     return false;
 }

@@ -3,8 +3,10 @@
 #include "knhv_ept.h"
 #include "knhv_time.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 namespace knhv_tests {
 namespace {
@@ -457,6 +459,58 @@ void CheckEptRangeAliases(TestState& state) {
               neighboring.host_physical == 0x400000);
 }
 
+void CheckEptOrderedMappingOverlap(TestState& state) {
+    using knhv::EptCompositionStatus;
+    constexpr knhv::u64 intermediate = 0x1000000;
+    constexpr knhv::u64 backing = 0x2000000;
+    constexpr auto entries = knhv::kEptCompositionMaxMappings;
+    constexpr auto read = knhv::kEptPermissionRead;
+    std::vector<knhv::EptMapping> l1;
+    std::vector<knhv::EptMapping> root;
+    for (knhv::u32 index = 0; index < entries; ++index) {
+        const knhv::u64 offset = index * knhv::kEptPageSize;
+        l1.push_back(MakeMapping(offset, intermediate + offset, 1, 0, read));
+        root.push_back(MakeMapping(intermediate + offset, backing + offset, 1, 0, read));
+    }
+    constexpr knhv::u64 last = (entries - 1U) * knhv::kEptPageSize;
+    const auto query = MakeReadCompositionQuery(last);
+    const auto resolve = [&] {
+        return knhv::ResolveEptCompositionRange(l1.data(), entries, root.data(),
+                                                entries, &query, knhv::kEptPageSize);
+    };
+    const auto ascending = resolve();
+    std::reverse(l1.begin(), l1.end());
+    std::reverse(root.begin(), root.end());
+    const auto descending = resolve();
+    Check(state, "ordered EPT tables cover all entries in either direction",
+          ascending.status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
+              ascending.host_physical == backing + last &&
+              std::memcmp(&ascending, &descending, sizeof(ascending)) == 0);
+}
+
+void CheckEptUnorderedMappingOverlap(TestState& state) {
+    using knhv::EptCompositionStatus;
+    constexpr auto read = knhv::kEptPermissionRead;
+    knhv::EptMapping l1[] = {
+        MakeMapping(0, 0x2000, 2, 0, read), MakeMapping(0x4000, 0x6000, 1, 0, read),
+        MakeMapping(0x2000, 0x4000, 1, 0, read), MakeMapping(0x3000, 0x5000, 1, 0, read),
+    };
+    const auto root = MakeMapping(0x2000, 0x8000, 5, 0, read);
+    const auto query = MakeReadCompositionQuery(0x2000);
+    const auto resolve = [&] {
+        return knhv::ResolveEptCompositionRange(l1, 4U, &root, 1U, &query,
+                                                knhv::kEptPageSize);
+    };
+    const auto valid = resolve();
+    Check(state, "an unordered EPT mapping may fill a gap without overlap",
+          valid.status == static_cast<knhv::u32>(EptCompositionStatus::Hit) &&
+              valid.host_physical == 0xA000);
+    l1[3].guest_physical = 0x1000;
+    l1[3].generation = 2U;
+    Check(state, "EPT overlap scan finds a nonadjacent overlap before reporting staleness",
+          resolve().status == static_cast<knhv::u32>(EptCompositionStatus::Ambiguous));
+}
+
 void CheckEptHookContract(TestState& state) {
     knhv::EptHookLease lease = {};
     lease.size = sizeof(lease);
@@ -852,6 +906,8 @@ void RunEptTimeModelContract(TestState& state) {
     CheckEptAliasMemoryTypes(state);
     CheckEptRangeCoverage(state);
     CheckEptRangeAliases(state);
+    CheckEptOrderedMappingOverlap(state);
+    CheckEptUnorderedMappingOverlap(state);
     CheckEptHookContract(state);
     CheckEptHookTransactionContract(state);
     CheckEptGenerationContract(state);
