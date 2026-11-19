@@ -362,6 +362,8 @@ KD 中的准备记录须在卸载释放批次之前，释放汇总须在批次�
 设备就绪后，在同一轮 WinDbg 记录中执行一次 `lmof m KNHV*`，然后运行
 R3 探针。脚本在判定探针结果前核对服务名、驱动类型、配置路径和会话开始前的
 已加载模块路径。身份记录不足或不一致时返回 2。
+加载路径核验还会检查该轮日志的顺序。启动自检须早于设备就绪，会话准备和释放须晚于设备就绪。
+位置不符或重复的记录会阻止验收。
 该选项同时要求逐会话释放证据，可与 `-RequireVmcsPagePreparation` 一起使用。
 它校验捕获记录中的路径一致性，候选二进制的哈希仍取自独立部署记录。
 [WinDbg 模块命令](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/lm--list-loaded-modules-)

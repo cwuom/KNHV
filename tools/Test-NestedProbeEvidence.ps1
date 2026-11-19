@@ -118,7 +118,7 @@ function Test-StoppedServiceSucceeded([string]$Text, [string]$Name) {
     return $succeeded
 }
 
-function Read-KdSelftestRecord([string[]]$Lines, [string]$Name, [string]$Fields) {
+function Read-KdSelftestRecord([string[]]$Lines, [string]$Name, [string]$Fields, [int]$BeforeIndex = -1) {
     $marker = $kdRecordPrefix + [regex]::Escape($Name)
     $candidates = @($Lines -cmatch ($marker + '(?=[: \t]|$)'))
     if ($candidates.Count -ne 1) {
@@ -126,10 +126,14 @@ function Read-KdSelftestRecord([string[]]$Lines, [string]$Name, [string]$Fields)
     }
     $match = [regex]::Match($candidates[0], $marker + ':[ \t]*' + $Fields + '[ \t]*$')
     if (!$match.Success) { throw "invalid WinDbg self-test record: $Name" }
+    # check uniqueness over the whole capture before checking its position
+    if ($BeforeIndex -ge 0 -and [Array]::IndexOf($Lines, $candidates[0]) -ge $BeforeIndex) {
+        throw "startup record follows device readiness: $Name"
+    }
     return $match
 }
 
-function Get-FailedPagingSelftests([string[]]$Lines, [Collections.IDictionary]$VmxAddress) {
+function Get-FailedPagingSelftests([string[]]$Lines, [Collections.IDictionary]$VmxAddress, [int]$ReadyIndex) {
     $expectedLeaves = [ordered]@{
         'probe EPT resident readback' = '7'
         'probe guest paging' = '3'
@@ -137,7 +141,7 @@ function Get-FailedPagingSelftests([string[]]$Lines, [Collections.IDictionary]$V
     }
     $fields = 'status=0x([0-9a-fA-F]{8})[ \t]+tables=([0-9]+)[ \t]+leaves=([0-9]+)'
     foreach ($stage in $expectedLeaves.Keys) {
-        $match = Read-KdSelftestRecord $Lines $stage $fields
+        $match = Read-KdSelftestRecord $Lines $stage $fields $ReadyIndex
         # the resident driver skips these walks when their address inputs are missing
         $addressUnavailable = $null -ne $VmxAddress -and (
             ($stage -eq 'probe EPT resident readback' -and $VmxAddress.physical_bits -eq 0) -or
@@ -154,9 +158,9 @@ function Get-FailedPagingSelftests([string[]]$Lines, [Collections.IDictionary]$V
     }
 }
 
-function Read-KdAddressObservation([string[]]$Lines) {
+function Read-KdAddressObservation([string[]]$Lines, [int]$ReadyIndex) {
     $fields = 'cpu=([0-9]{1,4})[ \t]+width=([0-9]{1,2})[ \t]+nx=([0-2])'
-    $match = Read-KdSelftestRecord $Lines 'probe address observation' $fields
+    $match = Read-KdSelftestRecord $Lines 'probe address observation' $fields $ReadyIndex
     $cpu = [int]$match.Groups[1].Value
     $width = [int]$match.Groups[2].Value
     # these limits match the driver's probe capability and EPT contracts
@@ -166,10 +170,10 @@ function Read-KdAddressObservation([string[]]$Lines) {
     return [ordered]@{ cpu = $cpu; physical_bits = $width; nx = [int]$match.Groups[3].Value }
 }
 
-function Read-KdVmxCapabilityObservation([string[]]$Lines, [Collections.IDictionary]$Address) {
+function Read-KdVmxCapabilityObservation([string[]]$Lines, [Collections.IDictionary]$Address, [int]$ReadyIndex) {
     $fields = 'cpu=([0-9]{1,4})[ \t]+generation=([0-9]{1,20})[ \t]+' +
         'sample=0x([0-9a-fA-F]{2})[ \t]+timer=([01])[ \t]+shift=([0-9]{1,2})[ \t]+gaps=0x([0-9a-fA-F]{4})'
-    $match = Read-KdSelftestRecord $Lines 'probe control observation' $fields
+    $match = Read-KdSelftestRecord $Lines 'probe control observation' $fields $ReadyIndex
     $cpu = [int]$match.Groups[1].Value
     if ($cpu -ne $Address.cpu -or $match.Groups[2].Value -cne '1') {
         throw 'WinDbg VMX observation CPU or generation does not match the isolated capture'
@@ -215,9 +219,9 @@ function Read-KdVmxCapabilityObservation([string[]]$Lines, [Collections.IDiction
     }
 }
 
-function Test-KdPayloadSelftest([string[]]$Lines) {
+function Test-KdPayloadSelftest([string[]]$Lines, [int]$ReadyIndex) {
     $fields = 'status=0x([0-9a-fA-F]{8})[ \t]+bytes=([0-9]+)[ \t]+slots=([0-9]+)'
-    $match = Read-KdSelftestRecord $Lines 'probe payload prepared' $fields
+    $match = Read-KdSelftestRecord $Lines 'probe payload prepared' $fields $ReadyIndex
     return $match.Groups[1].Value -ceq '00000000' -and
            $match.Groups[2].Value -ceq '26' -and $match.Groups[3].Value -ceq '2'
 }
@@ -281,7 +285,7 @@ function Read-ProbeSessionKeys([hashtable]$Logs) {
     return @{ release_paths = $sessions; quarantined = $quarantined }
 }
 
-function Read-KdSessionRecords([string[]]$Lines, [string]$Name, [string]$Fields) {
+function Read-KdSessionRecords([string[]]$Lines, [string]$Name, [string]$Fields, [int]$ReadyIndex) {
     $records = @{}
     $marker = $kdRecordPrefix + [regex]::Escape($Name)
     $candidatePattern = $marker + '(?=[: \t]|$)'
@@ -292,6 +296,7 @@ function Read-KdSessionRecords([string[]]$Lines, [string]$Name, [string]$Fields)
         if ($line -cnotmatch $candidatePattern) { continue }
         if ($Name -ceq 'probe session release' -and
             $line -cmatch ($marker + ' summary(?=[: \t]|$)')) { continue }
+        if ($index -le $ReadyIndex) { throw "session record precedes device readiness: $Name" }
         $match = [regex]::Match($line, $recordPattern)
         $key = Read-ResidentSessionKey $match
         if ($records.ContainsKey($key)) { throw "duplicate WinDbg $Name identity" }
@@ -300,8 +305,9 @@ function Read-KdSessionRecords([string[]]$Lines, [string]$Name, [string]$Fields)
     return $records
 }
 
-function Read-ResidentSessionLifecycle([hashtable]$Sessions, [hashtable]$Prepared, [string[]]$KdLines) {
-    $releases = Read-KdSessionRecords $KdLines 'probe session release' 'source=([1-4])[ \t]+released=([01])'
+function Read-ResidentSessionLifecycle([hashtable]$Sessions, [hashtable]$Prepared, [string[]]$KdLines,
+                                       [int]$ReadyIndex) {
+    $releases = Read-KdSessionRecords $KdLines 'probe session release' 'source=([1-4])[ \t]+released=([01])' $ReadyIndex
     $summary = Read-KdSelftestRecord $KdLines 'probe session release summary' $releaseSummaryFields
     if ($summary.Groups[2].Value -ne '0') { throw 'resident session release log overflow' }
     if ([int]$summary.Groups[1].Value -ne $releases.Count -or $releases.Count -gt 32) {
@@ -359,12 +365,9 @@ function Read-VmcsPageResult([string]$Status, [string]$Revision) {
 
 function Read-VmcsPagePreparation([hashtable]$Prepared, [string[]]$KdLines, [int]$ReadyIndex) {
     $fields = 'status=0x([0-9a-fA-F]{8})[ \t]+revision=0x([0-9a-fA-F]{8})'
-    $startup = Read-KdSelftestRecord $KdLines 'probe VMCS page prepared' $fields
+    $startup = Read-KdSelftestRecord $KdLines 'probe VMCS page prepared' $fields $ReadyIndex
     $startupIndex = [Array]::IndexOf($KdLines, $startup.Value)
-    if ($ReadyIndex -ge 0 -and $startupIndex -ge $ReadyIndex) {
-        throw 'startup VMCS page follows device readiness'
-    }
-    $recorded = Read-KdSessionRecords $KdLines 'probe session VMCS page' $fields
+    $recorded = Read-KdSessionRecords $KdLines 'probe session VMCS page' $fields $ReadyIndex
     if ($recorded.Count -ne $Prepared.Count) { throw 'incomplete VMCS page session records' }
     $results = [ordered]@{ startup = Read-VmcsPageResult $startup.Groups[1].Value $startup.Groups[2].Value }
     foreach ($key in @($Prepared.Keys | Sort-Object)) {
@@ -562,16 +565,16 @@ try {
     if ($needsWinDbg) {
         $vmxAddress = $null
         if ($RequireVmxCapabilityObservation) {
-            $vmxAddress = Read-KdAddressObservation $kdLines
+            $vmxAddress = Read-KdAddressObservation $kdLines $readyIndex
             $report.address_observation = $vmxAddress
-            $report.vmx_capability_observation = Read-KdVmxCapabilityObservation $kdLines $vmxAddress
+            $report.vmx_capability_observation = Read-KdVmxCapabilityObservation $kdLines $vmxAddress $readyIndex
         }
-        $failedSelftests = @(Get-FailedPagingSelftests $kdLines $vmxAddress)
+        $failedSelftests = @(Get-FailedPagingSelftests $kdLines $vmxAddress $readyIndex)
         if ($needsResident) {
             if (!$RequireVmxCapabilityObservation) {
-                $report.address_observation = Read-KdAddressObservation $kdLines
+                $report.address_observation = Read-KdAddressObservation $kdLines $readyIndex
             }
-            if (!(Test-KdPayloadSelftest $kdLines)) {
+            if (!(Test-KdPayloadSelftest $kdLines $readyIndex)) {
                 $failedSelftests += 'probe payload prepared'
             }
             if ($report.address_observation.nx -eq 1) {
@@ -611,8 +614,8 @@ try {
         }
         if ($needsSessionLifecycle) {
             $sessionEvidence = Read-ProbeSessionKeys $logs
-            $prepared = Read-KdSessionRecords $kdLines 'probe session backing' 'prepared=([01])'
-            $lifecycle = Read-ResidentSessionLifecycle $sessionEvidence.release_paths $prepared $kdLines
+            $prepared = Read-KdSessionRecords $kdLines 'probe session backing' 'prepared=([01])' $readyIndex
+            $lifecycle = Read-ResidentSessionLifecycle $sessionEvidence.release_paths $prepared $kdLines $readyIndex
             $report.resident_session_lifecycle = $lifecycle
             if ($lifecycle.failures.Count -ne 0) {
                 $report.verdict = 'fail'

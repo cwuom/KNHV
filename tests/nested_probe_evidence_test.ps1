@@ -803,7 +803,27 @@ Invoke-Case 'loaded driver gate blocks startup VMCS logging after readiness' 'bl
     param($fixture)
     $fixture.logs.kd = $fixture.logs.kd.Replace("$kdVmcsPage`r`n", '').
         Replace($kdReady, "$kdReady`r`n$kdVmcsPage")
-} -LoadedDriver -VmcsPage -Reason 'startup VMCS page follows device readiness'
+} -LoadedDriver -VmcsPage -Reason 'startup record follows device readiness: probe VMCS page prepared'
+Invoke-Case 'loaded driver evidence accepts a debugger prompt on the readiness line' 'pass' 0 {
+    param($fixture)
+    $fixture.logs.kd = $fixture.logs.kd.Replace($kdReady, "10: kd> g $kdReady")
+} -LoadedDriver -Vmx
+foreach ($startupRecord in $kdMarkers + @($kdAddress, $kdControl, $kdPayload)) {
+    $stage = ($startupRecord -split ':', 2)[0].Substring('[KNHV] '.Length)
+    Invoke-Case "loaded driver gate blocks late $stage" 'blocked' 2 {
+        param($fixture)
+        $fixture.logs.kd = $fixture.logs.kd.Replace("$startupRecord`r`n", '') + "$startupRecord`r`n"
+    } -LoadedDriver -Vmx -Reason "startup record follows device readiness: $stage"
+}
+Invoke-Case 'loaded driver gate rejects contradictory startup records across readiness' 'blocked' 2 {
+    param($fixture)
+    $fixture.logs.kd += "$kdControl`r`n"
+} -LoadedDriver -Vmx -Reason 'expected one WinDbg self-test record: probe control observation'
+Invoke-Case 'loaded driver gate blocks session preparation before readiness' 'blocked' 2 {
+    param($fixture)
+    $line = "[KNHV] probe session backing: client=1 generation=9 prepared=1`r`n"
+    $fixture.logs.kd = $fixture.logs.kd.Replace($line, '').Replace($kdReady, "$line$kdReady")
+} -LoadedDriver -Reason 'session record precedes device readiness: probe session backing'
 Invoke-Case 'an explicitly empty candidate path does not disable the gate' 'blocked' 2 {
     param($fixture)
     $fixture.expected_image_path = ''
