@@ -35,7 +35,6 @@ constexpr int kExitInvalid = 11;
 constexpr std::uint64_t kRequiredFeatures =
     knhv::kCpuMatrixFeatureVmx | knhv::kCpuMatrixFeatureInvariantTsc;
 
-constexpr std::uint32_t kLeaf1EcxVmx = 1U << 5;
 constexpr std::uint32_t kLeaf1EcxPcide = 1U << 17;
 constexpr std::uint32_t kLeaf1EcxTscDeadline = 1U << 24;
 constexpr std::uint32_t kLeaf1EcxXsave = 1U << 26;
@@ -45,7 +44,6 @@ constexpr std::uint32_t kLeaf7EbxSmep = 1U << 7;
 constexpr std::uint32_t kLeaf7EbxInvpcid = 1U << 10;
 constexpr std::uint32_t kLeaf7EbxSmap = 1U << 20;
 constexpr std::uint32_t kLeaf7EcxCetIbt = 1U << 20;
-constexpr std::uint32_t kExtendedLeaf7EdxInvariantTsc = 1U << 8;
 
 struct ProcessorTopology {
     std::vector<LogicalProcessor> processors;
@@ -305,11 +303,8 @@ CpuidResult ReadCpuid(std::uint32_t leaf, std::uint32_t subleaf) {
 }
 
 void SetFeatureFlags(knhv::CpuMatrixSample& sample, const CpuidResult& leaf1,
-                     const CpuidResult& leaf7,
-                     const CpuidResult& extended_leaf7) {
-    if ((leaf1.ecx & kLeaf1EcxVmx) != 0) {
-        sample.feature_flags |= knhv::kCpuMatrixFeatureVmx;
-    }
+                     const CpuidResult& leaf7) {
+    sample.feature_flags = knhv::DecodeCpuMatrixVmxAndTscFeatures(sample);
     if ((leaf1.ecx & kLeaf1EcxHypervisor) != 0) {
         sample.feature_flags |= knhv::kCpuMatrixFeatureHypervisor;
     }
@@ -337,9 +332,6 @@ void SetFeatureFlags(knhv::CpuMatrixSample& sample, const CpuidResult& leaf1,
     if ((leaf7.ecx & kLeaf7EcxCetIbt) != 0) {
         sample.feature_flags |= knhv::kCpuMatrixFeatureCetIbt;
     }
-    if ((extended_leaf7.edx & kExtendedLeaf7EdxInvariantTsc) != 0) {
-        sample.feature_flags |= knhv::kCpuMatrixFeatureInvariantTsc;
-    }
 }
 
 knhv::CpuMatrixSample CollectSample(const LogicalProcessor& processor) {
@@ -365,7 +357,6 @@ knhv::CpuMatrixSample CollectSample(const LogicalProcessor& processor) {
 
     CpuidResult leaf1{};
     CpuidResult leaf7{};
-    CpuidResult extended_leaf7{};
     if (sample.max_basic_leaf >= 1U) {
         leaf1 = ReadCpuid(1, 0);
         sample.leaf1_ecx = leaf1.ecx;
@@ -382,8 +373,7 @@ knhv::CpuMatrixSample CollectSample(const LogicalProcessor& processor) {
     const CpuidResult extended = ReadCpuid(0x80000000U, 0);
     sample.max_extended_leaf = extended.eax;
     if (sample.max_extended_leaf >= 0x80000007U) {
-        extended_leaf7 = ReadCpuid(0x80000007U, 0);
-        sample.extended_leaf7_edx = extended_leaf7.edx;
+        sample.extended_leaf7_edx = ReadCpuid(0x80000007U, 0).edx;
     }
     if (sample.max_extended_leaf >= 0x80000008U) {
         const CpuidResult extended_leaf8 = ReadCpuid(0x80000008U, 0);
@@ -399,7 +389,7 @@ knhv::CpuMatrixSample CollectSample(const LogicalProcessor& processor) {
             sample.hypervisor_edx = hypervisor.edx;
         }
     }
-    SetFeatureFlags(sample, leaf1, leaf7, extended_leaf7);
+    SetFeatureFlags(sample, leaf1, leaf7);
 
     PROCESSOR_NUMBER current_after{};
     ReadCurrentProcessor(current_after);

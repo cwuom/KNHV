@@ -42,6 +42,8 @@ knhv::CpuMatrixSample MakeCpuSample(std::uint32_t index) {
     sample.status = knhv::kCpuMatrixSampleCollected;
     sample.feature_flags = knhv::kCpuMatrixFeatureVmx |
                            knhv::kCpuMatrixFeatureInvariantTsc;
+    sample.leaf1_ecx = 1U << 5U;
+    sample.extended_leaf7_edx = 1U << 8U;
     sample.max_basic_leaf = 0x1FU;
     sample.max_extended_leaf = 0x80000008U;
     sample.leaf7_max_subleaf = 2U;
@@ -310,6 +312,14 @@ void CheckMatrixPath(TestState& state) {
               (result.manifest.flags &
                knhv::kTargetEvidenceFlagCapabilityComplete) != 0U);
 
+    auto raw_without_vmx = cpu_samples;
+    raw_without_vmx[1].leaf1_ecx &= ~(1U << 5U);
+    Check(state, "snapshot rejects a VMX claim contradicted by one processor's raw CPUID",
+          !knhv::BuildTargetEvidenceManifestFromSnapshot(
+              &snapshot, raw_without_vmx.data(), 2U, vmx_samples.data(), 2U, &result) &&
+              result.status == static_cast<std::uint32_t>(
+                  knhv::TargetEvidenceSnapshotStatus::CpuEvidenceInvalid));
+
     auto cpu_tampered = snapshot;
     cpu_tampered.cpu_matrix.feature_union |= 1ULL << 63;
     Check(state, "snapshot rejects a forged CPU summary",
@@ -416,6 +426,7 @@ void CheckCrossMatrixCoverage(TestState& state) {
     auto missing_vmx = cpu_samples;
     for (auto& sample : missing_vmx) {
         sample.feature_flags &= ~knhv::kCpuMatrixFeatureVmx;
+        sample.leaf1_ecx &= ~(1U << 5U);
     }
     snapshot = MakeNativeCapability(missing_vmx, vmx_samples);
     Check(state, "native VMX coverage requires CPUID VMX support",
@@ -687,7 +698,7 @@ void CheckNativeOwnerAgainstCpuSamples(TestState& state) {
           build(snapshot) && result.status == static_cast<std::uint32_t>(Status::Success) &&
               !owner_verified());
 
-    cpu_samples[0].leaf1_ecx = 0U;
+    cpu_samples[0].leaf1_ecx &= ~(1U << 31U);
     snapshot = MakeNativeRelease(cpu_samples, vmx_samples);
     snapshot.verdict = static_cast<std::uint32_t>(knhv::TargetEvidenceVerdict::Blocked);
     Check(state, "one collected processor can invalidate the native owner flag in a blocked record",

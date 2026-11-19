@@ -103,6 +103,7 @@ struct CpuMatrixSummary {
 
 #pragma pack(pop)
 
+u64 DecodeCpuMatrixVmxAndTscFeatures(const CpuMatrixSample& sample);
 bool IsCpuMatrixSampleValid(const CpuMatrixSample* sample);
 bool IsCpuMatrixSampleUsable(const CpuMatrixSample* sample);
 bool BuildCpuMatrixSummary(const CpuMatrixSample* samples, u32 sample_count,

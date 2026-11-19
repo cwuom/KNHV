@@ -3,6 +3,11 @@
 namespace knhv {
 namespace {
 
+constexpr u32 kLeaf1EcxVmx = 1U << 5U;
+constexpr u32 kInvariantTscLeaf = 0x80000007U;
+constexpr u32 kInvariantTscEdxBit = 1U << 8U;
+constexpr u64 kVmxAndTscFeatureMask = kCpuMatrixFeatureVmx | kCpuMatrixFeatureInvariantTsc;
+
 bool IsVersionedSizeValid(u32 version, u32 size, u32 required) {
     return version == kCpuMatrixContractVersion && size >= required &&
            size <= kCpuMatrixMaxStructSize;
@@ -46,6 +51,18 @@ void InitializeSummary(CpuMatrixSummary* summary, u32 expected_count,
 
 }  // namespace
 
+u64 DecodeCpuMatrixVmxAndTscFeatures(const CpuMatrixSample& sample) {
+    u64 features = 0;
+    if (sample.max_basic_leaf >= 1U && (sample.leaf1_ecx & kLeaf1EcxVmx) != 0) {
+        features |= kCpuMatrixFeatureVmx;
+    }
+    if (sample.max_extended_leaf >= kInvariantTscLeaf &&
+        (sample.extended_leaf7_edx & kInvariantTscEdxBit) != 0) {
+        features |= kCpuMatrixFeatureInvariantTsc;
+    }
+    return features;
+}
+
 bool IsCpuMatrixSampleValid(const CpuMatrixSample* sample) {
     constexpr u32 kFailureFlags = kCpuMatrixSampleAffinityFailed |
                                   kCpuMatrixSampleMigrated |
@@ -72,7 +89,9 @@ bool IsCpuMatrixSampleValid(const CpuMatrixSample* sample) {
         if (sample->max_basic_leaf < 1U ||
             sample->max_extended_leaf < 0x80000000U ||
             (sample->vendor_ebx == 0U && sample->vendor_ecx == 0U &&
-             sample->vendor_edx == 0U)) {
+             sample->vendor_edx == 0U) ||
+            (sample->feature_flags & kVmxAndTscFeatureMask) !=
+                DecodeCpuMatrixVmxAndTscFeatures(*sample)) {
             return false;
         }
     }

@@ -44,6 +44,8 @@ knhv::CpuMatrixSample MakeCpuSample() {
     sample.status = knhv::kCpuMatrixSampleCollected;
     sample.feature_flags = knhv::kCpuMatrixFeatureVmx |
                            knhv::kCpuMatrixFeatureInvariantTsc;
+    sample.leaf1_ecx = 1U << 5U;
+    sample.extended_leaf7_edx = 1U << 8U;
     sample.max_basic_leaf = 0x1FU;
     sample.max_extended_leaf = 0x80000008U;
     sample.leaf7_max_subleaf = 2U;

@@ -27,12 +27,13 @@ knhv::CpuMatrixSample MakeSample(std::uint32_t index,
     sample.hypervisor_ebx = 0;
     sample.hypervisor_ecx = 0;
     sample.hypervisor_edx = 0;
-    sample.leaf1_ecx = 0;
+    sample.leaf1_ecx = (features & knhv::kCpuMatrixFeatureVmx) != 0 ? 1U << 5U : 0U;
     sample.leaf1_edx = 0;
     sample.leaf7_ebx = 0;
     sample.leaf7_ecx = 0;
     sample.leaf7_edx = 0;
-    sample.extended_leaf7_edx = 0;
+    sample.extended_leaf7_edx =
+        (features & knhv::kCpuMatrixFeatureInvariantTsc) != 0 ? 1U << 8U : 0U;
     sample.extended_leaf8_eax = 0;
     return sample;
 }
@@ -44,6 +45,22 @@ void CheckSampleValidation(TestState& state) {
     Check(state, "CPU matrix accepts a collected sample",
           knhv::IsCpuMatrixSampleValid(&sample) &&
               knhv::IsCpuMatrixSampleUsable(&sample));
+    auto missing_vmx = sample;
+    missing_vmx.leaf1_ecx &= ~(1U << 5U);
+    Check(state, "CPU VMX readiness requires the captured CPUID support bit",
+          !knhv::IsCpuMatrixSampleValid(&missing_vmx));
+    auto missing_tsc = sample;
+    missing_tsc.extended_leaf7_edx &= ~(1U << 8U);
+    Check(state, "CPU invariant TSC readiness requires the captured CPUID support bit",
+          !knhv::IsCpuMatrixSampleValid(&missing_tsc));
+    auto absent_extended_leaf = sample;
+    absent_extended_leaf.max_extended_leaf = 0x80000006U;
+    Check(state, "CPU invariant TSC readiness requires the extended leaf to be available",
+          !knhv::IsCpuMatrixSampleValid(&absent_extended_leaf));
+    auto understated = sample;
+    understated.feature_flags = 0;
+    Check(state, "CPU readiness flags cannot drop features present in the raw sample",
+          !knhv::IsCpuMatrixSampleValid(&understated));
     auto null_sample = sample;
     null_sample.status = knhv::kCpuMatrixSampleAffinityFailed;
     Check(state, "CPU matrix keeps affinity failures structurally valid",
