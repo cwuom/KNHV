@@ -108,16 +108,17 @@ void CheckProbeTimerBudget(TestState& state) {
               plan.request.logical_index == request.logical_index);
     auto resumed = request;
     resumed.entry_sequence = 2;
-    resumed.budget_tsc_ticks = 32;
+    resumed.budget_tsc_ticks = 64;
     Check(state, "resuming a probe prepares a new entry budget",
           knhv::BuildVmxProbeTimerPlan(capability, resumed, plan) &&
-              plan.request.entry_sequence == 2 && plan.initial_count == 1);
+              plan.request.entry_sequence == 2 && plan.initial_count == 2 &&
+              plan.bounded_tsc_ticks == resumed.budget_tsc_ticks);
     plan.request.entry_sequence = 3;
     Check(state, "refreshing a plan can reuse its request storage",
           knhv::BuildVmxProbeTimerPlan(capability, plan.request, plan) &&
-              plan.request.entry_sequence == 3 && plan.initial_count == 1);
-    resumed.budget_tsc_ticks = 31;
-    Check(state, "a budget under one hardware tick invalidates the previous plan",
+              plan.request.entry_sequence == 3 && plan.initial_count == 2);
+    resumed.budget_tsc_ticks = 63;
+    Check(state, "a probe budget that rounds down to one invalidates the previous plan",
           !knhv::BuildVmxProbeTimerPlan(capability, resumed, plan) &&
               plan.initial_count == 0 && plan.required_pin_controls == 0 &&
               plan.request.entry_sequence == 0);
@@ -132,9 +133,13 @@ void CheckProbeTimerBudget(TestState& state) {
           !knhv::BuildVmxProbeTimerPlan(capability, boundary, plan) &&
               plan.bounded_tsc_ticks == 0);
     boundary.budget_tsc_ticks = 1;
-    Check(state, "a zero rate shift keeps the one-tick budget",
+    Check(state, "a zero rate shift still rejects a one-count probe budget",
+          !knhv::BuildVmxProbeTimerPlan({9, 3, 0}, boundary, plan) &&
+              plan.initial_count == 0 && plan.bounded_tsc_ticks == 0);
+    boundary.budget_tsc_ticks = 2;
+    Check(state, "a zero rate shift keeps the minimum supported count",
           knhv::BuildVmxProbeTimerPlan({9, 3, 0}, boundary, plan) &&
-              plan.initial_count == 1 && plan.bounded_tsc_ticks == 1);
+              plan.initial_count == 2 && plan.bounded_tsc_ticks == 2);
     boundary.budget_tsc_ticks = (0xFFFFFFFFULL << 31U) | 0x7FFFFFFFULL;
     Check(state, "the largest rate shift keeps a bounded countdown",
           knhv::BuildVmxProbeTimerPlan({9, 3, 31}, boundary, plan) &&

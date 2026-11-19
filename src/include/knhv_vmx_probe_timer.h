@@ -34,7 +34,7 @@ struct VmxProbeTimerPlan {
 bool DecodeVmxProbeTimerCapability(const VmxCapabilitySample& sample,
                                    u64 vmx_misc, VmxProbeTimerCapability& capability);
 
-// prepare a fresh budget for each entry of the isolated active guest
+// prepare a fresh budget of at least two timer counts for the isolated active guest
 bool BuildVmxProbeTimerPlan(const VmxProbeTimerCapability& capability,
                             const VmxProbeTimerRequest& request,
                             VmxProbeTimerPlan& plan);

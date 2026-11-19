@@ -216,14 +216,21 @@ bool VmxProbeRoundTrip::RetainForHardware(const VmxProbeHardwareBinding& binding
     const auto* vmcs = backing.vmcs;
     if (phase_ != Phase::LaunchReady || hardware_.vmcs_frame != 0 || vmcs == nullptr ||
         binding.vmcs_frame != vmcs->frame ||
-        vmcs->observation.address.physical_bits != backing.space.max_physical_address_bits ||
         !MatchesProbeIdentity(binding.identity, request_.identity) ||
-        binding.launch_sequence != request_.launch_sequence ||
+        binding.launch_sequence != request_.launch_sequence) {
+        return false;
+    }
+
+    const auto& observation = vmcs->observation;
+    if (observation.address.physical_bits != backing.space.max_physical_address_bits ||
+        ClassifyVmxProbeCapabilityGaps(observation.sample, observation.timer, observation.address,
+            binding.identity.generation, binding.identity.logical_index) != 0 ||
         !VerifyUnexposedVmxProbeVmcs(*vmcs, backing.inventory) ||
         CheckResidentBacking(backing, binding.ept_pointer) != VmxProbeBackingStatus::Ready) {
         return false;
     }
     hardware_ = binding;
+    retained_timer_rate_shift_ = observation.timer.rate_shift;
     retained_vmcs_page_ = &vmcs->page;
     retained_inventory_ = backing.inventory;
     retained_frames_ = backing.frames;
@@ -322,7 +329,7 @@ VmxProbeRoundDecision VmxProbeRoundTrip::AuthorizeEntry(
         !MatchesProbeIdentity(request.identity, request_.identity) ||
         request.entry != entry || request.entry_sequence != entry_sequence ||
         !IsWithinTimeWindow(request.now_tsc) ||
-        (resuming && capability.rate_shift != timer_rate_shift_)) {
+        capability.rate_shift != retained_timer_rate_shift_) {
         Abort();
         return {};
     }
@@ -341,7 +348,6 @@ VmxProbeRoundDecision VmxProbeRoundTrip::AuthorizeEntry(
     verified_entry_sequence_ = 0;
     last_tsc_ = request.now_tsc;
     last_authorized_entry_sequence_ = entry_sequence;
-    timer_rate_shift_ = capability.rate_shift;
     const auto action = resuming ? VmxProbeRoundAction::Resume : VmxProbeRoundAction::Launch;
     return {action, kVmxProbeCodeGpa + (resuming ? kRoundBytes : 0U), timer};
 }

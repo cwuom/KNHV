@@ -109,7 +109,7 @@ public:
                const VmxProbePayloadPage& result);
     VmxProbeBackingStatus CheckResidentBacking(const VmxProbeResidentBacking& backing,
                                                 u64 ept_pointer) const;
-    // verify and retain the private pages before any operation could expose them to hardware
+    // verify the bound CPU capabilities and private pages before making an entry available
     bool RetainForHardware(const VmxProbeHardwareBinding& binding,
                            const VmxProbeResidentBacking& backing);
     // after each exit the owner keeps the retained pages stable until verification returns
@@ -120,6 +120,7 @@ public:
     VmxProbeBackingStatus VerifyEntryBacking(const VmxProbeHardwareBinding& binding,
                                             const VmxProbeResidentBacking& backing);
     // sample time on the owner CPU after verifying the backing and use the permit immediately
+    // the entry sample must match the timer rate recorded during retention
     VmxProbeRoundDecision AuthorizeEntry(const VmxProbeEntryRequest& request,
                                          const VmxProbeTimerCapability& capability);
 
@@ -148,7 +149,7 @@ private:
     u64 last_tsc_ = 0;
     u64 last_authorized_entry_sequence_ = 0;
     u64 verified_entry_sequence_ = 0;
-    u32 timer_rate_shift_ = 0;
+    u32 retained_timer_rate_shift_ = 0;
     const VmxProbePayloadPage* launch_code_ = nullptr;
     const VmxProbePayloadPage* result_ = nullptr;
     VmxProbeHardwareBinding hardware_ = {};

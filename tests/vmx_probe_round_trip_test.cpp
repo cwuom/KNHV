@@ -12,7 +12,7 @@ using namespace knhv;
 constexpr VmxProbeRoundRequest kRun{{{123, 5, 0}, 91, 2}, 17, 0xA123B456U, 100, 200, 9};
 constexpr VmxProbeHardwareBinding kHardware{kRun.identity, kRun.launch_sequence, kProbeVmcsFrame,
                                             kProbeBackingEptPointer};
-constexpr VmxProbeTimerCapability kTimer{9, 2, 3};
+constexpr VmxProbeTimerCapability kTimer{9, 2, kProbeBackingTimerRateShift};
 constexpr VmxProbeEntryRequest kLaunchRequest{kRun.identity, 17, 110, VmxProbeRoundEntry::Launch};
 constexpr VmxProbeRoundExit kLaunchExit{
     kRun.identity, 17, 0x1000, 0x100A, VmxProbeRoundEntry::Launch, 10, 2, 130,
@@ -346,6 +346,10 @@ void CheckLaunchAuthorizationRejections(TestState& state) {
     --stale_sample.generation;
     Check(state, "a stale timer generation is rejected even when the EPT generation matches",
           rejects(kLaunchRequest, stale_sample));
+    auto changed_rate = kTimer;
+    --changed_rate.rate_shift;
+    Check(state, "a timer rate that contradicts the retained CPU sample cannot authorize launch",
+          rejects(kLaunchRequest, changed_rate));
     auto wrong_stage = kLaunchRequest;
     wrong_stage.entry = VmxProbeRoundEntry::Resume;
     Check(state, "a resume request cannot consume the launch ordinal",
@@ -358,16 +362,21 @@ void CheckLaunchAuthorizationRejections(TestState& state) {
 }
 
 void CheckResumeBudgetExhaustion(TestState& state) {
-    ProbeRun run;
-    const bool armed = run.Start();
-    run.WriteSlots(kRun.ticket, 0);
-    const auto first = run.Observe(kLaunchExit);
-    auto late = kResumeRequest;
-    late.now_tsc = kRun.deadline_tsc - ((1ULL << kTimer.rate_shift) - 1U);
+    const auto rejects = [](u64 ticks_left) {
+        ProbeRun run;
+        if (!run.Start()) return false;
+        run.WriteSlots(kRun.ticket, 0);
+        auto late = kResumeRequest;
+        late.now_tsc = kRun.deadline_tsc - ticks_left;
+        return run.Observe(kLaunchExit).action == VmxProbeRoundAction::AwaitResume &&
+               Rejected(run.Authorize(late, kTimer)) &&
+               Rejected(run.Authorize(kResumeRequest, kTimer));
+    };
+    constexpr u64 quantum = 1ULL << kTimer.rate_shift;
     Check(state, "a positive budget below one timer quantum cannot authorize resume",
-          armed && first.action == VmxProbeRoundAction::AwaitResume &&
-              Rejected(run.Authorize(late, kTimer)) &&
-              Rejected(run.Authorize(kResumeRequest, kTimer)));
+          rejects(quantum - 1U));
+    Check(state, "rounding the remaining budget to a count of one cannot authorize resume",
+          rejects(2U * quantum - 1U));
 }
 
 void CheckResumeTimerRateChange(TestState& state) {
@@ -608,6 +617,34 @@ void CheckPrivateVmcsBinding(TestState& state) {
               launched.action == VmxProbeRoundAction::Launch &&
               first.action == VmxProbeRoundAction::AwaitResume &&
               run.Authorize(kResumeRequest, kTimer).action == VmxProbeRoundAction::Resume);
+}
+
+void CheckHardwareCapabilityRetention(TestState& state) {
+    const auto rejects = [](auto mutate) {
+        ProbeRun run;
+        if (!run.Prepare() || !run.trip.Begin(kRun, run.code, run.result)) return false;
+        auto& fixture = run.Backing();
+        const auto sample = fixture.vmcs_observation;
+        mutate(fixture.vmcs_observation);
+        const auto reads = fixture.read_calls;
+        const bool rejected = !run.Retain() && fixture.read_calls == reads;
+        fixture.vmcs_observation = sample;
+        return rejected && run.Retain();
+    };
+    Check(state, "retention requires hardware NX even when the backing reports NX support",
+          rejects([](auto& capture) { capture.address.nx = VmxProbeNxState::Unsupported; }));
+    Check(state, "retention requires the CPU to support the isolated EPT profile",
+          rejects([](auto& capture) { capture.sample.ept_vpid_cap &= ~kVmxEptVpidCapBasicEpt; }));
+    Check(state, "retention requires single-context EPT invalidation for recovery",
+          rejects([](auto& capture) {
+              capture.sample.ept_vpid_cap &= ~kVmxEptVpidCapInveptSingleContext;
+          }));
+    Check(state, "retention requires firmware VMX authorization",
+          rejects([](auto& capture) { capture.sample.feature_control = kVmxFeatureControlLock; }));
+    Check(state, "retention rejects a mandatory control outside the isolated profile",
+          rejects([](auto& capture) { capture.sample.secondary_controls.mandatory_one = kVmxSecondaryEnableVpid; }));
+    Check(state, "retention requires a timer observation from the same capture",
+          rejects([](auto& capture) { capture.timer = {}; }));
 }
 
 void CheckHardwareRecovery(TestState& state) {
@@ -1025,6 +1062,7 @@ void RunVmxProbeRoundTripContract(TestState& state) {
     CheckResidentPagingBinding(state);
     CheckHardwareBinding(state);
     CheckPrivateVmcsBinding(state);
+    CheckHardwareCapabilityRetention(state);
     CheckHardwareRecovery(state);
     CheckRetainedVmcsEntries(state);
     CheckRetainedVmcsExits(state);

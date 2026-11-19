@@ -655,16 +655,21 @@ ProbeBackingFixture::ProbeBackingFixture(const knhv::VmxProbeEptIdentity& identi
     sample.processor_number = identity.logical_index;
     sample.generation = identity.generation;
     sample.status = kVmxCapabilitySampleCollected;
-    sample.vmx_basic = 1ULL | (static_cast<u64>(kEptPageSize) << 32U) | (6ULL << 50U);
+    sample.vmx_basic = 1ULL | kVmxBasicTrueControls |
+        (static_cast<u64>(kEptPageSize) << 32U) | (6ULL << 50U);
+    sample.feature_control = kVmxFeatureControlLock | kVmxFeatureControlVmxonOutsideSmx;
+    sample.ept_vpid_cap = kVmxEptVpidCapBasicEpt | kVmxEptVpidCapFullInvept;
     const VmxControlCapability pair{
         sizeof(VmxControlCapability), kVmxCapabilityContractVersion,
-        static_cast<u32>(VmxControlEncoding::Pair32), 0, 0, 0};
+        static_cast<u32>(VmxControlEncoding::Pair32), 0, 0, 0xFFFFFFFFU};
     sample.pin_controls = sample.primary_controls = sample.secondary_controls =
         sample.exit_controls = sample.entry_controls = pair;
     sample.tertiary_controls = pair;
     sample.tertiary_controls.encoding = static_cast<u32>(VmxControlEncoding::AllowedOne64);
+    sample.cr0_fixed1 = sample.cr4_fixed1 = ~0ULL;
     vmcs_observation.address = {identity.generation, identity.logical_index, kPhysicalBits,
                                 VmxProbeNxState::Supported};
+    (void)DecodeVmxProbeTimerCapability(sample, kProbeBackingTimerRateShift, vmcs_observation.timer);
     (void)PrepareVmxProbeVmcsPage(vmcs_observation, inventory_, kProbeVmcsFrame, vmcs_page);
 }
 

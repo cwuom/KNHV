@@ -7,6 +7,7 @@ namespace knhv_tests {
 
 constexpr knhv::u64 kProbeBackingRoot = 0x18000;
 constexpr knhv::u64 kProbeVmcsFrame = 0x50000;
+constexpr knhv::u32 kProbeBackingTimerRateShift = 3;
 constexpr knhv::u64 kProbeBackingEptPointer =
     kProbeBackingRoot | ((knhv::kVmxProbeEptTableCount - 1U) << 3U) | knhv::kEptMemoryTypeWb;
 
