@@ -134,6 +134,24 @@ void CheckRollbackDiagnostics(const fs::path& root, TestState& state) {
           ContainsInOrder(lifecycle, {"auto rejectStart = [](NTSTATUS status)",
               "StopHypervisorInternal(true);", "return status;",
               "BeginNestedCapabilityObservation();"}));
+    Check(state, "all-core launch rechecks the allocated CPU count after preflight",
+          ContainsInOrder(lifecycle, {"ALLCPU staged bring-up", "WaitTargetOperation(i, deadline",
+              "if (!IsStartupProcessorCountStable())", "return rejectTopologyChange();",
+              "InterlockedExchange(&g_HvLaunchProbeCompleted, 1);", "if constexpr (kUseBroadcastLaunch)"}));
+    const std::string all_core_success = "[KNHV] all-core runtime contract passed:";
+    Check(state, "all-core success is recorded only after the last topology gate and Running",
+          ContainsInOrder(lifecycle, {"all-core final", "PublishNestedCapabilityObservation()",
+              "if (!IsStartupProcessorCountStable())", "return rejectTopologyChange();",
+              "InterlockedExchange(&g_HvLifecycle, kHvLifecycleRunning);",
+              all_core_success.c_str()}) &&
+              lifecycle.find(all_core_success) == lifecycle.rfind(all_core_success));
+    Check(state, "a topology mismatch reports the observed count and rolls back",
+          ContainsInOrder(lifecycle, {"static bool IsStartupProcessorCountStable()",
+              "KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS)",
+              "if (observed == g_ProcessorCount) return true;",
+              "processor count changed", "g_ProcessorCount, observed", "return false;",
+              "const auto rejectTopologyChange", "StopHypervisorInternal(true);",
+              "ReleaseCoordinatorAffinity(", "STATUS_DEVICE_CONFIGURATION_ERROR"}));
     Check(state, "both stop paths finish diagnostic cleanup before publishing idle",
           ContainsInOrder(lifecycle, {"static void CompleteNativeStop()",
               "g_ProcessorCount = 0", "g_HostCr3 = 0", "g_VmxBasic = 0",

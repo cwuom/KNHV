@@ -4,6 +4,15 @@
 #include "knhv_nested.h"
 
 extern "C" PDRIVER_OBJECT g_HvDriverObject;
+
+static bool IsStartupProcessorCountStable() {
+    const ULONG observed = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+    if (observed == g_ProcessorCount) return true;
+    KNHV_PASSIVE_PRINT("[KNHV] StartHypervisor rejected: processor count changed "
+                       "expected=%u observed=%lu\n", g_ProcessorCount, observed);
+    return false;
+}
+
 extern "C" NTSTATUS StartHypervisor() {
     if (g_HvImagePinned != 0 || g_VcpuData != nullptr ||
         g_HvTargetCpuWork != nullptr || g_HvTargetLaunchDpcWork != nullptr) {
@@ -417,11 +426,9 @@ extern "C" NTSTATUS StartHypervisor() {
         const ULONG candidateOptionalProfile =
             static_cast<ULONG>(InterlockedCompareExchange(
                 &g_VmxGuestOptionalProfileCandidate, 0, 0));
-        if (KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) !=
-            g_ProcessorCount) {
+        if (!IsStartupProcessorCountStable()) {
             StopHypervisorInternal(true);
-            ReleaseCoordinatorAffinity(&coordinatorAffinity,
-                                        &coordinatorBound);
+            ReleaseCoordinatorAffinity(&coordinatorAffinity, &coordinatorBound);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
 
@@ -457,6 +464,12 @@ extern "C" NTSTATUS StartHypervisor() {
         return STATUS_SUCCESS;
     }
 
+    const auto rejectTopologyChange = [&]() -> NTSTATUS {
+        StopHypervisorInternal(true);
+        ReleaseCoordinatorAffinity(&coordinatorAffinity, &coordinatorBound);
+        return IsHypervisorQuarantined() ? STATUS_SUCCESS
+                                         : STATUS_DEVICE_CONFIGURATION_ERROR;
+    };
     KNHV_PASSIVE_PRINT(
         "[KNHV] ALLCPU staged bring-up: processors=%u coordinator=%u "
         "launch=target-dpc first_exit_probe=%u post_dpc_canary=1 "
@@ -492,10 +505,14 @@ extern "C" NTSTATUS StartHypervisor() {
                                     &coordinatorBound);
         return targetStatus;
     }
+    if (!IsStartupProcessorCountStable()) return rejectTopologyChange();
     InterlockedExchange(&g_HvLaunchProbeCompleted, 1);
 
     const u32 expected = ExpectedLaunchProcessorCount();
     u32 launchedCount = 0;
+    u32 fullFirstExitReturned = 0;
+    u64 fullVmExits = 0;
+    u64 fullVmResumes = 0;
 
     if constexpr (kUseBroadcastLaunch) {
         // the broadcast path keeps the assembly entry as the direct DPC callee,
@@ -856,9 +873,6 @@ extern "C" NTSTATUS StartHypervisor() {
             }
         }
 
-        u32 fullFirstExitReturned = 0;
-        u64 fullVmExits = 0;
-        u64 fullVmResumes = 0;
         for (u32 i = 0; i < g_ProcessorCount; ++i) {
             if (ReadFirstExitProbeState(&g_VcpuData[i]) ==
                 FirstExitProbeReturned) {
@@ -869,13 +883,6 @@ extern "C" NTSTATUS StartHypervisor() {
             fullVmResumes += static_cast<u64>(InterlockedCompareExchange(
                 &g_VcpuData[i].VmResumeAttempts, 0, 0));
         }
-
-        KNHV_PASSIVE_PRINT(
-            "[KNHV] all-core runtime contract passed: launched=%u/%u "
-            "first_exit=%u/%u total_vmexits=%llu total_resumes=%llu\n",
-            launchedCount, expected,
-            fullFirstExitReturned, expected,
-            fullVmExits, fullVmResumes);
     }
 
     if (launchedCount != expected) {
@@ -916,13 +923,7 @@ extern "C" NTSTATUS StartHypervisor() {
         return STATUS_NOT_SUPPORTED;
     }
 
-    if (KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) !=
-        g_ProcessorCount) {
-        StopHypervisorInternal(true);
-        ReleaseCoordinatorAffinity(&coordinatorAffinity, &coordinatorBound);
-        return IsHypervisorQuarantined() ? STATUS_SUCCESS
-                                         : STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
+    if (!IsStartupProcessorCountStable()) return rejectTopologyChange();
 
     // The synchronized launch completed on every logical processor.
     // Publish the reduced profile only after that point, so guest CPUID never
@@ -936,7 +937,16 @@ extern "C" NTSTATUS StartHypervisor() {
             "native baseline remains active\n");
     }
 
+    // capability observation can take time, so verify the count again before publishing
+    if (!IsStartupProcessorCountStable()) return rejectTopologyChange();
     InterlockedExchange(&g_HvLifecycle, kHvLifecycleRunning);
+    if constexpr (!kUseBroadcastLaunch) {
+        KNHV_PASSIVE_PRINT(
+            "[KNHV] all-core runtime contract passed: launched=%u/%u "
+            "first_exit=%u/%u total_vmexits=%llu total_resumes=%llu\n",
+            launchedCount, expected, fullFirstExitReturned, expected,
+            fullVmExits, fullVmResumes);
+    }
     ReleaseCoordinatorAffinity(&coordinatorAffinity, &coordinatorBound);
     return STATUS_SUCCESS;
 }
