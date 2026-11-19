@@ -279,7 +279,19 @@ void InitializeNestedTimeState(u64 generation, NestedTimeState* state) {
 NestedTimeResultCode ReadNestedTime(
     NestedTimeState* state, const TscTransform* outer,
     const TscTransform* inner, u64 source_tsc, u64* virtual_tsc) {
-    if (virtual_tsc == nullptr || !IsNestedTimeStateValid(state) ||
+    if (virtual_tsc == nullptr) return NestedTimeResultCode::Invalid;
+    NestedTimeSample sample{};
+    const auto status = ReadNestedTimeSample(state, outer, inner, source_tsc, &sample);
+    if (sample.generation != 0) *virtual_tsc = sample.virtual_tsc;
+    return status;
+}
+
+NestedTimeResultCode ReadNestedTimeSample(
+    NestedTimeState* state, const TscTransform* outer,
+    const TscTransform* inner, u64 source_tsc, NestedTimeSample* sample) {
+    if (sample == nullptr) return NestedTimeResultCode::Invalid;
+    *sample = {};
+    if (!IsNestedTimeStateValid(state) ||
         !IsTscTransformValid(outer) || !IsTscTransformValid(inner) ||
         outer->generation != state->generation ||
         inner->generation != state->generation) {
@@ -298,7 +310,7 @@ NestedTimeResultCode ReadNestedTime(
         candidate = state->last_virtual_tsc;
     }
     state->last_virtual_tsc = candidate;
-    *virtual_tsc = candidate;
+    *sample = {state->generation, candidate};
     if ((state->flags & kNestedTimeDeadlineArmed) != 0 &&
         candidate >= state->deadline_virtual_tsc) {
         return NestedTimeResultCode::DeadlineExpired;
@@ -391,6 +403,14 @@ InterruptStatus QueueExpiredNestedTimeDeadline(
     const auto status = EnqueueInterrupt(interrupts, &event);
     if (status == InterruptStatus::Ready) *state = consumed;
     return status;
+}
+
+InterruptStatus QueueNestedTimeDeadlineFromSample(
+    NestedTimeState* state, InterruptState* interrupts,
+    const NestedTimeSample& sample, u32 vector, u64 source_id) {
+    if (sample.generation == 0) return InterruptStatus::Invalid;
+    return QueueExpiredNestedTimeDeadline(
+        state, interrupts, sample.generation, sample.virtual_tsc, vector, source_id);
 }
 
 bool AdvanceNestedTimeGeneration(NestedTimeState* state,

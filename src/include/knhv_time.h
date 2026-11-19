@@ -83,6 +83,11 @@ struct NestedTimeState {
     u32 reserved;
 };
 
+struct NestedTimeSample {
+    u64 generation;
+    u64 virtual_tsc;
+};
+
 #pragma pack(pop)
 
 bool IsTscTransformValid(const TscTransform* transform);
@@ -107,6 +112,11 @@ void InitializeNestedTimeState(u64 generation, NestedTimeState* state);
 NestedTimeResultCode ReadNestedTime(
     NestedTimeState* state, const TscTransform* outer,
     const TscTransform* inner, u64 source_tsc, u64* virtual_tsc);
+// serialize reads with changes to the clock and its transforms
+// a nonzero generation marks a sample usable after success or deadline expiry
+NestedTimeResultCode ReadNestedTimeSample(
+    NestedTimeState* state, const TscTransform* outer,
+    const TscTransform* inner, u64 source_tsc, NestedTimeSample* sample);
 NestedTimeResultCode ArmNestedTimeDeadline(NestedTimeState* state,
                                            u64 expected_generation,
                                            u64 now_virtual_tsc,
@@ -117,9 +127,14 @@ NestedTimeResultCode CheckNestedTimeDeadline(const NestedTimeState* state,
                                              u64 expected_generation,
                                              u64 virtual_tsc);
 // serialize both states so an expired deadline is consumed with its queue entry
+// the expected generation must come from the same read as virtual_tsc
 InterruptStatus QueueExpiredNestedTimeDeadline(
     NestedTimeState* state, InterruptState* interrupts, u64 expected_generation,
     u64 virtual_tsc, u32 vector, u64 source_id);
+// a deferred delivery must return the sample to its original clock and interrupt queue
+InterruptStatus QueueNestedTimeDeadlineFromSample(
+    NestedTimeState* state, InterruptState* interrupts,
+    const NestedTimeSample& sample, u32 vector, u64 source_id);
 bool AdvanceNestedTimeGeneration(NestedTimeState* state,
                                  u64 expected_generation);
 
@@ -134,4 +149,6 @@ static_assert(sizeof(knhv::TimeObservation) == 48,
               "time observation ABI changed");
 static_assert(sizeof(knhv::NestedTimeState) == 40,
               "nested time state ABI changed");
+static_assert(sizeof(knhv::NestedTimeSample) == 16,
+              "nested time sample ABI changed");
 #endif

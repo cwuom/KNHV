@@ -236,6 +236,56 @@ void CheckDeadlineQueueRetry(TestState& state) {
               std::memcmp(&time, &armed, sizeof(time)) == 0 && exhausted.pending_count == 0);
 }
 
+void CheckDeadlineSampleGeneration(TestState& state) {
+    using knhv::InterruptStatus;
+    using knhv::NestedTimeResultCode;
+    auto interrupts = MakeState();
+    knhv::NestedTimeState time{};
+    knhv::InitializeNestedTimeState(interrupts.generation, &time);
+    knhv::TscTransform transform{};
+    transform.size = sizeof(transform);
+    transform.version = knhv::kTimeContractVersion;
+    transform.scale_q32_32 = knhv::kTimeScaleOneQ32_32;
+    transform.generation = time.generation;
+    knhv::NestedTimeSample stale{};
+    const auto sampled = knhv::ReadNestedTimeSample(&time, &transform, &transform, 1000U, &stale);
+    Check(state, "nested time captures the generation and ticks together",
+          sampled == NestedTimeResultCode::Success && stale.generation == 9U &&
+              stale.virtual_tsc == 1000U && knhv::AdvanceNestedTimeGeneration(&time, 9U));
+
+    interrupts.generation = time.generation;
+    const auto armed = knhv::ArmNestedTimeDeadline(&time, time.generation, 100U, 200U);
+    const auto before = time;
+    const auto empty = interrupts;
+    Check(state, "a previous time sample cannot consume a deadline in the new generation",
+          armed == NestedTimeResultCode::Success &&
+              knhv::QueueNestedTimeDeadlineFromSample(&time, &interrupts, stale, 0x60, 23) ==
+                  InterruptStatus::GenerationMismatch &&
+              std::memcmp(&time, &before, sizeof(time)) == 0 &&
+              std::memcmp(&interrupts, &empty, sizeof(interrupts)) == 0);
+
+    knhv::NestedTimeSample current = stale;
+    Check(state, "a failed time read invalidates the previous sample",
+          knhv::ReadNestedTimeSample(&time, &transform, &transform, 150U, &current) ==
+              NestedTimeResultCode::Invalid && current.generation == 0U &&
+              knhv::QueueNestedTimeDeadlineFromSample(&time, &interrupts, current, 0x60, 23) ==
+                  InterruptStatus::Invalid && interrupts.pending_count == 0U);
+    transform.generation = time.generation;
+    Check(state, "a current sample below the deadline keeps the timer armed",
+          knhv::ReadNestedTimeSample(&time, &transform, &transform, 150U, &current) ==
+              NestedTimeResultCode::Success && current.generation == 10U &&
+              knhv::QueueNestedTimeDeadlineFromSample(&time, &interrupts, current, 0x60, 23) ==
+                  InterruptStatus::NoPending && time.deadline_virtual_tsc == 200U);
+    Check(state, "a current expired sample queues the deadline exactly once",
+          knhv::ReadNestedTimeSample(&time, &transform, &transform, 200U, &current) ==
+              NestedTimeResultCode::DeadlineExpired && current.virtual_tsc == 200U &&
+              knhv::QueueNestedTimeDeadlineFromSample(&time, &interrupts, current, 0x60, 23) ==
+                  InterruptStatus::Ready &&
+              knhv::QueueNestedTimeDeadlineFromSample(&time, &interrupts, current, 0x60, 23) ==
+                  InterruptStatus::NoPending && interrupts.pending_count == 1U &&
+              interrupts.pending[0].generation == current.generation);
+}
+
 void CheckPostedInterrupts(TestState& state) {
     knhv::InterruptState interrupt_state = MakeState();
     knhv::PostedInterruptDescriptor descriptor = MakePosted();
@@ -317,6 +367,7 @@ void RunInterruptModelContract(TestState& state) {
     CheckStaleInterruptDecision(state);
     CheckDeadlineQueueHandoff(state);
     CheckDeadlineQueueRetry(state);
+    CheckDeadlineSampleGeneration(state);
     CheckPostedInterrupts(state);
     CheckPostedInterruptBatchFailures(state);
 }
