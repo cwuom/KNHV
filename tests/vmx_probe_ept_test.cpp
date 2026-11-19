@@ -262,6 +262,28 @@ void CheckTreeImageRejections(TestState& state) {
     Check(state, "changing the owned-page generation clears the previous image", rejects());
 }
 
+void CheckProbeImagePhysicalWidth(TestState& state) {
+    using namespace knhv;
+    auto inventory = MakeImageInventory();
+    for (u32 index = 0; index < kVmxProbeGuestPageCount; ++index) {
+        inventory.pages[index].guest_physical -= kImageWindow;
+    }
+    const auto eptp = MakeEptp();
+    VmxProbeEptPlan plan{};
+    auto image = std::make_unique<VmxProbeEptImage>();
+    Check(state, "probe EPT plan and image accept the minimum observed physical width",
+          BuildVmxProbeEptPlan(inventory, kIdentity, eptp, 32U, plan) &&
+              BuildVmxProbeEptImage(inventory, kIdentity, eptp, 32U, kTableFrames, *image) &&
+              image->ept_pointer != 0);
+    Check(state, "probe EPT plan below the observed width floor is cleared",
+          !BuildVmxProbeEptPlan(inventory, kIdentity, eptp, 31U, plan) &&
+              plan.count == 0 && plan.eptp.root_physical == 0);
+    Check(state, "probe EPT image below the observed width floor cannot expose an EPTP",
+          !BuildVmxProbeEptImage(inventory, kIdentity, eptp, 31U, kTableFrames, *image) &&
+              image->ept_pointer == 0 && image->frames.physical[0] == 0 &&
+              image->entries[3][1] == 0);
+}
+
 void CheckTableReadback(TestState& state) {
     auto image = std::make_unique<knhv::VmxProbeEptImage>();
     const auto inventory = MakeImageInventory();
@@ -699,6 +721,7 @@ void RunVmxProbeEptContract(TestState& state) {
     CheckInvalidInventory(state);
     CheckTreeImage(state);
     CheckTreeImageRejections(state);
+    CheckProbeImagePhysicalWidth(state);
     CheckTableReadback(state);
     CheckTableReadbackFrames(state);
     CheckGuestPageTables(state);

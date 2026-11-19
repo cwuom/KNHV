@@ -80,10 +80,6 @@ bool VerifyVmxProbeVmcsPage(const VmxProbeVmcsPage& page, u32 expected_revision)
 bool VerifyUnexposedVmxProbeVmcs(const VmxProbeVmcsBacking& vmcs,
                                 const VmxProbePageInventory& inventory);
 
-constexpr bool IsVmxProbePhysicalWidthValid(u32 bits) {
-    return bits >= 32U && bits <= kEptMaxPhysicalAddressBits;
-}
-
 VmxProbeAddressSample DecodeVmxProbeAddressSample(u32 max_extended_leaf,
                                                   u32 extended_feature_edx,
                                                   u32 address_size_eax,

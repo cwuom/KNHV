@@ -12,6 +12,10 @@ constexpr u32 kVmxProbePageLimit = 16U;
 constexpr u32 kVmxProbeEptTableCount = 4U;
 constexpr u32 kVmxProbeEptEntriesPerTable = kEptPageSize / sizeof(u64);
 
+constexpr bool IsVmxProbePhysicalWidthValid(u32 bits) {
+    return bits >= 32U && bits <= kEptMaxPhysicalAddressBits;
+}
+
 enum class VmxProbePageRole : u32 { Code, Stack, Result, GuestTable, Control };
 
 struct VmxProbeEptIdentity {

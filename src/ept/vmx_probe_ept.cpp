@@ -130,7 +130,8 @@ bool BuildVmxProbeEptPlan(const VmxProbePageInventory& inventory,
                           const EptpConfig& eptp, u32 physical_bits,
                           VmxProbeEptPlan& plan) {
     plan = {};
-    if (!MatchesIdentity(inventory.identity, expected) ||
+    if (!IsVmxProbePhysicalWidthValid(physical_bits) ||
+        !MatchesIdentity(inventory.identity, expected) ||
         inventory.count <= kVmxProbeGuestPageCount ||
         inventory.count > kVmxProbePageLimit ||
         !IsEptpConfigValid(&eptp, physical_bits) ||
@@ -217,9 +218,7 @@ bool VerifyVmxProbeEptTableCopy(const VmxProbePageInventory& inventory,
     const auto frames = registered_frames;
     const auto ept_pointer = image.ept_pointer;
     EptpConfig eptp = {};
-    if (readback.read == nullptr || physical_bits < 32U ||
-        physical_bits > kEptMaxPhysicalAddressBits ||
-        !DecodeEptPointer(ept_pointer, &eptp)) {
+    if (readback.read == nullptr || !DecodeEptPointer(ept_pointer, &eptp)) {
         return false;
     }
     eptp.generation = inventory.identity.generation;
