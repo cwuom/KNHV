@@ -29,7 +29,7 @@ GuestAddressSpace PrepareVmxProbeGuestTables(VmxProbeGuestPageTables& tables);
 bool VerifyVmxProbeGuestTranslations(const GuestAddressSpace& space,
                                      const VmxProbeGuestPageTables& tables);
 
-// readback resolves separately registered EPT control and guest-table frames
+// readback only visits registered EPT control frames and resolved guest-table frames
 // the owner keeps those pages and the expected guest tables stable during verification
 // resident entries may add accessed bits and dirty bits for writable leaves
 bool VerifyVmxProbeCombinedTranslations(const GuestAddressSpace& space,

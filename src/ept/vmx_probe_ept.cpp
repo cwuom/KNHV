@@ -61,15 +61,6 @@ bool AliasesPreviousPage(const VmxProbePageInventory& inventory, u32 index) {
     return false;
 }
 
-bool OwnsControlFrame(const VmxProbePageInventory& inventory, u64 physical) {
-    for (u32 index = 0; index < inventory.count; ++index) {
-        const auto& page = inventory.pages[index];
-        if (page.role == VmxProbePageRole::Control &&
-            page.backing_physical == physical) return true;
-    }
-    return false;
-}
-
 bool ReusesTableFrame(const VmxProbeEptTableFrames& frames, u32 level) {
     for (u32 previous = 0; previous < level; ++previous) {
         if (frames.physical[previous] == frames.physical[level]) return true;
@@ -81,7 +72,7 @@ bool HasOwnedTableFrames(const VmxProbePageInventory& inventory,
                           const VmxProbeEptTableFrames& frames, u64 root) {
     if (frames.physical[0] != root) return false;
     for (u32 level = 0; level < kVmxProbeEptTableCount; ++level) {
-        if (!OwnsControlFrame(inventory, frames.physical[level]) ||
+        if (!IsVmxProbeControlFrameRegistered(inventory, frames.physical[level]) ||
             ReusesTableFrame(frames, level)) return false;
     }
     return true;
@@ -124,6 +115,15 @@ u64 ExpectedTableEntry(const ProbeTableLayout& layout, u32 level, u32 index) {
 }
 
 }  // namespace
+
+bool IsVmxProbeControlFrameRegistered(const VmxProbePageInventory& inventory, u64 frame) {
+    if (inventory.count > kVmxProbePageLimit) return false;
+    for (u32 index = 0; index < inventory.count; ++index) {
+        const auto& page = inventory.pages[index];
+        if (page.role == VmxProbePageRole::Control && page.backing_physical == frame) return true;
+    }
+    return false;
+}
 
 bool BuildVmxProbeEptPlan(const VmxProbePageInventory& inventory,
                           const VmxProbeEptIdentity& expected,

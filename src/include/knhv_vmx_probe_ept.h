@@ -32,6 +32,8 @@ struct VmxProbePageInventory {
     VmxProbeOwnedPage pages[kVmxProbePageLimit];
 };
 
+bool IsVmxProbeControlFrameRegistered(const VmxProbePageInventory& inventory, u64 frame);
+
 struct VmxProbeEptPlan {
     VmxProbeEptIdentity identity;
     EptpConfig eptp;

@@ -27,9 +27,24 @@ u64 ProbeGuestHardwareBits(u32 level, u64 entry) {
 struct ProbeEptReadback {
     const VmxProbeEptPlan& plan;
     const Ept12Memory& memory;
+    const Ept12Memory& control_memory;
     u64 eptp;
     u32 physical_bits;
 };
+
+struct ProbeControlReadback {
+    const VmxProbePageInventory& inventory;
+    const Ept12Memory& memory;
+};
+
+bool ReadRegisteredControlEntry(void* context, u64 physical, void* destination, u32 length) {
+    const auto& readback = *static_cast<const ProbeControlReadback*>(context);
+    const u64 frame = physical - physical % kEptPageSize;
+    // the backing reader may cover other pages that this probe cannot walk
+    return length == sizeof(u64) && physical % sizeof(u64) == 0 &&
+           IsVmxProbeControlFrameRegistered(readback.inventory, frame) &&
+           readback.memory.read(readback.memory.context, physical, destination, length);
+}
 
 const u64* ProbeGuestTableEntry(const VmxProbeGuestPageTables& tables, u64 gpa) {
     if (gpa % sizeof(u64) != 0 || gpa < kVmxProbeGuestTableBase) return nullptr;
@@ -58,7 +73,7 @@ u64 ResolveProbeEptMapping(const ProbeEptReadback& view, u64 gpa, u32 access,
         // this is the fixed software walk profile, independent of hardware admission
         const Ept12WalkRequest request{view.eptp, gpa, kVmxEptVpidCapBasicEpt,
                                       view.physical_bits, access, 0};
-        const auto result = WalkEpt12(&request, &view.memory);
+        const auto result = WalkEpt12(&request, &view.control_memory);
         const bool matches = expected.permissions == expected_permissions &&
                result.kind == Ept12WalkKind::Mapping &&
                result.page_size == kEptPageSize && result.dependency_count == kVmxProbeEptTableCount &&
@@ -208,7 +223,9 @@ bool VerifyVmxProbeCombinedTranslations(const GuestAddressSpace& space,
         !BuildVmxProbeEptPlan(inventory, inventory.identity, eptp, physical_bits, plan) ||
         !HasExpectedProbeInventory(inventory) ||
         !BuildEptPointer(&plan.eptp, &encoded_eptp)) return false;
-    ProbeEptReadback view{plan, readback, encoded_eptp, physical_bits};
+    ProbeControlReadback control{inventory, readback};
+    const Ept12Memory control_memory{&control, ReadRegisteredControlEntry};
+    ProbeEptReadback view{plan, readback, control_memory, encoded_eptp, physical_bits};
     const GuestPhysicalMemory memory{&view, ReadEptBackedProbeGuestTableEntry, nullptr};
     return VerifyResidentGuestTables(view, tables) && VerifyProbeGuestWalks(space, memory, &view);
 }

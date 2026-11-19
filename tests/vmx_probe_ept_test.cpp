@@ -410,11 +410,15 @@ struct CombinedProbeReadback {
     const knhv::VmxProbePageInventory& registration;
     knhv::VmxProbeGuestPageTables& guest;
     knhv::u32 guest_reads = 0;
+    knhv::u64 tracked_frame = 0;
+    knhv::u32 tracked_reads = 0;
 };
 
 bool ReadCombinedEntry(void* context, knhv::u64 physical, void* destination, knhv::u32 size) {
     using namespace knhv;
     auto& view = *static_cast<CombinedProbeReadback*>(context);
+    if (view.tracked_frame != 0 && physical >= view.tracked_frame &&
+        physical - view.tracked_frame < kEptPageSize) ++view.tracked_reads;
     if (ReadImageEntry(&view.ept, physical, destination, size)) return true;
     if (destination == nullptr || size != sizeof(u64) || physical % sizeof(u64) != 0) return false;
     for (u32 level = 0; level < kVmxProbeGuestTablePages; ++level) {
@@ -449,6 +453,27 @@ void CheckCombinedProbeTranslations(TestState& state) {
     Check(state, "combined probe walk resolves private page tables and final payload frames",
           prepared && verify() && readback.guest_reads >=
               knhv::kVmxProbeGuestTablePages * knhv::kVmxProbeEptEntriesPerTable);
+    for (knhv::u32 index = 0; index < registration.count; ++index) {
+        const auto& page = registration.pages[index];
+        if (page.role != VmxProbePageRole::Control || page.backing_physical == eptp.root_physical) {
+            continue;
+        }
+        inventory.pages[index] = inventory.pages[--inventory.count];
+        readback.tracked_frame = page.backing_physical;
+        readback.tracked_reads = 0;
+        Check(state, "combined probe rejects a missing non-root EPT frame without reading it",
+              prepared && !verify() && readback.tracked_reads == 0);
+        inventory = registration;
+    }
+    auto& top_link = resident->entries[0][0];
+    const auto original_link = top_link;
+    readback.tracked_frame = registration.pages[knhv::kVmxProbePayloadPageCount].backing_physical;
+    readback.tracked_reads = 0;
+    top_link = readback.tracked_frame | knhv::kEptPermissionKnownMask;
+    Check(state, "combined probe rejects a registered guest page as EPT control without reading it",
+          prepared && !verify() && readback.tracked_reads == 0);
+    top_link = original_link;
+    readback.tracked_frame = 0;
     const auto verify_resident_as_expectation = [&] {
         return knhv::VerifyVmxProbeCombinedTranslations(
             space, *resident_tables, inventory, eptp, kPhysicalBits, memory);
