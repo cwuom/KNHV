@@ -108,19 +108,32 @@ public:
     bool Begin(EptGeneration& current,
                const EptInvalidationIdentity& identity,
                const u32* logical_cpu_indices, u32 cpu_count);
+    // stop new admission and drain readers before requesting terminal invalidation
+    bool BeginRetirement(EptGeneration& current,
+                         const EptInvalidationIdentity& identity,
+                         const u32* logical_cpu_indices, u32 cpu_count);
     bool Acknowledge(const EptInvalidationReceipt& receipt);
     bool Publish(const EptInvalidationIdentity& identity, EptGeneration* current);
+    bool CompleteRetirement(const EptInvalidationIdentity& identity,
+                             EptGeneration* current);
     // cancel only an unpublished update whose active mappings were left intact
     bool Cancel(const EptInvalidationIdentity& identity, const EptGeneration* current);
 
 private:
+    enum class Operation { Replace, Retire, Closed };
+    bool BeginOperation(EptGeneration& current,
+                        const EptInvalidationIdentity& identity,
+                        const u32* logical_cpu_indices, u32 cpu_count,
+                        Operation operation);
     bool IsPendingFor(const EptInvalidationIdentity& identity,
                       const EptGeneration* current) const;
+    void ReleaseRundownForRetirement();
 
     EptGeneration* active_generation_ = nullptr;
     u64 active_generation_number_ = 0;
     EptGenerationRundown* rundown_ = nullptr;
     bool rundown_required_ = false;
+    Operation operation_ = Operation::Replace;
     EptInvalidationIdentity identity_ = {};
     EptGeneration pending_ = {};
     EptCpuAckSet acks_ = {};

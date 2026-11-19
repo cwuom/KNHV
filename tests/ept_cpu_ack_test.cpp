@@ -551,6 +551,87 @@ void CheckCancelledUntrackedPublication(TestState& state) {
               !update.Publish(next, &current));
 }
 
+void CheckFinalGenerationRetirement(TestState& state) {
+    using knhv::EptGenerationState;
+    using knhv::EptInvalidationIdentity;
+    const EptInvalidationIdentity identity{
+        71, 72, 73, 74, knhv::EptInvalidationScope::EptAndVpidContext};
+    constexpr knhv::u32 targets[] = {0, 65};
+    auto current = MakeActive();
+    current.generation = ~0ULL;
+    current.parent_generation = current.generation - 1U;
+    const auto active = current;
+    knhv::EptInvalidationUpdate update;
+    knhv::EptGenerationRundown rundown;
+    knhv::EptGenerationReference reader;
+    Check(state, "final EPT retirement requires a tracked generation with drained readers",
+          !update.BeginRetirement(current, identity, targets, 2U) &&
+              update.TrackGeneration(current, rundown, identity.owner_id, identity.binding_epoch) &&
+              rundown.Acquire(reader) && !update.Begin(current, identity, targets, 2U) &&
+              !update.BeginRetirement(current, identity, targets, 2U) && rundown.Release(reader));
+
+    knhv::u64 retired = 0;
+    knhv::EptGenerationReference late;
+    Check(state, "EPT retirement freezes admission without needing a successor generation",
+          update.BeginRetirement(current, identity, targets, 2U) && !rundown.Acquire(late) &&
+              !update.Publish(identity, &current) && !rundown.TryRetire(&retired) &&
+              std::memcmp(&current, &active, sizeof(current)) == 0);
+
+    auto foreign = identity;
+    foreign.operation_id--;
+    Check(state, "final EPT retirement requires every matching successful CPU receipt",
+          !update.Acknowledge({foreign, current.generation, 0U, true}) &&
+              !update.Acknowledge({identity, current.generation, 0U, false}) &&
+              !update.Acknowledge({identity, current.generation - 1U, 0U, true}) &&
+              update.Acknowledge({identity, current.generation, 65U, true}) &&
+              !update.CompleteRetirement(identity, &current) && !rundown.TryRetire(&retired) &&
+              std::memcmp(&current, &active, sizeof(current)) == 0);
+    Check(state, "the final EPT generation can be reclaimed once after retirement",
+          update.Acknowledge({identity, current.generation, 0U, true}) &&
+              update.CompleteRetirement(identity, &current) &&
+              current.state == static_cast<knhv::u32>(EptGenerationState::Retired) &&
+              current.generation == active.generation && current.observed_cpu_acks == 2U &&
+              !update.CompleteRetirement(identity, &current) && !rundown.Acquire(late) &&
+              !rundown.TryRetireFor(identity.owner_id, identity.binding_epoch + 1U, current.generation) &&
+              rundown.TryRetire(&retired) && retired == current.generation && !rundown.TryRetire(&retired));
+    current = active;
+    knhv::EptGenerationRundown recycled;
+    Check(state, "a completed EPT retirement cannot be reopened by recycling its record",
+          !update.TrackGeneration(current, recycled, identity.owner_id, identity.binding_epoch));
+}
+
+void CheckCancelledGenerationRetirement(TestState& state) {
+    auto current = MakeActive();
+    const auto active = current;
+    const knhv::EptInvalidationIdentity first{
+        81, 82, 83, 84, knhv::EptInvalidationScope::EptContext};
+    auto next = first;
+    ++next.operation_id;
+    const knhv::u32 cpu = 7U;
+    const knhv::u32 duplicates[] = {cpu, cpu};
+    knhv::EptInvalidationUpdate update;
+    knhv::EptGenerationRundown rundown;
+    knhv::EptGenerationReference reader;
+    Check(state, "invalid targets and cancelled EPT retirement leave the generation open",
+          update.TrackGeneration(current, rundown, first.owner_id, first.binding_epoch) &&
+              !update.BeginRetirement(current, first, duplicates, 2U) &&
+              update.BeginRetirement(current, first, &cpu, 1U) &&
+              update.Acknowledge({first, current.generation, cpu, true}) &&
+              update.Cancel(first, &current) && std::memcmp(&current, &active, sizeof(current)) == 0 &&
+              rundown.Acquire(reader) && rundown.Release(reader));
+
+    auto incorrect_scope = next;
+    incorrect_scope.scope = knhv::EptInvalidationScope::EptAndVpidContext;
+    Check(state, "an EPT retirement retry requires new receipts for its exact scope",
+          !update.BeginRetirement(current, first, &cpu, 1U) &&
+              update.BeginRetirement(current, next, &cpu, 1U) &&
+              !update.Acknowledge({first, current.generation, cpu, true}) &&
+              !update.Acknowledge({incorrect_scope, current.generation, cpu, true}) &&
+              !update.CompleteRetirement(next, &current) &&
+              update.Acknowledge({next, current.generation, cpu, true}) &&
+              update.CompleteRetirement(next, &current));
+}
+
 void CheckFullCapacity(TestState& state) {
     constexpr knhv::u32 expected_capacity = 4096;
     std::vector<knhv::u32> cpus(expected_capacity);
@@ -584,6 +665,8 @@ void RunEptCpuAckContract(TestState& state) {
     CheckBoundRetirement(state);
     CheckCancelledPublication(state);
     CheckCancelledUntrackedPublication(state);
+    CheckFinalGenerationRetirement(state);
+    CheckCancelledGenerationRetirement(state);
     CheckFullCapacity(state);
 }
 

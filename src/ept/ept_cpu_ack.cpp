@@ -184,7 +184,8 @@ bool EptGenerationRundown::TryRetireFor(u64 owner_id, u64 binding_epoch,
 bool EptInvalidationUpdate::TrackGeneration(
     EptGeneration& current, EptGenerationRundown& rundown,
     u64 owner_id, u64 binding_epoch) {
-    if (rundown_ != nullptr || rundown.state_ != EptGenerationRundown::State::Empty ||
+    if (operation_ == Operation::Closed || rundown_ != nullptr ||
+        rundown.state_ != EptGenerationRundown::State::Empty ||
         owner_id == 0 || binding_epoch == 0 || !IsActiveGeneration(current) ||
         (active_generation_ != nullptr && active_generation_ != &current) ||
         pending_.state == static_cast<u32>(EptGenerationState::Pending)) {
@@ -208,7 +209,21 @@ bool EptInvalidationUpdate::TrackGeneration(
 bool EptInvalidationUpdate::Begin(EptGeneration& current,
                                   const EptInvalidationIdentity& identity,
                                   const u32* logical_cpu_indices, u32 cpu_count) {
-    if (!IsInvalidationIdentityValid(identity) ||
+    return BeginOperation(current, identity, logical_cpu_indices, cpu_count,
+                          Operation::Replace);
+}
+
+bool EptInvalidationUpdate::BeginRetirement(
+    EptGeneration& current, const EptInvalidationIdentity& identity,
+    const u32* logical_cpu_indices, u32 cpu_count) {
+    return BeginOperation(current, identity, logical_cpu_indices, cpu_count,
+                          Operation::Retire);
+}
+
+bool EptInvalidationUpdate::BeginOperation(
+    EptGeneration& current, const EptInvalidationIdentity& identity,
+    const u32* logical_cpu_indices, u32 cpu_count, Operation operation) {
+    if (operation_ == Operation::Closed || !IsInvalidationIdentityValid(identity) ||
         pending_.state == static_cast<u32>(EptGenerationState::Pending)) {
         return false;
     }
@@ -227,9 +242,16 @@ bool EptInvalidationUpdate::Begin(EptGeneration& current,
         return false;
     }
     EptGeneration staged = {};
-    if (!BeginEptGeneration(&current, &staged) ||
-        !InitializeEptCpuAckSet(staged.generation, logical_cpu_indices,
-                               cpu_count, &acks_)) {
+    if (operation == Operation::Retire) {
+        if (rundown_ == nullptr || rundown_->references_ != 0 ||
+            !IsActiveGeneration(current)) return false;
+        staged = current;
+        staged.state = static_cast<u32>(EptGenerationState::Pending);
+        staged.observed_cpu_acks = 0;
+    } else if (!BeginEptGeneration(&current, &staged)) {
+        return false;
+    }
+    if (!InitializeEptCpuAckSet(staged.generation, logical_cpu_indices, cpu_count, &acks_)) {
         return false;
     }
     staged.required_cpu_acks = acks_.target_count;
@@ -237,6 +259,7 @@ bool EptInvalidationUpdate::Begin(EptGeneration& current,
     active_generation_number_ = current.generation;
     pending_ = staged;
     identity_ = identity;
+    operation_ = operation;
     if (rundown_ != nullptr) rundown_->state_ = EptGenerationRundown::State::Frozen;
     return true;
 }
@@ -268,19 +291,37 @@ bool EptInvalidationUpdate::Cancel(const EptInvalidationIdentity& identity,
 
 bool EptInvalidationUpdate::Publish(const EptInvalidationIdentity& identity,
                                     EptGeneration* current) {
-    if (!IsPendingFor(identity, current) ||
+    if (operation_ != Operation::Replace || !IsPendingFor(identity, current) ||
         !PublishEptGenerationWithCpuAcks(&pending_, &acks_)) {
         return false;
     }
     *current = pending_;
     active_generation_number_ = current->generation;
-    if (rundown_ != nullptr) {
-        // the old generation keeps its own references across later updates
-        rundown_->active_ = nullptr;
-        rundown_->state_ = EptGenerationRundown::State::Published;
-        rundown_ = nullptr;
-    }
+    ReleaseRundownForRetirement();
     return true;
+}
+
+bool EptInvalidationUpdate::CompleteRetirement(
+    const EptInvalidationIdentity& identity, EptGeneration* current) {
+    if (operation_ != Operation::Retire || !IsPendingFor(identity, current) ||
+        rundown_ == nullptr || rundown_->references_ != 0 ||
+        !IsEptCpuAckSetComplete(&acks_, pending_.generation)) {
+        return false;
+    }
+    pending_.state = static_cast<u32>(EptGenerationState::Retired);
+    pending_.observed_cpu_acks = acks_.acknowledged_count;
+    *current = pending_;
+    operation_ = Operation::Closed;
+    ReleaseRundownForRetirement();
+    return true;
+}
+
+void EptInvalidationUpdate::ReleaseRundownForRetirement() {
+    if (rundown_ == nullptr) return;
+    // the detached generation retains its own references until reclamation
+    rundown_->active_ = nullptr;
+    rundown_->state_ = EptGenerationRundown::State::Published;
+    rundown_ = nullptr;
 }
 
 }  // namespace knhv
