@@ -159,8 +159,24 @@ bool EptGenerationRundown::Acquire(EptGenerationReference& reference) {
     return true;
 }
 
+bool EptGenerationRundown::MatchesExecutionBinding(const EptExecutionBinding& binding) const {
+    return IsAdmissionOpen() && ept_pointer_ != 0 && binding.ept_pointer == ept_pointer_ &&
+           binding.generation == generation_ && binding.owner_id == owner_id_ &&
+           binding.binding_epoch == binding_epoch_;
+}
+
+bool EptGenerationRundown::AcquireForExecution(const EptExecutionBinding& binding,
+                                               EptGenerationReference& reference) {
+    if (!MatchesExecutionBinding(binding) || !Acquire(reference)) return false;
+    reference.for_execution_ = true;
+    ++execution_references_;
+    return true;
+}
+
 bool EptGenerationRundown::Release(EptGenerationReference& reference) {
-    if (reference.owner_ != this || references_ == 0) return false;
+    if (reference.owner_ != this || references_ == 0 ||
+        (reference.for_execution_ && execution_references_ == 0)) return false;
+    if (reference.for_execution_) --execution_references_;
     reference.owner_ = nullptr;
     --references_;
     return true;
@@ -169,6 +185,12 @@ bool EptGenerationRundown::Release(EptGenerationReference& reference) {
 bool EptGenerationRundown::BeginDrain() {
     if (!IsAdmissionOpen()) return false;
     state_ = State::Draining;
+    return true;
+}
+
+bool EptGenerationRundown::BeginReplacementDrain() {
+    if (ept_pointer_ == 0 || !IsAdmissionOpen()) return false;
+    state_ = State::ReplacementDraining;
     return true;
 }
 
@@ -195,7 +217,14 @@ bool EptGenerationRundown::TryRetireFor(u64 owner_id, u64 binding_epoch,
 bool EptInvalidationUpdate::TrackGeneration(
     EptGeneration& current, EptGenerationRundown& rundown,
     u64 owner_id, u64 binding_epoch) {
+    return TrackGenerationWithRoot(current, rundown, owner_id, binding_epoch, 0);
+}
+
+bool EptInvalidationUpdate::TrackGenerationWithRoot(
+    EptGeneration& current, EptGenerationRundown& rundown,
+    u64 owner_id, u64 binding_epoch, u64 ept_pointer) {
     if (operation_ == Operation::Closed || rundown_ != nullptr ||
+        (execution_root_required_ && ept_pointer == 0) ||
         rundown.state_ != EptGenerationRundown::State::Empty ||
         owner_id == 0 || binding_epoch == 0 || !IsActiveGeneration(current) ||
         (active_generation_ != nullptr && active_generation_ != &current) ||
@@ -211,10 +240,21 @@ bool EptInvalidationUpdate::TrackGeneration(
     rundown.owner_id_ = owner_id;
     rundown.binding_epoch_ = binding_epoch;
     rundown.generation_ = current.generation;
+    rundown.ept_pointer_ = ept_pointer;
     rundown.state_ = EptGenerationRundown::State::Open;
     rundown_ = &rundown;
     rundown_required_ = true;
+    execution_root_required_ = ept_pointer != 0;
     return true;
+}
+
+bool EptInvalidationUpdate::TrackExecutableGeneration(
+    EptGeneration& current, EptGenerationRundown& rundown, const EptExecutionBinding& binding) {
+    EptpConfig config{};
+    if (binding.generation != current.generation ||
+        !DecodeEptPointer(binding.ept_pointer, &config) || config.root_physical == 0) return false;
+    return TrackGenerationWithRoot(current, rundown, binding.owner_id,
+                                   binding.binding_epoch, binding.ept_pointer);
 }
 
 bool EptInvalidationUpdate::Begin(EptGeneration& current,
@@ -243,13 +283,14 @@ bool EptInvalidationUpdate::BeginOperation(
         if (rundown_ == nullptr || rundown_->active_ != &current ||
             rundown_->generation_ != current.generation ||
             rundown_->owner_id_ != identity.owner_id ||
-            rundown_->binding_epoch_ != identity.binding_epoch) {
+            rundown_->binding_epoch_ != identity.binding_epoch || rundown_->execution_references_ != 0) {
             return false;
         }
         using State = EptGenerationRundown::State;
         const bool draining_for_retirement =
             operation == Operation::Retire && rundown_->state_ == State::Draining;
-        if (rundown_->state_ != State::Open && !draining_for_retirement) return false;
+        if (rundown_->state_ != State::Open && rundown_->state_ != State::ReplacementDraining &&
+            !draining_for_retirement) return false;
     }
     if (active_generation_ != nullptr &&
         (active_generation_ != &current || !SameBinding(identity_, identity) ||
@@ -284,7 +325,14 @@ bool EptInvalidationUpdate::BeginOperation(
 }
 
 bool EptInvalidationUpdate::Acknowledge(const EptInvalidationReceipt& receipt) {
-    return pending_.state == static_cast<u32>(EptGenerationState::Pending) &&
+    return Acknowledge(receipt, 0);
+}
+
+bool EptInvalidationUpdate::Acknowledge(const EptInvalidationReceipt& receipt,
+                                       u64 invalidated_ept_pointer) {
+    const u64 expected_ept_pointer = rundown_ != nullptr ? rundown_->ept_pointer_ : 0;
+    return invalidated_ept_pointer == expected_ept_pointer &&
+           pending_.state == static_cast<u32>(EptGenerationState::Pending) &&
            receipt.succeeded && SameInvalidation(identity_, receipt.identity) &&
            AcknowledgeEptCpu(&acks_, receipt.generation, receipt.logical_cpu_index);
 }

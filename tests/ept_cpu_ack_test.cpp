@@ -726,6 +726,68 @@ void CheckFullCapacity(TestState& state) {
               knhv::IsEptCpuAckSetComplete(&acks, ~0ULL));
 }
 
+void CheckExecutionDrainBeforeReplacement(TestState& state) {
+    using namespace knhv;
+    auto current = MakeActive();
+    const EptInvalidationIdentity operation{21, 22, 23, 24, EptInvalidationScope::EptContext};
+    auto next = operation;
+    ++next.operation_id;
+    constexpr u32 cpu = 3;
+    const EptExecutionBinding binding{operation.owner_id, operation.binding_epoch,
+                                      current.generation, 0x801E};
+    auto wrong_root = binding;
+    wrong_root.ept_pointer = 0x901E;
+    auto wrong_epoch = binding;
+    ++wrong_epoch.binding_epoch;
+    auto invalid = binding;
+    invalid.ept_pointer = 0x1E;
+    EptInvalidationUpdate update;
+    EptGenerationRundown rundown;
+    EptGenerationReference running;
+    EptGenerationReference snapshot;
+    EptGenerationReference late;
+    const EptInvalidationReceipt first{operation, current.generation + 1U, cpu, true};
+    Check(state, "execution references require the registered EPTP and binding epoch",
+          !update.TrackExecutableGeneration(current, rundown, invalid) &&
+              update.TrackExecutableGeneration(current, rundown, binding) &&
+              !rundown.AcquireForExecution(wrong_root, running) &&
+              !rundown.AcquireForExecution(wrong_epoch, running) &&
+              rundown.AcquireForExecution(binding, running));
+    Check(state, "EPT replacement cannot begin invalidation while a CPU execution holds the root",
+          rundown.Acquire(snapshot) && !update.Begin(current, operation, &cpu, 1) &&
+              rundown.BeginReplacementDrain() && !rundown.AcquireForExecution(binding, late) &&
+              !rundown.Acquire(late) && !update.Begin(current, operation, &cpu, 1) &&
+              !update.Acknowledge(first, binding.ept_pointer) && rundown.Release(running));
+    Check(state, "execution invalidation receipts identify the old executable EPTP",
+          update.Begin(current, operation, &cpu, 1) &&
+              !update.Acknowledge(first) && !update.Acknowledge(first, wrong_root.ept_pointer) &&
+              update.Acknowledge(first, binding.ept_pointer));
+    Check(state, "cancelling a replacement after an explicit execution drain leaves admission closed",
+          update.Cancel(operation, &current) && !rundown.MatchesExecutionBinding(binding) &&
+              !rundown.Acquire(late) && update.Begin(current, next, &cpu, 1) &&
+              !update.Acknowledge(first, binding.ept_pointer));
+    const EptInvalidationReceipt retry{next, current.generation + 1U, cpu, true};
+    u64 retired = 0;
+    Check(state, "ordinary readers can finish after publishing an executable replacement",
+          update.Acknowledge(retry, binding.ept_pointer) && update.Publish(next, &current) &&
+              !rundown.TryRetire(&retired) &&
+              rundown.Release(snapshot) && rundown.TryRetire(&retired) && retired == binding.generation);
+
+    EptGenerationRundown successor;
+    auto next_binding = wrong_root;
+    next_binding.generation = current.generation;
+    Check(state, "an executable binding requires an EPTP for its successor generation",
+          !update.TrackGeneration(current, successor, next_binding.owner_id, next_binding.binding_epoch) &&
+              update.TrackExecutableGeneration(current, successor, next_binding));
+    ++next.operation_id;
+    const EptInvalidationReceipt terminal{next, current.generation, cpu, true};
+    Check(state, "a replacement drain can proceed directly to terminal invalidation",
+          successor.BeginReplacementDrain() && update.BeginRetirement(current, next, &cpu, 1) &&
+              !update.Acknowledge(terminal, binding.ept_pointer) &&
+              update.Acknowledge(terminal, next_binding.ept_pointer) &&
+              update.CompleteRetirement(next, &current) && successor.TryRetire(&retired));
+}
+
 }  // namespace
 
 void RunEptCpuAckContract(TestState& state) {
@@ -747,6 +809,7 @@ void RunEptCpuAckContract(TestState& state) {
     CheckLastOperationCannotReopen(state);
     CheckRetirementDrain(state);
     CheckFullCapacity(state);
+    CheckExecutionDrainBeforeReplacement(state);
 }
 
 }  // namespace knhv_tests
