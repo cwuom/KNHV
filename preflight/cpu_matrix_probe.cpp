@@ -12,7 +12,6 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -24,10 +23,9 @@
 namespace {
 
 namespace fs = std::filesystem;
-using knhv::preflight::DecodeActiveProcessorTopology;
 using knhv::preflight::kAffinityBits;
-using knhv::preflight::kGroupInfoOffset;
 using knhv::preflight::LogicalProcessor;
+using knhv::preflight::QueryActiveProcessorTopology;
 
 constexpr int kExitSuccess = 0;
 constexpr int kExitBlocked = 10;
@@ -44,12 +42,6 @@ constexpr std::uint32_t kLeaf7EbxSmep = 1U << 7;
 constexpr std::uint32_t kLeaf7EbxInvpcid = 1U << 10;
 constexpr std::uint32_t kLeaf7EbxSmap = 1U << 20;
 constexpr std::uint32_t kLeaf7EcxCetIbt = 1U << 20;
-
-struct ProcessorTopology {
-    std::vector<LogicalProcessor> processors;
-    std::uint32_t expected_count = 0;
-    DWORD error = ERROR_SUCCESS;
-};
 
 struct Options {
     fs::path output;
@@ -191,60 +183,6 @@ void PrintUsage() {
     std::cout
         << "KNHV_CpuMatrix [--out path] [--max-cpus count] [--help]\n"
         << "read-only per-processor CPUID matrix; no VMX, MSR, driver, or DMA\n";
-}
-
-DWORD TopologyQueryError() {
-    const DWORD error = GetLastError();
-    return error == ERROR_SUCCESS ? ERROR_INVALID_DATA : error;
-}
-
-ProcessorTopology EnumerateProcessors() {
-    ProcessorTopology topology;
-    const WORD group_count = GetActiveProcessorGroupCount();
-    topology.expected_count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    if (topology.expected_count == 0) {
-        topology.error = TopologyQueryError();
-        return topology;
-    }
-    if (group_count == 0) {
-        topology.error = ERROR_INVALID_DATA;
-        return topology;
-    }
-
-    DWORD bytes = 0;
-    if (GetLogicalProcessorInformationEx(RelationGroup, nullptr, &bytes)) {
-        topology.error = ERROR_INVALID_DATA;
-        return topology;
-    }
-    const DWORD size_error = TopologyQueryError();
-    if (size_error != ERROR_INSUFFICIENT_BUFFER) {
-        topology.error = size_error;
-        return topology;
-    }
-    constexpr auto max_bytes = kGroupInfoOffset +
-        (std::numeric_limits<WORD>::max)() * sizeof(PROCESSOR_GROUP_INFO);
-    if (bytes < kGroupInfoOffset || bytes > max_bytes) {
-        topology.error = ERROR_INVALID_DATA;
-        return topology;
-    }
-    const DWORD capacity = bytes;
-    std::vector<KAFFINITY> buffer(
-        (static_cast<std::size_t>(capacity) + sizeof(KAFFINITY) - 1U) / sizeof(KAFFINITY));
-    if (!GetLogicalProcessorInformationEx(RelationGroup,
-            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &bytes)) {
-        topology.error = TopologyQueryError();
-        return topology;
-    }
-    if (bytes > capacity ||
-        !DecodeActiveProcessorTopology(buffer.data(), bytes, group_count, topology.processors)) {
-        topology.error = ERROR_INVALID_DATA;
-        return topology;
-    }
-    // compare with the independent total so a partial group list cannot qualify
-    if (topology.processors.size() != topology.expected_count) {
-        topology.error = ERROR_RETRY;
-    }
-    return topology;
 }
 
 void ReadCurrentProcessor(PROCESSOR_NUMBER& processor) {
@@ -411,7 +349,7 @@ knhv::CpuMatrixSample CollectSample(const LogicalProcessor& processor) {
 Collection CollectMatrix(const Options& options) {
     Collection result;
     result.collection_limit = options.max_processors;
-    const auto topology = EnumerateProcessors();
+    const auto topology = QueryActiveProcessorTopology();
     result.expected_count = topology.expected_count;
     result.topology_error = topology.error;
     if (result.topology_error != ERROR_SUCCESS) return result;
@@ -458,7 +396,7 @@ Collection CollectMatrix(const Options& options) {
     if (result.affinity_saved && !result.affinity_restored) {
         RestoreAffinity(original, result);
     }
-    const auto confirmed = EnumerateProcessors();
+    const auto confirmed = QueryActiveProcessorTopology();
     result.topology_error = confirmed.error;
     if (result.topology_error == ERROR_SUCCESS &&
         confirmed.processors != processors) {

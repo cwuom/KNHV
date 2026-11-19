@@ -232,6 +232,22 @@ void CheckTargetWorkerHandleClose(const fs::path& root, TestState& state) {
               "g_HvTargetCpuWork[i].ThreadHandle != nullptr", "return true;"}));
 }
 
+void CheckNativeProbeCoverage(const fs::path& root, TestState& state) {
+    const auto probe = ReadText(root / "HV_PROBE_TESTER/native_vmx_probe.cpp", state);
+    Check(state, "native probe uses the same active masks as the CPU matrix",
+          Contains(probe, "../preflight/cpu_matrix_topology.h") &&
+          ContainsInOrder(probe, {"const auto topology = QueryActiveProcessorTopology();",
+              "const auto& processors = topology.processors;"}) &&
+          !Contains(probe, "GetActiveProcessorCount(group)"));
+    Check(state, "native probe confirms the original CPU coordinates before reporting success",
+          ContainsInOrder(probe, {"const auto confirmed = QueryActiveProcessorTopology();",
+              "confirmed.processors != processors", "return 2;",
+              "VERDICT: every active logical processor"}));
+    Check(state, "native probe joins unique in-range processor indices returned by the driver",
+          ContainsInOrder(probe, {"const bool sameProcessor = round == 0 || ebx == result.ebx;",
+              "result.ebx < seen.size() && !seen[result.ebx]", "seen[result.ebx] = 1;"}));
+}
+
 }  // namespace
 
 void RunLaunchRejectionContract(const fs::path& root, TestState& state) {
@@ -251,6 +267,7 @@ void RunLaunchRejectionContract(const fs::path& root, TestState& state) {
     CheckRollbackDiagnostics(root, state);
     CheckDumpReclamation(root, state);
     CheckTargetWorkerHandleClose(root, state);
+    CheckNativeProbeCoverage(root, state);
 }
 
 }  // namespace knhv_tests

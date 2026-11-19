@@ -978,11 +978,11 @@ void CheckCpuMatrixProbeContract(const fs::path& root, TestState& state) {
     Check(state, "CPU matrix verifies topology as well as per-processor CPUID",
           ContainsInOrder(probe, {"GetCurrentProcessorNumberEx", "SetThreadGroupAffinity",
               "__cpuidex", "GetThreadGroupAffinity", "knhv-cpu-matrix-1", "affinity_restored"}) &&
-          ContainsInOrder(probe, {"GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)",
-              "GetLogicalProcessorInformationEx(RelationGroup", "DecodeActiveProcessorTopology",
-              "processors.size() != topology.expected_count", "EnumerateProcessors();",
-              "EnumerateProcessors();", "confirmed.processors != processors",
-              "collection.topology_error == ERROR_SUCCESS"}));
+          ContainsInOrder(Source(root, "preflight/cpu_matrix_topology.h", state),
+              {"GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)", "GetLogicalProcessorInformationEx(RelationGroup",
+               "DecodeActiveProcessorTopology", "processors.size() != topology.expected_count"}) &&
+          ContainsInOrder(probe, {"QueryActiveProcessorTopology();", "QueryActiveProcessorTopology();",
+              "confirmed.processors != processors", "collection.topology_error == ERROR_SUCCESS"}));
     Check(state, "CPU matrix probe never performs privileged bring-up",
           Contains(probe, "read_only") &&
               Contains(probe, "privileged_controls") &&

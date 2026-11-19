@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,12 @@ struct LogicalProcessor {
         return group == other.group && number == other.number &&
                index == other.index;
     }
+};
+
+struct ProcessorTopology {
+    std::vector<LogicalProcessor> processors;
+    std::uint32_t expected_count = 0;
+    DWORD error = ERROR_SUCCESS;
 };
 
 inline bool DecodeActiveProcessorTopology(
@@ -67,6 +74,60 @@ inline bool DecodeActiveProcessorTopology(
     }
     processors = std::move(decoded);
     return true;
+}
+
+inline DWORD TopologyQueryError() {
+    const DWORD error = GetLastError();
+    return error == ERROR_SUCCESS ? ERROR_INVALID_DATA : error;
+}
+
+inline ProcessorTopology QueryActiveProcessorTopology() {
+    ProcessorTopology topology;
+    const WORD group_count = GetActiveProcessorGroupCount();
+    topology.expected_count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (topology.expected_count == 0) {
+        topology.error = TopologyQueryError();
+        return topology;
+    }
+    if (group_count == 0) {
+        topology.error = ERROR_INVALID_DATA;
+        return topology;
+    }
+
+    DWORD bytes = 0;
+    if (GetLogicalProcessorInformationEx(RelationGroup, nullptr, &bytes)) {
+        topology.error = ERROR_INVALID_DATA;
+        return topology;
+    }
+    const DWORD size_error = TopologyQueryError();
+    if (size_error != ERROR_INSUFFICIENT_BUFFER) {
+        topology.error = size_error;
+        return topology;
+    }
+    constexpr auto max_bytes = kGroupInfoOffset +
+        (std::numeric_limits<WORD>::max)() * sizeof(PROCESSOR_GROUP_INFO);
+    if (bytes < kGroupInfoOffset || bytes > max_bytes) {
+        topology.error = ERROR_INVALID_DATA;
+        return topology;
+    }
+    const DWORD capacity = bytes;
+    std::vector<KAFFINITY> buffer(
+        (static_cast<std::size_t>(capacity) + sizeof(KAFFINITY) - 1U) / sizeof(KAFFINITY));
+    if (!GetLogicalProcessorInformationEx(RelationGroup,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &bytes)) {
+        topology.error = TopologyQueryError();
+        return topology;
+    }
+    if (bytes > capacity ||
+        !DecodeActiveProcessorTopology(buffer.data(), bytes, group_count, topology.processors)) {
+        topology.error = ERROR_INVALID_DATA;
+        return topology;
+    }
+    // compare with the independent total so a partial group list cannot qualify
+    if (topology.processors.size() != topology.expected_count) {
+        topology.error = ERROR_RETRY;
+    }
+    return topology;
 }
 
 }  // namespace knhv::preflight
