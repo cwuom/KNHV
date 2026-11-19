@@ -529,11 +529,7 @@ NTSTATUS HandleReleaseLeaseV2(KnHvDeviceExtension* extension,
     }
     // method buffered reuses the system buffer for input and output
     const HvReleaseLeaseV2In request = *input;
-    if (!VersionedV2InputFits(request.version, request.size,
-                              sizeof(HvReleaseLeaseV2In), input_length) ||
-        !IsOwnerLeaseV2Valid(&request.lease) ||
-        request.lease.mode == static_cast<u32>(HvLeaseModeV2::None) ||
-        request.session.reserved != 0) {
+    if (!IsReleaseLeaseV2RequestValid(request, input_length)) {
         return SetIrpResult(irp, STATUS_INVALID_PARAMETER, 0);
     }
     KIRQL old_irql = PASSIVE_LEVEL;

@@ -18,6 +18,7 @@ HvCapabilitySnapshotV2 MakeCapabilitySnapshotV2(
     const HvCapabilitySnapshot* capabilities);
 bool IsCapabilitySnapshotV2Valid(const HvCapabilitySnapshotV2* capabilities);
 bool IsOwnerLeaseV2Valid(const HvOwnerLeaseV2* lease);
+bool IsReleaseLeaseV2RequestValid(const HvReleaseLeaseV2In& request, u32 input_size);
 bool LeaseMatchesCapabilityV2(const HvOwnerLeaseV2* lease,
                               const HvCapabilitySnapshotV2* capabilities);
 HvStatus SelectProviderV2(const HvProviderRequestV2* request,

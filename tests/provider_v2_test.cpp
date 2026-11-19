@@ -85,6 +85,37 @@ void CheckV2Shape(TestState& state) {
           !knhv::IsCapabilitySnapshotV2Valid(&unknown));
 }
 
+void CheckReleaseRequestBounds(TestState& state) {
+    knhv::HvReleaseLeaseV2In request{};
+    request.size = sizeof(request);
+    request.version = knhv::kAbiV2Version;
+    request.session = {41U, 7U, 0U};
+    request.lease = {sizeof(request.lease), knhv::kAbiV2Version, 42U, 7U,
+                     static_cast<knhv::u32>(knhv::HvLeaseModeV2::SyntheticLab),
+                     knhv::kLeaseFlagSynthetic};
+
+    Check(state, "release request accepts the current ABI envelope",
+          knhv::IsReleaseLeaseV2RequestValid(request, sizeof(request)));
+    Check(state, "release request rejects an incomplete fixed header",
+          !knhv::IsReleaseLeaseV2RequestValid(request, sizeof(request) - 1U));
+
+    constexpr knhv::u32 extension_bytes = 8U;
+    constexpr knhv::u32 extended_size = sizeof(request) + extension_bytes;
+    request.lease.size += extension_bytes;
+    Check(state, "release request keeps lease extensions within its declared size",
+          !knhv::IsReleaseLeaseV2RequestValid(request, extended_size));
+
+    request.size = extended_size;
+    Check(state, "release request accepts a complete extended lease",
+          knhv::IsReleaseLeaseV2RequestValid(request, extended_size));
+    Check(state, "release request rejects a truncated extended envelope",
+          !knhv::IsReleaseLeaseV2RequestValid(request, extended_size - 1U));
+
+    request.lease.size = sizeof(request.lease) - 1U;
+    Check(state, "release request still requires the complete lease header",
+          !knhv::IsReleaseLeaseV2RequestValid(request, extended_size));
+}
+
 void CheckProviderModes(TestState& state) {
     const knhv::HvCapabilitySnapshot boot = BootCapabilities();
     const knhv::HvCapabilitySnapshotV2 boot_v2 =
@@ -149,6 +180,11 @@ void CheckProviderFuzzEdges(TestState& state) {
     knhv::HvProviderRequestV2 request =
         Request(knhv::HvLeaseModeV2::HardwareL0);
     knhv::HvProviderResponseV2 response = {};
+    Check(state, "v2 returns a typed error response for a missing request",
+          knhv::SelectProviderV2(nullptr, &capabilities, &response) ==
+              knhv::HvStatus::InvalidParameter &&
+              response.status == knhv::HvStatus::InvalidParameter &&
+              response.size == sizeof(response) && response.request_id == 0U);
     request.version = knhv::kAbiV2Version + 1U;
     Check(state, "v2 rejects a future request version",
           knhv::SelectProviderV2(&request, &capabilities, &response) ==
@@ -179,6 +215,7 @@ void CheckProviderFuzzEdges(TestState& state) {
 
 void RunProviderV2Contract(TestState& state) {
     CheckV2Shape(state);
+    CheckReleaseRequestBounds(state);
     CheckProviderModes(state);
     CheckProviderFuzzEdges(state);
 }

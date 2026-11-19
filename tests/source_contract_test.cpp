@@ -1520,8 +1520,7 @@ void CheckAbiV2Contract(const fs::path& root, TestState& state) {
     const std::string abi = Source(root, "src/include/knhv_abi.h", state);
     const std::string ioctl =
         Source(root, "src/include/knhv_control_ioctl.h", state);
-    const std::string provider =
-        Source(root, "src/include/knhv_provider.h", state);
+    const std::string provider = Source(root, "src/include/knhv_provider.h", state);
     const std::string implementation =
         Source(root, "src/provider/provider_v2.cpp", state);
     const std::string control =
@@ -1555,9 +1554,10 @@ void CheckAbiV2Contract(const fs::path& root, TestState& state) {
                   "SyntheticSessionAdmissionStatus(", "IssueSyntheticLeaseIdentity(",
                   "session->lease = output->response.lease;", "HandleReleaseLeaseV2", "MatchesIssuedLease(",
                   "HandleQuerySession", "SyntheticSessionAdmissionStatus(", "IOCTL_KNHV_QUERY_CAPS_V2"}));
-    Check(state, "release v2 snapshots the buffered input before clearing output",
-          Contains(control, "const HvReleaseLeaseV2In request = *input;") &&
-              Contains(control, "output->request_id = request.request_id;") &&
+    Check(state, "release v2 validates the buffered input before touching the session",
+          ContainsInOrder(control, {"NTSTATUS HandleReleaseLeaseV2", "const HvReleaseLeaseV2In request = *input;",
+              "IsReleaseLeaseV2RequestValid(request, input_length)", "MatchesIssuedLease(",
+              "session->lease_active = 0;", "output->request_id = request.request_id;"}) &&
               !Contains(control, "output->request_id = input->request_id;"));
     Check(state, "nested probe exercises the v2 lease lifecycle",
           Contains(probe, "QueryCapsV2") && Contains(probe, "QueryNestedRuntime") &&

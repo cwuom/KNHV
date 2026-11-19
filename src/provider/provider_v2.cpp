@@ -1,5 +1,7 @@
 #include "knhv_provider.h"
 
+#include <stddef.h>
+
 namespace knhv {
 namespace {
 
@@ -54,20 +56,18 @@ bool IsRequestModeValid(u32 value) {
         static_cast<u32>(HvLeaseModeV2::None);
 }
 
-bool RequiredFeaturesKnown(const HvProviderRequestV2* request) {
-    return request != nullptr &&
-           (request->required_hardware_features & ~kV2HardwareFeatureMask) == 0 &&
-           (request->required_provider_features & ~kV2ProviderFeatureMask) == 0 &&
-           (request->required_policy_features & ~kKnownPolicyFeatureMask) == 0;
+bool RequiredFeaturesKnown(const HvProviderRequestV2& request) {
+    return (request.required_hardware_features & ~kV2HardwareFeatureMask) == 0 &&
+           (request.required_provider_features & ~kV2ProviderFeatureMask) == 0 &&
+           (request.required_policy_features & ~kKnownPolicyFeatureMask) == 0;
 }
 
-bool RequestV2Valid(const HvProviderRequestV2* request) {
-    return request != nullptr &&
-           IsAbiV2BufferValid(request->version, request->size,
+bool RequestV2Valid(const HvProviderRequestV2& request) {
+    return IsAbiV2BufferValid(request.version, request.size,
                               sizeof(HvProviderRequestV2)) &&
-           request->session.reserved == 0 &&
-           (request->flags & ~kKnownV2RequestFlagMask) == 0 &&
-           IsRequestModeValid(request->mode) && RequiredFeaturesKnown(request);
+           request.session.reserved == 0 &&
+           (request.flags & ~kKnownV2RequestFlagMask) == 0 &&
+           IsRequestModeValid(request.mode) && RequiredFeaturesKnown(request);
 }
 
 u64 CapabilityGeneration(const HvCapabilitySnapshot* capabilities) {
@@ -224,6 +224,15 @@ bool IsOwnerLeaseV2Valid(const HvOwnerLeaseV2* lease) {
     return true;
 }
 
+bool IsReleaseLeaseV2RequestValid(const HvReleaseLeaseV2In& request, u32 input_size) {
+    return IsAbiV2BufferValid(request.version, request.size, sizeof(request)) &&
+           request.size <= input_size &&
+           request.lease.size <= request.size - offsetof(HvReleaseLeaseV2In, lease) &&
+           IsOwnerLeaseV2Valid(&request.lease) &&
+           request.lease.mode != static_cast<u32>(HvLeaseModeV2::None) &&
+           request.session.reserved == 0;
+}
+
 bool LeaseMatchesCapabilityV2(const HvOwnerLeaseV2* lease,
                               const HvCapabilitySnapshotV2* capabilities) {
     if (!IsOwnerLeaseV2Valid(lease) ||
@@ -263,7 +272,7 @@ HvStatus SelectProviderV2(const HvProviderRequestV2* request,
     response->size = sizeof(*response);
     response->version = kAbiV2Version;
     if (request != nullptr) response->request_id = request->request_id;
-    if (!RequestV2Valid(request) ||
+    if (request == nullptr || !RequestV2Valid(*request) ||
         !IsCapabilitySnapshotV2Valid(capabilities)) {
         response->status = HvStatus::InvalidParameter;
         return response->status;
