@@ -555,6 +555,7 @@ bool IsGdtSelectorUsable(u64 gdt_base, u16 gdt_limit, u16 selector,
                          bool require_writable_data);
 bool IsGuestTrSelectorUsable(u64 gdt_base, u16 gdt_limit, u16 selector);
 bool VmxOk(u64 rflags);
+void CheckNativeVmcs02OnOwnerCpu(VcpuContext& vcpu, u32 cpu);
 bool IsVmEntryFailureQualificationDefined(u32 raw_reason);
 void SetVmcsSetupPhase(VcpuContext* vcpu, VmcsSetupPhase phase);
 long ReadVmcsFailureCommitState(const VcpuContext* vcpu);

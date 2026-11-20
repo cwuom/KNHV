@@ -181,6 +181,7 @@ set(SOURCES
         src/vmx/vmx_exit.cpp
         src/vmx/vmx_vmcs.cpp
         src/vmx/vmx_launch.cpp
+        src/vmx/native_vmcs_switch.cpp
         src/vmx/vmx_stop.cpp
         src/vmx/vmx_capability_model.cpp
         src/vmx/vmx_probe_preflight.cpp
@@ -472,6 +473,7 @@ if(KNHV_BUILD_TESTS)
             tests/synthetic_guest_backing_test.cpp
             tests/vmx_arch_semantics_test.cpp
             tests/native_selector_snapshot_test.cpp
+            tests/native_vmcs_switch_test.cpp
             tests/native_restore_test.cpp
             tests/launch_rejection_test.cpp
             tests/nested_admission_test.cpp

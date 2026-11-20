@@ -914,6 +914,7 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             return 0;
         }
 
+        CheckNativeVmcs02OnOwnerCpu(*vcpu, id);
         InterlockedExchange(&vcpu->LaunchCheckStage, LaunchCheckXss);
         // first entry inherits the Windows XSS value checked for both snapshots
         if (g_XsavesEnabled) {

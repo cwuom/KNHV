@@ -699,6 +699,13 @@ struct VcpuContext {
     knhv::NativeSelectorSnapshot NativeSelectorSnapshot;
     u32 NativeDataCacheRejectMask;
     knhv::NativeRestoreImage NativeRestoreState;
+
+    // this region belongs to one logical CPU for the entire native launch
+    void* NativeVmcs02Virt;
+    u64 NativeVmcs02Phys;
+    volatile long NativeVmcs02Verified;
+    u32 NativeVmcs02Failure;
+    u32 NativeVmcs02RecoveryFailure;
 };
 
 static_assert((offsetof(VcpuContext, NativeSelectorSnapshotValid) % alignof(long)) == 0,

@@ -50,10 +50,12 @@ compatibility.
 快照检查、精确 Q48 TSC 算术和唯一 CPU ACK 集合。基础模块的
 host-only 测试不证明真实嵌套执行或第三方驱动兼容。
 
-Native 入口仍保留 management-only 门禁。物理 VMCS02、EPT02 缓存与
-失效、完整状态传输和时钟事件接入尚未完成；尚无 HyperDbg 共存、
-性能损失不超过 10% 或商用放行证据。本地执行范围及日志记录在
-`.report/nested/11-execution-progress.md`，按仓库惯例不纳入 Git。
+原生驱动在每颗处理器上检查专用 VMCS02 的选取、字段读回、清理和 VMCS01 恢复。
+`KNHV_NativeVmxProbe.exe --status` 可逐核查询 KNHV 身份与这项硬件检查的结果。
+L1 发起的入口仍处于 management-only 模式。物理 L2 执行与退出反射、原版
+HyperDbg 共存及不超过 10% 的实机性能目标仍待验收。原生 VHD 的测试配置由
+KNHV 担任 L0，启动时如另一个 HV 已运行，驱动会拒绝接管。历史记录位于
+`.report/nested/11-execution-progress.md`。
 
 ## Repository layout
 
@@ -225,11 +227,31 @@ self-test is available as:
 
 ```powershell
 .\build\vscode\Release\bin\KNHV_NativeVmxProbe.exe
+.\build\vscode\Release\bin\KNHV_NativeVmxProbe.exe --status
 ```
 
 The native probe must not be used as a nested or coexistence test. It checks
 only the existing KNHV VM-exit path and is intentionally separate from the
 synthetic nested-model probe.
+
+`--status` pins the caller to each active logical processor and reports KNHV
+discovery and local VMCS02 verification coverage, then restores its saved
+thread group affinity.
+It follows the [TLFS discovery convention](https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/tlfs/feature-discovery):
+CPUID.1:ECX[31] marks presence, leaf `0x40000000` reports vendor
+`KNHVKNHVKNHV` and maximum leaf `0x40000002`, and leaf `0x40000001`:EAX
+identifies the independent `KN#1` interface, not Microsoft's `Hv#1` interface.
+Status leaf `0x40000002` returns version 1 in EAX, the logical processor index
+in EBX, and a local VMCS02 selection/restoration verification bit in ECX[0];
+all remaining status bits and EDX are zero. This bit does not certify L2 entry.
+The current native guest clears CPUID.1:ECX[5] (VMX), since hardware nested
+VMX entry is unavailable; physical capability sampling still occurs before
+VMXON. Status discovery does not require that guest VMX bit.
+The query stops on another hypervisor before reading KNHV-specific status and
+always reports `hardware_l2=not-ready`. Exit code 0 means every active CPU
+answered the KNHV interface, 1 means incomplete KNHV coverage, and 2 means
+collection or affinity failed. Running without arguments retains the existing
+private-leaf VM-exit smoke test and its output format.
 
 The benchmark executables are host-only diagnostic tools. They use the common
 `knhv-bench-1` JSON schema; a `.csv` output contains sample columns only. The

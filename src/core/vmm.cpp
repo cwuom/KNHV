@@ -51,7 +51,7 @@ extern "C" NTSTATUS StartHypervisor() {
     KNHV_PASSIVE_PRINT("[KNHV] StartHypervisor: profile=0x%X CET_VMCS=%u XSAVES=%u\n",
              g_VmxCapabilityProfile, g_CetVmcsEnabled ? 1U : 0U,
              g_XsavesEnabled ? 1U : 0U);
-    KNHV_PASSIVE_PRINT("[KNHV] late-launch baseline: cpuid=native "
+    KNHV_PASSIVE_PRINT("[KNHV] late-launch baseline: cpuid=knhv-discovery "
                      "msr_bitmap=xss-guard cr0_mask=zero cr4_mask=zero "
                      "save_guest_efer_pat=1\n");
 
@@ -178,6 +178,7 @@ extern "C" NTSTATUS StartHypervisor() {
     for (u32 i = 0; i < g_ProcessorCount; i++) {
         g_VcpuData[i].VmxOnVirt     = AllocContiguous(PAGE_SIZE, &g_VcpuData[i].VmxOnPhys);
         g_VcpuData[i].VmcsVirt      = AllocContiguous(PAGE_SIZE, &g_VcpuData[i].VmcsPhys);
+        g_VcpuData[i].NativeVmcs02Virt = AllocContiguous(PAGE_SIZE, &g_VcpuData[i].NativeVmcs02Phys);
         g_VcpuData[i].MsrBitmapVirt = AllocContiguous(PAGE_SIZE, &g_VcpuData[i].MsrBitmapPhys);
         if (g_VcpuData[i].MsrBitmapVirt) RtlZeroMemory(g_VcpuData[i].MsrBitmapVirt, PAGE_SIZE);
 
@@ -902,12 +903,20 @@ extern "C" NTSTATUS StartHypervisor() {
             &g_VmxGuestOptionalProfileCandidate, 0, 0));
 
     u32 ok = 0;
+    u32 vmcs02Verified = 0;
 
     for (u32 i = 0; i < g_ProcessorCount; i++) {
         const long state = InterlockedCompareExchange(
             &g_VcpuData[i].State, 0, 0);
         if (state == VcpuLaunched) {
             ok++;
+            if (InterlockedCompareExchange(&g_VcpuData[i].NativeVmcs02Verified, 0, 0) == 1) {
+                ++vmcs02Verified;
+            } else {
+                KNHV_PASSIVE_PRINT("[KNHV] CPU %u VMCS02 selection unavailable: step=0x%X recovery=0x%X\n",
+                                   i, g_VcpuData[i].NativeVmcs02Failure,
+                                   g_VcpuData[i].NativeVmcs02RecoveryFailure);
+            }
         }
         if (LaunchResultNeedsDetail(i, g_VcpuData[i])) {
             PrintLaunchResult(i, g_VcpuData[i]);
@@ -924,6 +933,9 @@ extern "C" NTSTATUS StartHypervisor() {
     }
 
     if (!IsStartupProcessorCountStable()) return rejectTopologyChange();
+
+    KNHV_PASSIVE_PRINT("[KNHV] native VMCS02 selection and VMCS01 restore: %u/%u\n",
+                       vmcs02Verified, expected);
 
     // The synchronized launch completed on every logical processor.
     // Publish the reduced profile only after that point, so guest CPUID never
@@ -1095,6 +1107,9 @@ void StopHypervisorInternal(bool startRollback) {
         }
         if (vcpu.VmcsVirt) {
             MmFreeContiguousMemory(vcpu.VmcsVirt);
+        }
+        if (vcpu.NativeVmcs02Virt) {
+            MmFreeContiguousMemory(vcpu.NativeVmcs02Virt);
         }
         if (vcpu.MsrBitmapVirt) {
             MmFreeContiguousMemory(vcpu.MsrBitmapVirt);

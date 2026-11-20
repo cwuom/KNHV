@@ -3,6 +3,7 @@
 #include "vmm_internal.h"
 #include "knhv_nested.h"
 #include "knhv_vmx_arch.h"
+#include "knhv_hypervisor_cpuid.h"
 
 extern "C" PDRIVER_OBJECT g_HvDriverObject;
 // ensure controls respect the msr fixed bits
@@ -1255,20 +1256,26 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
                 Ctx->Rdx = kFirstExitProbeEdx;
             }
             else {
-                // Late launch must not renegotiate CPU capabilities after
-                // Windows has already initialized CET, XSTATE and PT. Run
-                // the requested leaf natively so virtualized processors and
-                // the temporarily native coordinator expose one coherent view.
-                int regs[4] = {};
-                __cpuidex(regs, static_cast<int>(leaf),
-                          static_cast<int>(subleaf));
+                // late launch preserves initialized CET, XSTATE and PT capabilities
+                // discovery is published only by CPUs served by this VM-exit path
+                knhv::CpuidResult response{};
+                if (leaf < knhv::kKnhvHypervisorVendorLeaf || leaf > 0x400000FFU) {
+                    int regs[4] = {};
+                    __cpuidex(regs, static_cast<int>(leaf), static_cast<int>(subleaf));
+                    response = {static_cast<u32>(regs[0]), static_cast<u32>(regs[1]),
+                                static_cast<u32>(regs[2]), static_cast<u32>(regs[3])};
+                }
+                const bool vmcs02Verified = leaf == knhv::kKnhvHypervisorStatusLeaf && subleaf == 0 &&
+                    InterlockedCompareExchange(&vcpu->NativeVmcs02Verified, 0, 0) == 1;
+                (void)knhv::ApplyKnhvHypervisorCpuid(leaf, subleaf, cpuId,
+                                                   vmcs02Verified, response);
 
                 // CPUID writes 32-bit outputs and zero-extends them in
                 // 64-bit mode. Avoid sign extension from int.
-                Ctx->Rax = static_cast<u32>(regs[0]);
-                Ctx->Rbx = static_cast<u32>(regs[1]);
-                Ctx->Rcx = static_cast<u32>(regs[2]);
-                Ctx->Rdx = static_cast<u32>(regs[3]);
+                Ctx->Rax = response.eax;
+                Ctx->Rbx = response.ebx;
+                Ctx->Rcx = response.ecx;
+                Ctx->Rdx = response.edx;
             }
             break;
         }

@@ -1,6 +1,7 @@
 #include "test_support.h"
 
 #include "knhv_cpu_policy.h"
+#include "knhv_hypervisor_cpuid.h"
 
 namespace knhv_tests {
 namespace {
@@ -156,11 +157,124 @@ void CheckMsrPolicy(TestState& state) {
           !knhv::IsMsrPolicyValid(&policy));
 }
 
+struct DiscoveryFixture {
+    knhv::CpuidResult features{0, 0, 0x80000000U, 0};
+    knhv::CpuidResult vendor{0x40000002U, 0x56484E4BU, 0x56484E4BU, 0x56484E4BU};
+    knhv::CpuidResult interface_id{0x31234E4BU, 0, 0, 0};
+    knhv::CpuidResult status{1, 24, 1, 0};
+    knhv::u32 reads = 0;
+    knhv::u32 fail_leaf = 0;
+
+    static bool Read(void* context, knhv::u32 leaf, knhv::u32 subleaf,
+                     knhv::CpuidResult& result) {
+        auto& fixture = *static_cast<DiscoveryFixture*>(context);
+        ++fixture.reads;
+        if (subleaf != 0 || leaf == fixture.fail_leaf) return false;
+        switch (leaf) {
+        case 1: result = fixture.features; return true;
+        case 0x40000000U: result = fixture.vendor; return true;
+        case 0x40000001U: result = fixture.interface_id; return true;
+        case 0x40000002U: result = fixture.status; return true;
+        default: return false;
+        }
+    }
+
+    knhv::KnhvHypervisorStatus Query(knhv::u32 cpu = 24) {
+        return knhv::QueryKnhvHypervisorStatus(Read, this, cpu);
+    }
+};
+
+void CheckNativeCpuidDiscovery(TestState& state) {
+    using namespace knhv;
+    CpuidResult registers{1, 2, 0x23U, 4};
+    Check(state, "physical VMX support does not advertise unavailable hardware nesting to L1",
+          ApplyKnhvHypervisorCpuid(1, 0, 24, false, registers) &&
+              registers.eax == 1 && registers.ebx == 2 &&
+              registers.ecx == 0x80000003U && registers.edx == 4);
+    Check(state, "native discovery identifies KNHV without claiming the Microsoft interface",
+          ApplyKnhvHypervisorCpuid(0x40000000U, 0, 24, false, registers) &&
+              registers.eax == 0x40000002U && registers.ebx == 0x56484E4BU &&
+              registers.ecx == 0x56484E4BU && registers.edx == 0x56484E4BU &&
+              ApplyKnhvHypervisorCpuid(0x40000001U, 0, 24, false, registers) &&
+              registers.eax == 0x31234E4BU && registers.ebx == 0 &&
+              registers.ecx == 0 && registers.edx == 0);
+    Check(state, "a CPU without VMCS02 verification advertises no optional capabilities",
+          ApplyKnhvHypervisorCpuid(0x40000002U, 0, 24, false, registers) &&
+              registers.eax == 1 && registers.ebx == 24 &&
+              registers.ecx == 0 && registers.edx == 0);
+    Check(state, "VMCS02 verification is local to the queried CPU and claims only that step",
+          ApplyKnhvHypervisorCpuid(0x40000002U, 0, 25, true, registers) &&
+              registers.eax == 1 && registers.ebx == 25 &&
+              registers.ecx == 1 && registers.edx == 0);
+    Check(state, "undefined KNHV leaves and subleaves do not leak native alias results",
+          ApplyKnhvHypervisorCpuid(0x40000003U, 0, 24, true, registers) &&
+              registers.eax == 0 && registers.ebx == 0 && registers.ecx == 0 && registers.edx == 0 &&
+              ApplyKnhvHypervisorCpuid(0x40000002U, 1, 24, true, registers) &&
+              registers.eax == 0 && registers.ebx == 0 && registers.ecx == 0 && registers.edx == 0);
+    registers = {1, 2, 3, 4};
+    Check(state, "ordinary CPU leaves are preserved by native discovery",
+          !ApplyKnhvHypervisorCpuid(7, 0, 24, true, registers) &&
+              registers.eax == 1 && registers.ebx == 2 && registers.ecx == 3 && registers.edx == 4);
+
+    DiscoveryFixture fixture;
+    const auto ready = fixture.Query();
+    Check(state, "status discovers this CPU through presence vendor interface and version",
+          ready.state == KnhvDiscoveryState::Present && ready.status.ebx == 24 &&
+              ready.status.ecx == 1 && fixture.reads == 4);
+    fixture = {};
+    fixture.status.ecx = 0;
+    Check(state, "KNHV remains discoverable without guest VMX or VMCS02 verification",
+          fixture.Query().state == KnhvDiscoveryState::Present && fixture.reads == 4);
+    fixture = {};
+    fixture.features.ecx = 0;
+    Check(state, "an absent hypervisor stops discovery before querying hypervisor leaves",
+          fixture.Query().state == KnhvDiscoveryState::Absent && fixture.reads == 1);
+    fixture = {};
+    fixture.vendor = {0x4000000AU, 0x7263694DU, 0x666F736FU, 0x76482074U};
+    Check(state, "another hypervisor is reported without querying its interface or KNHV status",
+          fixture.Query().state == KnhvDiscoveryState::OtherHypervisor && fixture.reads == 2);
+    fixture = {};
+    fixture.interface_id.eax = 0x31237648U;
+    Check(state, "a KNHV vendor string cannot substitute for the KNHV interface signature",
+          fixture.Query().state == KnhvDiscoveryState::UnsupportedInterface && fixture.reads == 3);
+    fixture = {};
+    fixture.vendor.eax = 0x40000001U;
+    Check(state, "a missing status leaf is rejected without querying beyond the advertised range",
+          fixture.Query().state == KnhvDiscoveryState::UnsupportedInterface && fixture.reads == 3);
+    fixture = {};
+    fixture.status.ebx = 25;
+    Check(state, "a different CPU status cannot establish coverage for the requested CPU",
+          fixture.Query().state == KnhvDiscoveryState::InvalidStatus);
+    fixture = {};
+    fixture.status.ecx = 2;
+    Check(state, "unknown capability bits cannot become a hardware L2 readiness claim",
+          fixture.Query().state == KnhvDiscoveryState::InvalidStatus);
+    fixture = {};
+    fixture.status.eax = 2;
+    Check(state, "a future status layout is not decoded as the current interface",
+          fixture.Query().state == KnhvDiscoveryState::InvalidStatus);
+    fixture = {};
+    fixture.status.edx = 1;
+    Check(state, "reserved status fields must be zero",
+          fixture.Query().state == KnhvDiscoveryState::InvalidStatus);
+    bool read_failures_rejected = true;
+    for (const u32 leaf : {1U, 0x40000000U, 0x40000001U, 0x40000002U}) {
+        fixture = {};
+        fixture.fail_leaf = leaf;
+        read_failures_rejected = read_failures_rejected &&
+            fixture.Query().state == KnhvDiscoveryState::ReadFailed;
+    }
+    Check(state, "a failed CPUID sample never establishes discovery",
+          read_failures_rejected &&
+              QueryKnhvHypervisorStatus(nullptr, nullptr, 24).state == KnhvDiscoveryState::ReadFailed);
+}
+
 }  // namespace
 
 void RunCpuPolicyModelContract(TestState& state) {
     CheckCpuidPolicy(state);
     CheckMsrPolicy(state);
+    CheckNativeCpuidDiscovery(state);
 }
 
 }  // namespace knhv_tests

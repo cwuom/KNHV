@@ -51,6 +51,7 @@ void RunGuestMemoryWalkContract(TestState& state);
 void RunSyntheticGuestBackingContract(TestState& state);
 void RunVmxArchSemanticsContract(TestState& state);
 void RunNativeSelectorSnapshotContract(TestState& state);
+void RunNativeVmcsSwitchContract(TestState& state);
 void RunNativeRestoreContract(TestState& state);
 void RunLaunchRejectionContract(const fs::path& root, TestState& state);
 void RunProviderV2Contract(TestState& state);
