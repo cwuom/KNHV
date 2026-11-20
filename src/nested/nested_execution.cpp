@@ -401,7 +401,7 @@ NestedExecutionStatus NestedExecutionTracker::RecordExit(
     const auto status = RecordNestedExecutionExit(&next, context_.generation,
         packet.basic_reason, sequence, packet.qualification);
     if (status != NestedExecutionStatus::Success) return status;
-    if (!ReleaseVpidUse()) return NestedExecutionStatus::StateConflict;
+    if (!ReleaseExecutionUse()) return NestedExecutionStatus::StateConflict;
     context_ = next;
     pending_packet_ = packet;
     pending_packet_.size = sizeof(pending_packet_);

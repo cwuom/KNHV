@@ -170,6 +170,7 @@ private:
     friend class VpidRetirement;
     friend class NestedExecutionTracker;
     bool MatchesActiveLease(const VpidLease& lease) const;
+    bool CanRelease(const VpidCpuReference& reference) const;
 
     const VpidLease* lease_ = nullptr;
     VpidLease binding_ = {};

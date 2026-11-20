@@ -1,5 +1,6 @@
 #pragma once
 
+#include "knhv_ept_cpu_ack.h"
 #include "knhv_interrupt.h"
 #include "knhv_nested_exit.h"
 #include "knhv_time.h"
@@ -105,7 +106,7 @@ struct NestedVpidExecutionInputs {
     u64 vcpu_id;
 };
 
-// own one prepared lifetime and serialize transitions with the VPID residency owner
+// serialize transitions with both the EPT update and the VPID residency owner
 // keep each entry reference alive until callbacks for that entry have drained
 class NestedExecutionTracker {
 public:
@@ -119,11 +120,16 @@ public:
     // the VMCS12 identity for this path is the current VMCS12 region GPA
     bool InitializeForSyntheticReflection(const NestedExecutionContext& prepared,
                                           u64 l0_generation, NestedVcpu& vcpu);
-    // prepare and bind together, then keep the lease and residency alive through exit
+    // keep the lease, residency, and any EPT rundown alive for the prepared lifetime
     NestedExecutionStatus PrepareVpid(const NestedVpidExecutionInputs& inputs,
                                        const VpidLease& lease, VpidResidency& residency);
+    NestedExecutionStatus PrepareVpid(const NestedVpidExecutionInputs& inputs,
+                                       const VpidLease& lease, VpidResidency& residency,
+                                       EptGenerationRundown& rundown, const EptExecutionBinding& root);
     NestedExecutionStatus Begin();
     NestedExecutionStatus BeginOnCpu(u32 logical_cpu_index, VpidCpuReference& reference);
+    NestedExecutionStatus BeginOnCpu(u32 logical_cpu_index, VpidCpuReference& reference,
+                                      EptGenerationReference& ept_reference);
     NestedExecutionStatus Record(const NestedExitPacketV2& packet,
                                   const ExitPolicy& policy, u64 sequence);
     NestedExecutionStatus RecordOnCpu(const NestedExitPacketV2& packet, const ExitPolicy& policy,
@@ -132,6 +138,9 @@ public:
     NestedExecutionStatus Resume(u64 sequence);
     NestedExecutionStatus ResumeOnCpu(u64 sequence, u32 logical_cpu_index,
                                        VpidCpuReference& reference);
+    NestedExecutionStatus ResumeOnCpu(u64 sequence, u32 logical_cpu_index,
+                                       VpidCpuReference& reference,
+                                       EptGenerationReference& ept_reference);
     // call after independent confirmation that the owning CPU has stopped this use
     NestedExecutionStatus ConfirmVpidQuiescent(u32 logical_cpu_index, VpidCpuReference& reference);
     // acknowledge a committed L1 reflection and retire the prepared lifetime
@@ -152,10 +161,20 @@ private:
                             u64 vcpu_id, u32 physical_bits, u32 linear_bits);
     NestedExecutionStatus RecordExit(const NestedExitPacketV2& packet,
                                      const ExitPolicy& policy, u64 sequence);
-    NestedExecutionStatus AcquireVpidUse(const NestedExecutionContext& next,
-                                          u32 logical_cpu_index, VpidCpuReference& reference);
+    NestedExecutionStatus PrepareVpidWithRoot(const NestedVpidExecutionInputs& inputs,
+                                               const VpidLease& lease, VpidResidency& residency,
+                                               EptGenerationRundown* rundown,
+                                               const EptExecutionBinding* root);
+    NestedExecutionStatus BeginOnCpu(u32 logical_cpu_index, VpidCpuReference& reference,
+                                      EptGenerationReference* ept_reference);
+    NestedExecutionStatus ResumeOnCpu(u64 sequence, u32 logical_cpu_index,
+                                       VpidCpuReference& reference,
+                                       EptGenerationReference* ept_reference);
+    NestedExecutionStatus AcquireExecutionUse(const NestedExecutionContext& next,
+                                               u32 logical_cpu_index, VpidCpuReference& reference,
+                                               EptGenerationReference* ept_reference);
     bool MatchesVpidUse(u32 logical_cpu_index, const VpidCpuReference& reference) const;
-    bool ReleaseVpidUse();
+    bool ReleaseExecutionUse();
     NestedExecutionStatus ConsumePendingExit(u64 sequence, ExitAction action);
     NestedExecutionStatus StagePendingExit(u64 sequence, ExitAction action,
                                            NestedExecutionContext& next) const;
@@ -170,6 +189,9 @@ private:
     const VpidLease* vpid_lease_ = nullptr;
     VpidResidency* vpid_residency_ = nullptr;
     VpidCpuReference* vpid_reference_ = nullptr;
+    EptGenerationRundown* ept_rundown_ = nullptr;
+    EptExecutionBinding ept_binding_ = {};
+    EptGenerationReference* ept_reference_ = nullptr;
     u32 vpid_cpu_index_ = 0;
     u64 l0_generation_ = 0;
     u64 vcpu_id_ = 0;

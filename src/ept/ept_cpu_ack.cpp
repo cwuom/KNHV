@@ -173,9 +173,13 @@ bool EptGenerationRundown::AcquireForExecution(const EptExecutionBinding& bindin
     return true;
 }
 
+bool EptGenerationRundown::CanRelease(const EptGenerationReference& reference) const {
+    return reference.owner_ == this && references_ != 0 &&
+           (!reference.for_execution_ || execution_references_ != 0);
+}
+
 bool EptGenerationRundown::Release(EptGenerationReference& reference) {
-    if (reference.owner_ != this || references_ == 0 ||
-        (reference.for_execution_ && execution_references_ == 0)) return false;
+    if (!CanRelease(reference)) return false;
     if (reference.for_execution_) --execution_references_;
     reference.owner_ = nullptr;
     --references_;

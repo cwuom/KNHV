@@ -332,8 +332,12 @@ bool VpidResidency::Acquire(const VpidLease& lease, u32 logical_cpu_index,
     return true;
 }
 
+bool VpidResidency::CanRelease(const VpidCpuReference& reference) const {
+    return reference.owner_ == this && (active_cpu_mask_ & reference.cpu_bit_) != 0;
+}
+
 bool VpidResidency::Release(VpidCpuReference& reference) {
-    if (reference.owner_ != this || (active_cpu_mask_ & reference.cpu_bit_) == 0) return false;
+    if (!CanRelease(reference)) return false;
     active_cpu_mask_ &= ~reference.cpu_bit_;
     reference.owner_ = nullptr;
     return true;
