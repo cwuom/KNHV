@@ -1313,8 +1313,9 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
                 }
                 const bool vmcs02Verified = leaf == knhv::kKnhvHypervisorStatusLeaf && subleaf == 0 &&
                     InterlockedCompareExchange(&vcpu->NativeVmcs02Verified, 0, 0) == 1;
+                const u64 engineGeneration = NativeNestedHardwareGeneration(*vcpu, Ctx);
                 (void)knhv::ApplyKnhvHypervisorCpuid(leaf, subleaf, cpuId,
-                                                   vmcs02Verified, response);
+                    vmcs02Verified, response, engineGeneration != 0, engineGeneration);
 
                 // CPUID writes 32-bit outputs and zero-extends them in
                 // 64-bit mode. Avoid sign extension from int.
@@ -1551,6 +1552,7 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
     if (!Ctx->HaltVm && !Ctx->AbortVm) {
         RunNativeHostMemoryAfterFirstExit(*vcpu, cpuId, rawExitReason);
         RunNativeL2ProbeAfterFirstExit(*vcpu, cpuId, rawExitReason);
+        PrepareNativeNestedHardwareAfterFirstExit(*vcpu, *Ctx);
     }
     CompleteFirstExitProbe(vcpu, cpuId);
     if (!Ctx->HaltVm && !Ctx->AbortVm) {

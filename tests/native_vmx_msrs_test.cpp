@@ -210,9 +210,11 @@ void CheckBindings(const fs::path& root, TestState& state) {
         ContainsInOrder(launch, {"CaptureNestedCapabilitySample(vcpu)", "ResetNativeNestedVcpu(vcpu)",
             "if (!HasNativeVmxMsrData(*vcpu))", "InitializeNativeNestedVcpu(vcpu)"}) &&
         Contains(exit, "ConfigureNativeVmxMsrBitmap(*vcpu)"));
-    Check(state, "native readonly capability queries and model controls share one sampled bank with no runtime physical fallback",
-        Contains(bridge, "BuildCapabilities(vcpu->NativeEntry->vmx_msrs.capabilities") &&
-        Contains(handler, "knhv::QueryNativeVmxMsr(&vcpu->NativeEntry->vmx_msrs") &&
+    Check(state, "native readonly capability queries and model controls share the projected sampled bank with no runtime physical fallback",
+        Contains(bridge, "knhv_native::NativeVirtualVmxMsrData(*vcpu)") &&
+        Contains(bridge, "BuildCapabilities(virtual_msrs->capabilities") &&
+        Contains(handler, "knhv::QueryNativeVmxMsr(knhv_native::NativeVirtualVmxMsrData(*vcpu)") &&
+        Contains(handler, "vcpu.NativeEntry->virtual_vmx_msrs") &&
         Contains(handler, "vcpu.NestedCapabilitySample.generation") && !Contains(handler, "__readmsr(") &&
         !Contains(handler, "__writemsr(") && !Contains(handler, "HostWindow"));
     Check(state, "native successful capability results publish after verified instruction completion and bypass generic RIP advance",
@@ -222,7 +224,7 @@ void CheckBindings(const fs::path& root, TestState& state) {
         ContainsInOrder(exit, {"HandleNativeVmxMsr(vcpu, Ctx, static_cast<u32>(ExitLen), true)", "AdvanceRip = false;"}) &&
         Contains(completion, "input.update_vmx_status = update_vmx_status"));
     Check(state, "native L0-only capability queries retain their original ticket and recheck bank ownership at continuation boundaries",
-        Contains(nested, "&entry.vmx_msrs, vcpu.NestedCapabilitySample.generation") &&
+        Contains(nested, "knhv_native::NativeVirtualVmxMsrData(vcpu), vcpu.NestedCapabilitySample.generation") &&
         Contains(nested, "HasNativeVmxMsrData(vcpu) && ReflectionOps::ReadCurrent(frame)") &&
         Contains(handler, "HasNativeVmxMsrData(vcpu) && knhv_native::ReadNativeRoot01Current(vcpu, frame)"));
 }

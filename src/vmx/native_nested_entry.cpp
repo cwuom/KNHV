@@ -97,6 +97,7 @@ knhv::NativeVmcs02Status CheckCandidateState(VcpuContext& vcpu, const knhv::Nest
     knhv::NativeMsrExitArea exits{};
     knhv::NativeVmcs02Input input{&vcpu.NestedCapabilitySample, const_cast<knhv::NestedVmcs12*>(&candidate),
         ReadVmcs12Image, entry.merged_msr_bitmap_frame, bits, host.vmx_misc, host.vmx_misc_known};
+    input.virtual_vmx_msrs = &entry.virtual_vmx_msrs;
     u64 entry_count = 0, store_count = 0, load_count = 0;
     if (!ReadVmcs12Image(const_cast<knhv::NestedVmcs12*>(&candidate), knhv::kVmcsFieldVmentryMsrLoadCount, entry_count) ||
         !ReadVmcs12Image(const_cast<knhv::NestedVmcs12*>(&candidate), knhv::kVmcsFieldExitMsrStoreCount, store_count) ||
@@ -165,7 +166,7 @@ bool ReadyToStage(const VcpuContext& vcpu, const EntryState& entry) {
         vcpu.NestedProbeAddressSample.generation == vcpu.NestedCapabilitySample.generation &&
         control != nullptr && control->phase == knhv::NativeVmEntryPhase::Root01 &&
         knhv::IsNativeVmEntryControlValid(*control, reinterpret_cast<u64>(&vcpu), vcpu.VmcsPhys) &&
-        knhv::ValidatePreparedNestedEntry(entry.coordinator, entry.ticket);
+        HasNativeNestedHardwareGrant(vcpu) && knhv::ValidatePreparedNestedEntry(entry.coordinator, entry.ticket);
 }
 
 knhv::NativeVmcs02Status StageOwnedVmcs02(VcpuContext& vcpu, GuestContext& context, u32 length) {
@@ -219,6 +220,24 @@ knhv::NativeVmcs02Status StageOwnedVmcs02(VcpuContext& vcpu, GuestContext& conte
 
 }  // namespace
 
+bool CheckNativeNestedRootProfile(VcpuContext& vcpu) {
+    if (vcpu.NativeEntry == nullptr || !HasNativeVmxMsrData(vcpu)) return false;
+    auto& entry = *vcpu.NativeEntry;
+    const auto& host = entry.host_capabilities;
+    if (!host.ready || !host.vmx_misc_known || host.generation != vcpu.NestedCapabilitySample.generation ||
+        host.logical_index != vcpu.NestedCapabilitySample.logical_index) return false;
+    PhysicalVmcsAccess hardware;
+    u64 current = 0, bitmap = 0;
+    if (!ReadNativeRoot01Current(vcpu, current) || !CaptureSource(hardware, entry) ||
+        !entry.source01.Get(knhv::kVmcsFieldMsrBitmap, bitmap) || bitmap != vcpu.MsrBitmapPhys) return false;
+    const knhv::NativeVmcs02Input input{&vcpu.NestedCapabilitySample, nullptr, nullptr,
+        entry.merged_msr_bitmap_frame, host.capabilities.physical_bits, host.vmx_misc, host.vmx_misc_known};
+    const bool supported = knhv::BuildNativeNestedRootPlan(entry.source01, input, entry.plan02) ==
+        knhv::NativeVmcs02Status::Success;
+    entry.plan02 = {};
+    return supported && ReadNativeRoot01Current(vcpu, current);
+}
+
 knhv::nested_internal::NativeEntryDecision ValidateNativeEntryCandidate(void* context,
     const knhv::NestedVcpu& model, const knhv::NestedVmcs12& candidate) {
     using Decision = knhv::nested_internal::NativeEntryDecision;
@@ -231,6 +250,10 @@ knhv::nested_internal::NativeEntryDecision ValidateNativeEntryCandidate(void* co
     if (vcpu.NativeEntry == nullptr || vcpu.NestedState != &model ||
         knhv::nested_internal::CurrentVmcs(&model) != &candidate) return Decision::Failure;
     auto& entry = *vcpu.NativeEntry;
+    entry.hardware_grant_generation = 0;
+    entry.hardware_grant_sequence = 0;
+    const u64 hardware_generation = NativeNestedHardwareGeneration(vcpu, operand.owner_context);
+    if (hardware_generation == 0 || entry.coordinator.sequence == ~u64{0}) return Decision::Unsupported;
     const auto* control = NativeEntryControl(vcpu);
     if (entry.coordinator.pending || entry.coordinator.quarantined || entry.vmcs02_active || entry.continuation_valid ||
         entry.physical_launched || vcpu.NativeVmcs02Verified != 1 ||
@@ -240,7 +263,10 @@ knhv::nested_internal::NativeEntryDecision ValidateNativeEntryCandidate(void* co
     PhysicalVmcsAccess hardware;
     entry.plan_status = CheckCandidateState(vcpu, candidate, hardware);
     switch (entry.plan_status) {
-        case Status::Success: return Decision::Ready;
+        case Status::Success:
+            entry.hardware_grant_generation = hardware_generation;
+            entry.hardware_grant_sequence = entry.coordinator.sequence + 1;
+            return Decision::Ready;
         case Status::InvalidControl: return Decision::InvalidControl;
         case Status::InvalidHost: return Decision::InvalidHost;
         case Status::UnsupportedControl:

@@ -2,6 +2,7 @@
 #include "knhv_native_nmi_window.h"
 #include "knhv_native_entry_event.h"
 #include "knhv_native_invalidation.h"
+#include "knhv_native_vmx_profile.h"
 
 namespace knhv {
 
@@ -60,7 +61,6 @@ constexpr u32 kAcknowledgeInterrupt = 1U << 15;
 constexpr u32 kNmiExiting = 1U << 3;
 constexpr u32 kVirtualNmis = 1U << 5;
 constexpr u32 kNmiWindow = 1U << 22;
-constexpr u32 kRootPinProfile = 0x16U;
 constexpr u32 kEpt = 1U << 1;
 constexpr u32 kVpid = 1U << 5;
 constexpr u32 kUnrestrictedGuest = 1U << 7;
@@ -68,16 +68,19 @@ constexpr u32 kXsaves = 1U << 20;
 constexpr u32 kScale = 1U << 25;
 constexpr u32 kLoadCet = 1U << 20;
 constexpr u32 kHostCet = 1U << 28;
+constexpr u32 kHostPat = 1U << 19;
+constexpr u32 kHostEfer = 1U << 21;
+constexpr u32 kInvalidGuestActivity = 4;
 constexpr u32 kLoadDebug = 1U << 2;
 constexpr u32 kLoadPat = 1U << 14;
 constexpr u32 kLoadEfer = 1U << 15;
 constexpr u32 kForcedEntry = kLoadDebug | kLoadPat | kLoadEfer;
 constexpr u32 kForcedExit = (1U << 2) | (1U << 9) | (0xFU << 18);
 constexpr u32 kRootPrimaryProfile = 0x0401E172U | kMsrBitmap | kSecondary | kOffset | kNmiWindow;
-constexpr u32 kPrimaryProfile = 0x0401E172U | 0xFB999E84U | kOffset | kNmiWindow;
-constexpr u32 kSecondaryProfile = 0x0410102AU | kUnrestrictedGuest | kScale;
-constexpr u32 kEntryProfile = 0x11FFU | (1U << 9) | (1U << 13) | kForcedEntry | kLoadCet;
-constexpr u32 kExitProfile = 0x36DFFU | (1U << 9) | (1U << 12) | (1U << 15) | (0xFU << 18) | kHostCet;
+constexpr u32 kPrimaryProfile = kNativeNestedPrimaryControlMask;
+constexpr u32 kSecondaryProfile = kNativeNestedSecondaryControlMask;
+constexpr u32 kEntryProfile = kNativeNestedEntryControlMask;
+constexpr u32 kExitProfile = kNativeNestedExitControlMask;
 
 struct Builder {
     const NativeVmcsImage& source;
@@ -86,6 +89,7 @@ struct Builder {
     NativeVmcs02Status status = NativeVmcs02Status::Success;
     u32 primary = 0, secondary = 0, entry = 0, exit = 0;
     u32 physical_entry = 0;
+    u64 virtual_activity = 0;
     NativeEntryEventPlan event{};
 
     bool Fail(NativeVmcs02Status failure, u32 field) {
@@ -108,10 +112,15 @@ struct Builder {
         return Read(field, value, root) && Put(field, value);
     }
 
-    bool Control(u32 field, const VmxControlCapability& caps, u32 profile, u32& target) {
+    bool Control(u32 field, const VmxControlCapability& caps,
+                 const VmxControlCapability& declared, u32 profile, u32& target) {
         u64 value = 0;
         if (!Read(field, value)) return false;
-        if (value > 0xFFFFFFFFULL || (value & caps.mandatory_one) != caps.mandatory_one ||
+        if (value > 0xFFFFFFFFULL ||
+            (value & declared.mandatory_one) != declared.mandatory_one ||
+            (value & ~declared.allowed_one) != 0)
+            return Fail(NativeVmcs02Status::InvalidControl, field);
+        if ((value & caps.mandatory_one) != caps.mandatory_one ||
             (value & ~caps.allowed_one) != 0)
             return Fail(NativeVmcs02Status::InvalidControl, field);
         if ((value & ~static_cast<u64>(profile)) != 0)
@@ -228,18 +237,20 @@ struct Builder {
 
     bool Controls() {
         const auto& caps = *input.capabilities;
+        const auto& declared = input.virtual_vmx_msrs == nullptr ? caps :
+            input.virtual_vmx_msrs->capabilities;
         u32 pin = 0;
-        if (!Control(kVmcsFieldPinControls, caps.pin_controls,
-                     kRootPinProfile | kExternalInterruptExiting | kNmiExiting | kVirtualNmis, pin) ||
-            !Control(kVmcsFieldPrimaryControls, caps.primary_controls, kPrimaryProfile, primary) ||
-            !Control(kVmcsFieldEntryControls, caps.entry_controls, kEntryProfile, entry) ||
-            !Control(kVmcsFieldExitControls, caps.exit_controls, kExitProfile, exit)) return false;
+        if (!Control(kVmcsFieldPinControls, caps.pin_controls, declared.pin_controls,
+                     kNativeNestedPinControlMask, pin) ||
+            !Control(kVmcsFieldPrimaryControls, caps.primary_controls, declared.primary_controls, kPrimaryProfile, primary) ||
+            !Control(kVmcsFieldEntryControls, caps.entry_controls, declared.entry_controls, kEntryProfile, entry) ||
+            !Control(kVmcsFieldExitControls, caps.exit_controls, declared.exit_controls, kExitProfile, exit)) return false;
         if ((pin & kVirtualNmis) != 0 && (pin & kNmiExiting) == 0)
             return Fail(NativeVmcs02Status::InvalidControl, kVmcsFieldPinControls);
         if ((primary & kNmiWindow) != 0 && (pin & kVirtualNmis) == 0)
             return Fail(NativeVmcs02Status::InvalidControl, kVmcsFieldPrimaryControls);
         if ((primary & kSecondary) != 0 &&
-            !Control(kVmcsFieldSecondaryControls, caps.secondary_controls, kSecondaryProfile, secondary)) return false;
+            !Control(kVmcsFieldSecondaryControls, caps.secondary_controls, declared.secondary_controls, kSecondaryProfile, secondary)) return false;
         if ((secondary & kUnrestrictedGuest) != 0 && (secondary & kEpt) == 0)
             return Fail(NativeVmcs02Status::InvalidControl, kVmcsFieldSecondaryControls);
         if ((exit & (1U << 9)) == 0)
@@ -278,7 +289,8 @@ struct Builder {
     }
 
     bool GuestEfer() {
-        if ((entry & kLoadEfer) != 0) return Copy(kVmcsFieldGuestEfer);
+        const bool preserve = plan.forced_activity_failure && (exit & kHostEfer) == 0;
+        if ((entry & kLoadEfer) != 0 && !preserve) return Copy(kVmcsFieldGuestEfer);
         u64 efer = 0, cr0 = 0;
         if (!Read(kVmcsFieldGuestEfer, efer, true) || !Read(kVmcsFieldGuestCr0, cr0)) return false;
         constexpr u64 lma = 1U << 10, lme = 1U << 8;
@@ -289,7 +301,18 @@ struct Builder {
         return Put(kVmcsFieldGuestEfer, efer);
     }
 
+    bool Activity() {
+        if (input.virtual_vmx_msrs == nullptr) return true;
+        if (!Read(kVmcsFieldGuestActivityState, virtual_activity)) return false;
+        virtual_activity &= 0xFFFFFFFFULL;
+        if (virtual_activity == 0 || virtual_activity > 3) return true;
+        const u64 misc = input.virtual_vmx_msrs->values[0x485 - kNativeVmxMsrFirst];
+        plan.forced_activity_failure = (misc & (1ULL << (virtual_activity + 5))) == 0;
+        return true;
+    }
+
     bool Core() {
+        if (!Activity()) return false;
         const auto& range = plan.msr_lists.ranges[0];
         if (!Put(kVmcsFieldVmentryMsrLoadAddress, range.count == 0 ? 0 : input.entry_msrs->physical)) return false;
         if (!Put(kVmcsFieldVmexitMsrStoreAddress, 0) || !Put(kVmcsFieldVmexitMsrLoadAddress, 0)) return false;
@@ -299,6 +322,10 @@ struct Builder {
             else if (field == kVmcsFieldExitMsrStoreCount || field == kVmcsFieldExitMsrLoadCount) { if (!Put(field, 0)) return false; }
             else if (field == kVmcsFieldExitControls) { if (!ExitControls()) return false; }
             else if (field == kVmcsFieldGuestEfer) { if (!GuestEfer()) return false; }
+            else if (field == kVmcsFieldGuestActivityState && input.virtual_vmx_msrs != nullptr) {
+                // invalid guest state reaches the hardware failed-entry path before MSR-list loading
+                if (!Put(field, plan.forced_activity_failure ? kInvalidGuestActivity : virtual_activity)) return false;
+            }
             else if (field == kVmcsFieldVmentryIntrInfo) { if (!Put(field, event.info)) return false; }
             else if (field == kVmcsFieldVmentryExceptionErrorCode) { if (!Put(field, event.error_code)) return false; }
             else if (field == kVmcsFieldVmentryInstructionLength) { if (!Put(field, event.instruction_length)) return false; }
@@ -310,7 +337,8 @@ struct Builder {
             } else if (field == kVmcsFieldTscOffset && (primary & kOffset) == 0) {
                 if (!Put(field, 0)) return false;
             } else {
-                const bool inherit = (field == kVmcsFieldGuestPat && (entry & kLoadPat) == 0) ||
+                const bool inherit = (field == kVmcsFieldGuestPat &&
+                    ((entry & kLoadPat) == 0 || (plan.forced_activity_failure && (exit & kHostPat) == 0))) ||
                     ((field == kVmcsFieldGuestDr7 || field == kVmcsFieldGuestDebugctl) && (entry & kLoadDebug) == 0);
                 const bool host = ((field >> 10) & 3U) == 3U;
                 if (!Copy(field, inherit || host)) return false;
@@ -323,7 +351,10 @@ struct Builder {
         if ((physical_entry & kLoadCet) == 0) return true;
         constexpr u32 guest[] = {kVmcsFieldGuestSCet, kVmcsFieldGuestSsp, kVmcsFieldGuestInterruptSspTable};
         constexpr u32 host[] = {kVmcsFieldHostSCet, kVmcsFieldHostSsp, kVmcsFieldHostInterruptSspTable};
-        for (const auto field : guest) if (!Copy(field, (entry & kLoadCet) == 0)) return false;
+        const bool inherit = (entry & kLoadCet) == 0 ||
+            (plan.forced_activity_failure && (exit & kHostCet) == 0);
+        // determinate source values preserve the existing failed-entry inheritance proof
+        for (const auto field : guest) if (!Copy(field, inherit)) return false;
         for (const auto field : host) if (!Copy(field, true)) return false;
         return true;
     }
@@ -403,10 +434,15 @@ NativeVmcs02Status BuildNativeVmcs02Plan(const NativeVmcsImage& source,
     if (input.capabilities == nullptr || input.read12 == nullptr ||
         input.physical_address_bits < 32 || input.physical_address_bits > 52 ||
         source.count == 0 || source.count > kNativeVmcsImageCapacity) return NativeVmcs02Status::InvalidInput;
+    if (input.virtual_vmx_msrs != nullptr &&
+        !IsNativeVmxMsrBankUsable(input.virtual_vmx_msrs,
+            input.capabilities->generation, input.capabilities->logical_index))
+        return NativeVmcs02Status::InvalidBinding;
     Builder builder{source, input, plan};
     if (builder.Controls() && builder.Event() && builder.Core() && builder.Additional()) return NativeVmcs02Status::Success;
     plan.image.count = 0;
     plan.ept_pointer = 0;
+    plan.forced_activity_failure = false;
     return builder.status;
 }
 

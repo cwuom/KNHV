@@ -1,4 +1,5 @@
 #include "knhv_native_entry_event.h"
+#include "knhv_native_vmx_msrs.h"
 
 namespace knhv {
 namespace {
@@ -23,6 +24,16 @@ struct Validator {
     u32 type = 0, vector = 0;
     bool fred = false;
 
+    u64 Basic() const {
+        return input.capabilities->vmx_basic & (input.virtual_vmx_msrs == nullptr ?
+            ~u64{0} : input.virtual_vmx_msrs->capabilities.vmx_basic);
+    }
+    u64 Primary() const {
+        return input.capabilities->primary_controls.allowed_one &
+            (input.virtual_vmx_msrs == nullptr ? ~u64{0} :
+             input.virtual_vmx_msrs->capabilities.primary_controls.allowed_one);
+    }
+
     bool Fail(NativeVmcs02Status status, u32 field) {
         plan.status = status;
         plan.failure_field = field;
@@ -38,10 +49,10 @@ struct Validator {
         if ((info & kReserved) != 0 || type == 1 || (type == 2 && vector != 2) ||
             (type == kHardwareException && vector > 31) ||
             ((info & kNestedException) != 0 && (type != kHardwareException ||
-             (input.capabilities->vmx_basic & kNestedExceptionSupported) == 0)))
+             (Basic() & kNestedExceptionSupported) == 0)))
             return Fail(NativeVmcs02Status::InvalidControl, kVmcsFieldVmentryIntrInfo);
         if (type != kOtherEvent) return true;
-        if (vector == 0) return (input.capabilities->primary_controls.allowed_one & (1U << 27)) != 0 ||
+        if (vector == 0) return (Primary() & (1U << 27)) != 0 ||
             Fail(NativeVmcs02Status::InvalidControl, kVmcsFieldVmentryIntrInfo);
         if (vector > 2) return Fail(NativeVmcs02Status::InvalidControl, kVmcsFieldVmentryIntrInfo);
         u64 cr4 = 0;
@@ -57,7 +68,7 @@ struct Validator {
             protected_mode = (cr0 & 1U) != 0;
         }
         const bool hardware = type == kHardwareException && protected_mode;
-        const bool optional = (input.capabilities->vmx_basic & kOptionalErrorCode) != 0;
+        const bool optional = (Basic() & kOptionalErrorCode) != 0;
         const bool vector_code = vector == 8 || (vector >= 10 && vector <= 14) || vector == 17;
         const bool deliver = (info & kDeliverError) != 0;
         if ((deliver && (!hardware || (!optional && !vector_code))) ||
@@ -72,6 +83,9 @@ struct Validator {
         if (!Read(kVmcsFieldVmentryInstructionLength, length)) return false;
         if (length > 15) return Fail(NativeVmcs02Status::InvalidControl, kVmcsFieldVmentryInstructionLength);
         if (length != 0) return true;
+        if (input.virtual_vmx_msrs != nullptr &&
+            (input.virtual_vmx_msrs->values[0x485 - kNativeVmxMsrFirst] & kZeroSoftwareLength) == 0)
+            return Fail(NativeVmcs02Status::InvalidControl, kVmcsFieldVmentryInstructionLength);
         if (!input.vmx_misc_known) return Fail(NativeVmcs02Status::CapabilitiesUnavailable, kVmcsFieldVmentryInstructionLength);
         return (input.vmx_misc & kZeroSoftwareLength) != 0 ||
             Fail(NativeVmcs02Status::InvalidControl, kVmcsFieldVmentryInstructionLength);
@@ -96,6 +110,12 @@ struct Validator {
 NativeVmcs02Status ValidateNativeEntryEvent(const NativeVmcs02Input& input, u32 secondary, NativeEntryEventPlan& plan) {
     plan = {};
     if (input.capabilities == nullptr || input.read12 == nullptr) return plan.status;
+    if (input.virtual_vmx_msrs != nullptr &&
+        !IsNativeVmxMsrBankUsable(input.virtual_vmx_msrs,
+            input.capabilities->generation, input.capabilities->logical_index)) {
+        plan.status = NativeVmcs02Status::InvalidBinding;
+        return plan.status;
+    }
     Validator validator{input, plan, secondary};
     validator.Run();
     return plan.status;

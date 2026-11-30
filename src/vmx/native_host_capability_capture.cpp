@@ -17,6 +17,7 @@ void CaptureNativeNestedHostCapabilities(VcpuContext& vcpu, u64 generation) {
     auto& snapshot = vcpu.NativeEntry->host_capabilities;
     snapshot = {};
     vcpu.NativeEntry->vmx_msrs = {};
+    vcpu.NativeEntry->virtual_vmx_msrs = {};
     const KIRQL current = KeGetCurrentIrql();
     if (current > DISPATCH_LEVEL || generation == 0) return;
     const bool raised = current < DISPATCH_LEVEL;
@@ -29,7 +30,11 @@ void CaptureNativeNestedHostCapabilities(VcpuContext& vcpu, u64 generation) {
             cpu == vcpu.NestedCapabilitySample.logical_index) {
             const knhv::NativeVmxMsrCaptureInput input{&vcpu.NestedCapabilitySample, nullptr, ReadMsr,
                 snapshot.vmx_misc, generation, cpu, snapshot.vmx_misc_known};
-            knhv::CollectNativeVmxMsrBank(input, vcpu.NativeEntry->vmx_msrs);
+            if (knhv::CollectNativeVmxMsrBank(input, vcpu.NativeEntry->vmx_msrs) ==
+                knhv::NativeVmxMsrCaptureStatus::Success) {
+                knhv::BuildNativeNestedVmxProfile(vcpu.NativeEntry->vmx_msrs, generation, cpu,
+                    vcpu.NativeEntry->virtual_vmx_msrs);
+            }
         }
         MemoryBarrier();
     } __finally {

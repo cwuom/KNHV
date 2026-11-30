@@ -200,6 +200,15 @@ u32 FieldIndex(const FieldRule* rule) {
     return index < kNestedVmcsFields ? index : kNestedVmcsFields;
 }
 
+u32 MaximumFieldEncodingIndex() {
+    u32 maximum = 0;
+    for (const auto& rule : kFieldRules) {
+        const u32 index = (rule.encoding >> 1) & 0x1FFU;
+        if (index > maximum) maximum = index;
+    }
+    return maximum;
+}
+
 bool IsCanonicalAddress(u64 value, u32 address_bits) {
     const u32 bits = address_bits >= 48U && address_bits <= 63U
                          ? address_bits

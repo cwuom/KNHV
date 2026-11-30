@@ -1,6 +1,8 @@
 #include "test_support.h"
 #include "nested_test_fixture.h"
 #include "knhv_native_entry_start.h"
+#include "knhv_native_nested_runtime.h"
+#include "knhv_native_vmx_profile.h"
 #include "knhv_native_reflection_context.h"
 #include "../src/nested/nested_internal.h"
 
@@ -30,10 +32,11 @@ struct Fixture {
     Context context{};
     bool ready = false;
 
-    explicit Fixture(bool resume = false, u32 flags = 0) {
+    explicit Fixture(bool resume = false, u32 flags = 0, bool hardware = false) {
         ready = model.Start() && model.EntryState();
         auto admission = model.cpu.admission;
         admission.flags = flags;
+        if (hardware) admission.generation = 7;
         ready &= BindNestedAdmission(&model.cpu, &admission) && BindNestedEntryCoordinator(owner, model.cpu, 7, 3);
         if (resume) model.cpu.vmcs[0].state = Vmcs12State::Launched;
         nested_internal::NativeOperandContext operands{};
@@ -223,9 +226,148 @@ void CheckFailures(TestState& state) {
         armed && resuming.status == NativePhysicalFailureStatus::Captured && resuming.instruction_error == 8 && f.owner.pending);
 }
 
+void CheckHardwareBinding(TestState& state) {
+    NestedFixture model;
+    NestedEntryCoordinator owner{};
+    NativeVmEntryControl control{};
+    auto raw = BuildTestNativeVmxMsrBank();
+    raw.capabilities.exit_controls.allowed_one |= 1U << 9;
+    raw.values[0x483 - kNativeVmxMsrFirst] |= 1ULL << 41;
+    raw.values[0x48F - kNativeVmxMsrFirst] |= 1ULL << 41;
+    NativeVmxMsrBank profile{};
+    const u64 generation = raw.capabilities.generation;
+    const u32 cpu = raw.capabilities.logical_index;
+    constexpr u64 cookie = 0xFFFF800000008000ULL, frame = 0xFFFF800000010000ULL;
+    const bool initialized = BindNestedEntryCoordinator(owner, model.cpu, 5, cpu) &&
+        InitializeNativeVmEntryControl(control, cookie, 0x1000) &&
+        BuildNativeNestedVmxProfile(raw, generation, cpu, profile);
+    NativeNestedEngineSource source{&owner, &control, &profile, cookie, frame, 0x1000, 0x2000, 0x1000,
+        generation, cpu, cpu, kNativeNestedRequiredResources};
+    NativeNestedEngineBinding binding{};
+    const bool bound = initialized && BindNativeNestedEngine(source, binding);
+    Check(state, "hardware engine binding requires an owned current01 and every completed per-CPU resource check",
+        bound && binding.ready && binding.epoch == owner.epoch && binding.cpu == cpu &&
+        binding.generation == generation && binding.coordinator == &owner && binding.model == &model.cpu);
+    auto admission = model.cpu.admission;
+    admission.flags = 0;
+    admission.generation = owner.epoch;
+    const bool admitted = BindNestedAdmission(&model.cpu, &admission);
+    Check(state, "local hardware binding becomes executable only at the published generation",
+        bound && admitted && !IsNativeNestedEngineLive(binding, profile, cookie, 0) &&
+        !IsNativeNestedEngineLive(binding, profile, cookie, generation + 1) &&
+        IsNativeNestedEngineLive(binding, profile, cookie, generation));
+    owner.quarantined = true;
+    Check(state, "quarantining the owning entry coordinator immediately revokes hardware admission",
+        bound && !IsNativeNestedEngineLive(binding, profile, cookie, generation));
+    owner.quarantined = false;
+    for (u32 bit = 0; bit < 8; ++bit) {
+        auto incomplete = source;
+        incomplete.resources &= ~(1U << bit);
+        NativeNestedEngineBinding refused{};
+        Check(state, "an incomplete hardware resource set cannot bind even with a valid VMCS02 selection check",
+            initialized && !BindNativeNestedEngine(incomplete, refused) && !refused.ready);
+    }
+    for (u32 fault = 0; fault < 7; ++fault) {
+        auto stale = source;
+        if (fault == 0) ++stale.generation;
+        if (fault == 1) ++stale.current_cpu;
+        if (fault == 2) stale.current_vmcs = stale.vmcs02;
+        if (fault == 3) stale.vmcs02 = stale.vmcs01;
+        if (fault == 4) stale.frame += 1;
+        if (fault == 5) stale.owner += 8;
+        if (fault == 6) stale.resources |= 1U << 31;
+        NativeNestedEngineBinding refused{};
+        Check(state, "foreign current VMCS CPU generation owner or frame cannot acquire hardware entry",
+            initialized && !BindNativeNestedEngine(stale, refused) && !refused.ready);
+    }
+    auto same = profile;
+    Check(state, "virtual capability queries choose the projected bank even before hardware entry is published",
+        initialized && SelectNativeNestedVmxMsrs(raw, profile, generation, cpu, false) == &profile &&
+        SelectNativeNestedVmxMsrs(raw, profile, generation, cpu, true) == &profile);
+    NativeVmxMsrBank unavailable{};
+    Check(state, "a bound engine with lost virtual capability data never falls back to a different raw contract",
+        initialized && SelectNativeNestedVmxMsrs(raw, unavailable, generation, cpu, false) == &raw &&
+        SelectNativeNestedVmxMsrs(raw, unavailable, generation, cpu, true) == nullptr &&
+        SelectNativeNestedVmxMsrs(raw, profile, generation + 1, cpu, true) == nullptr);
+    Check(state, "all CPU capability banks must agree before a global hardware profile is published",
+        initialized && AreNativeNestedProfilesEqual(profile, same));
+    same.values[0x485 - kNativeVmxMsrFirst] ^= 1ULL << 5;
+    Check(state, "a per-CPU VMX MSR difference prevents publishing a falsely uniform hardware profile",
+        initialized && !AreNativeNestedProfilesEqual(profile, same));
+}
+
+void CheckHardwareRootProfile(TestState& state) {
+    NativeVmcsImage source{};
+    for (const auto field : native_vmcs_state_detail::kCoreFields) source.Put(field, 0);
+    source.Put(kVmcsFieldPrimaryControls, (1U << 28) | (1U << 31));
+    source.Put(kVmcsFieldSecondaryControls, 0);
+    source.Put(kVmcsFieldEntryControls, (1U << 2) | (1U << 9) | (1U << 14) | (1U << 15));
+    source.Put(kVmcsFieldExitControls, (1U << 2) | (1U << 9) | (0xFU << 18));
+    source.Put(kVmcsFieldGuestVmcsLinkPointer, ~u64{0});
+    source.Put(kVmcsFieldMsrBitmap, 0xC000);
+    source.Put(kVmcsFieldVmentryIntrInfo, 0x80000B0D);
+    VmxCapabilitySample caps{};
+    caps.pin_controls.allowed_one = caps.primary_controls.allowed_one = caps.secondary_controls.allowed_one = 0xFFFFFFFFU;
+    caps.entry_controls.allowed_one = 0xFFFFFFFFU & ~(1U << 20);
+    caps.exit_controls.allowed_one = 0xFFFFFFFFU;
+    NativeVmcs02Input input{&caps, nullptr, nullptr, 0xD000, 48, 0, true};
+    NativeVmcs02Plan plan{};
+    const auto built = BuildNativeNestedRootPlan(source, input, plan);
+    u64 event = ~u64{0}, source_event = 0;
+    source.Get(kVmcsFieldVmentryIntrInfo, source_event);
+    Check(state, "hardware resource admission reuses the actual VMCS02 builder without consuming a pending root event",
+        built == NativeVmcs02Status::Success && plan.image.Get(kVmcsFieldVmentryIntrInfo, event) && event == 0 &&
+        source_event == 0x80000B0D);
+    source.Put(kVmcsFieldSecondaryControls, 1U << 1);
+    Check(state, "a root EPT translation prevents direct EPT12 hardware admission",
+        BuildNativeNestedRootPlan(source, input, plan) == NativeVmcs02Status::UnsupportedControl &&
+        plan.failure_field == kVmcsFieldSecondaryControls);
+    source.Put(kVmcsFieldSecondaryControls, 0);
+    source.Put(kVmcsFieldPrimaryControls, (1U << 28) | (1U << 31) | (1U << 3));
+    source.Put(kVmcsFieldTscOffset, 1);
+    Check(state, "a nonidentity root clock prevents direct nested hardware admission",
+        BuildNativeNestedRootPlan(source, input, plan) == NativeVmcs02Status::UnsupportedControl);
+}
+
+void CheckHardwareGrant(TestState& state) {
+    Fixture fixture(false, 0, true);
+    auto profile = BuildTestNativeVmxMsrBank();
+    const u64 generation = profile.capabilities.generation;
+    NativeNestedEngineBinding binding{};
+    binding.coordinator = &fixture.owner;
+    binding.model = &fixture.model.cpu;
+    binding.owner = fixture.input.owner_cookie;
+    binding.frame = 0xFFFF800000010000ULL;
+    binding.vmcs01 = fixture.input.vmcs01;
+    binding.vmcs02 = fixture.input.vmcs02;
+    binding.generation = generation;
+    binding.epoch = fixture.owner.epoch;
+    binding.cpu = fixture.owner.logical_index;
+    binding.ready = true;
+    const auto granted = [&](u64 grant_generation, u64 sequence) {
+        return IsNativeNestedPreparedGrant(binding, profile, fixture.input.owner_cookie,
+            grant_generation, sequence, fixture.owner, fixture.ticket);
+    };
+    Check(state, "an owned prepared hardware entry can drain after global publication is withdrawn",
+        fixture.ready && !IsNativeNestedEngineLive(binding, profile, binding.owner, 0) &&
+        granted(generation, fixture.ticket.sequence));
+    Check(state, "publication withdrawal cannot be bypassed with a missing stale or foreign prepared grant",
+        fixture.ready && !granted(0, fixture.ticket.sequence) && !granted(generation + 1, fixture.ticket.sequence) &&
+        !granted(generation, 0) && !granted(generation, fixture.ticket.sequence + 1));
+    const bool completed = CompleteNestedEntry(fixture.owner, fixture.ticket, NestedEntryCompletion::Cancelled);
+    Check(state, "a consumed hardware grant cannot authorize another entry or keep a completed ticket live",
+        fixture.ready && completed && !granted(generation, fixture.ticket.sequence));
+    binding.ready = false;
+    Check(state, "an unbound hardware engine never accepts an otherwise matching grant",
+        !granted(generation, fixture.ticket.sequence));
+}
+
 }  // namespace
 
 void RunNativeEntryStartContract(const fs::path& root, TestState& state) {
+    CheckHardwareBinding(state);
+    CheckHardwareRootProfile(state);
+    CheckHardwareGrant(state);
     CheckCommit(state); CheckRejected(state); CheckFailures(state);
     NestedResult allowed{};
     allowed.status = HvStatus::Success;

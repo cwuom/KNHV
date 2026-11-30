@@ -65,6 +65,7 @@ void RunNativeHostCapabilitiesContract(TestState& state);
 void RunNativeEntryValidationContract(TestState& state);
 void RunNativeEntryEventContract(const fs::path& root, TestState& state);
 void RunNativeVmxMsrsContract(const fs::path& root, TestState& state);
+void RunNativeVmxProfileContract(TestState& state);
 knhv::NativeVmxMsrBank BuildTestNativeVmxMsrBank(bool true_controls = true, bool optional = true);
 void RunNativeMsrFaultContract(TestState& state);
 void RunNativeMsrListsContract(TestState& state);

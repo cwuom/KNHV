@@ -126,9 +126,12 @@ void printProcessorStatus(const LogicalProcessor& cpu,
                 static_cast<unsigned>(cpu.group), static_cast<unsigned>(cpu.number),
                 discoveryName(status.state));
     if (status.state == knhv::KnhvDiscoveryState::Present) {
-        std::printf(" interface=KN#1 vmcs02=%s hardware_l2=not-ready",
+        std::printf(" interface=KN#1 vmcs02=%s nested_engine=%s"
+                    " generation=0x%016llX hardware_l2=not-verified",
                     (status.status.ecx & knhv::kKnhvStatusVmcs02Verified) != 0
-                        ? "verified" : "not-verified");
+                        ? "verified" : "not-verified",
+                    status.nested_engine_available ? "available" : "not-advertised",
+                    static_cast<unsigned long long>(status.nested_engine_generation));
     } else if (status.state != knhv::KnhvDiscoveryState::Absent &&
                status.state != knhv::KnhvDiscoveryState::ReadFailed) {
         std::printf(" vendor=\"%s\"", vendor);
@@ -138,7 +141,8 @@ void printProcessorStatus(const LogicalProcessor& cpu,
 
 int queryStatus() {
     std::puts("KNHV per-CPU discovery status");
-    std::puts("VMCS02 verification is a local control-page check; hardware L2 is not ready.");
+    std::puts("VMCS02 verification is a local control-page check.");
+    std::puts("Engine availability is published state; this query does not validate hardware L2.");
     const auto topology = QueryActiveProcessorTopology();
     if (topology.error != ERROR_SUCCESS) {
         std::printf("Status topology query failed (win32=%lu).\n", topology.error);
@@ -151,6 +155,7 @@ int queryStatus() {
     }
     unsigned present = 0;
     unsigned verified = 0;
+    unsigned engineAvailable = 0;
     bool sampleFailed = false;
     for (auto cpu : topology.processors) {
         const auto error = pinCurrentThread(cpu);
@@ -166,6 +171,7 @@ int queryStatus() {
         if (status.state == knhv::KnhvDiscoveryState::Present) {
             ++present;
             if ((status.status.ecx & knhv::kKnhvStatusVmcs02Verified) != 0) ++verified;
+            if (status.nested_engine_available) ++engineAvailable;
         }
         if (status.state == knhv::KnhvDiscoveryState::ReadFailed) sampleFailed = true;
     }
@@ -178,8 +184,10 @@ int queryStatus() {
         std::puts("Active processor topology was not stable during status collection.");
         return 2;
     }
-    std::printf("Status summary: KNHV=%u/%zu vmcs02_verified=%u/%zu hardware_l2=not-ready\n",
-                present, topology.processors.size(), verified, topology.processors.size());
+    std::printf("Status summary: KNHV=%u/%zu vmcs02_verified=%u/%zu"
+                " nested_engine_available=%u/%zu hardware_l2=not-verified\n",
+                present, topology.processors.size(), verified, topology.processors.size(),
+                engineAvailable, topology.processors.size());
     if (sampleFailed) return 2;
     return present == topology.processors.size() ? 0 : 1;
 }

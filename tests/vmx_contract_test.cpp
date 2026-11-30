@@ -57,6 +57,7 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeEntryValidationContract(state);
     RunNativeEntryEventContract(options.root, state);
     RunNativeVmxMsrsContract(options.root, state);
+    RunNativeVmxProfileContract(state);
     RunNativeMsrFaultContract(state);
     RunNativeMsrListsContract(state);
     RunNativeMsrPreflightContract(options.root, state);

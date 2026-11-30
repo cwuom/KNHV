@@ -6,6 +6,8 @@
 
 namespace knhv {
 
+struct NativeVmxMsrBank;
+
 constexpr u32 kNativeVmcsImageCapacity = 160;
 
 struct NativeVmcsFieldValue { u32 field; u64 value; };
@@ -45,6 +47,7 @@ struct NativeVmcs02Input {
     bool vmx_misc_known = false;
     const NativeMsrEntryArea* entry_msrs = nullptr;
     const NativeMsrExitArea* exit_msrs = nullptr;
+    const NativeVmxMsrBank* virtual_vmx_msrs = nullptr;
 };
 
 enum class NativeVmcs02Status : u32 {
@@ -63,6 +66,7 @@ struct NativeVmcs02Plan {
     u32 virtual_secondary = 0;
     u32 virtual_pin = 0;
     u32 failure_field = ~u32{0};
+    bool forced_activity_failure = false;
 };
 
 // the caller validates HOST12 and owns every borrowed page before authorizing entry

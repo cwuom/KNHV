@@ -1,5 +1,6 @@
 #include "test_support.h"
 #include "knhv_native_entry_event.h"
+#include "knhv_native_vmx_profile.h"
 
 #include <map>
 #include <vector>
@@ -166,12 +167,88 @@ void CheckFailures(TestState& state) {
         reused.plan.error_code == 0 && reused.plan.instruction_length == 0);
 }
 
+bool BindEventProfile(Fixture& fixture, NativeVmxMsrBank& projected) {
+    auto raw = BuildTestNativeVmxMsrBank();
+    raw.capabilities.exit_controls.allowed_one |= 1U << 9;
+    raw.capabilities.primary_controls.allowed_one |= 1U << 27;
+    raw.capabilities.vmx_basic |= (1ULL << 56) | (1ULL << 58);
+    fixture.caps = raw.capabilities;
+    fixture.input.vmx_misc = raw.values[0x485 - kNativeVmxMsrFirst];
+    fixture.input.virtual_vmx_msrs = &projected;
+    return BuildNativeNestedVmxProfile(raw, raw.capabilities.generation,
+        raw.capabilities.logical_index, projected);
+}
+
+void CheckVirtualEventContract(TestState& state) {
+    Fixture nested;
+    NativeVmxMsrBank projected{};
+    const bool bound = BindEventProfile(nested, projected);
+    nested.fields[kVmcsFieldVmentryIntrInfo] |= kNested;
+    Check(state, "native entry BASIC58 hidden by the virtual profile rejects nested exception metadata supported by raw hardware",
+        bound && nested.Check() == NativeVmcs02Status::InvalidControl &&
+        nested.plan.failure_field == kVmcsFieldVmentryIntrInfo && nested.plan.info == 0);
+    Fixture code;
+    NativeVmxMsrBank code_profile{};
+    const bool code_bound = BindEventProfile(code, code_profile);
+    code_profile.capabilities.vmx_basic &= ~(1ULL << 56);
+    code_profile.values[0x480 - kNativeVmxMsrFirst] &= ~(1ULL << 56);
+    code.fields[kVmcsFieldVmentryIntrInfo] = kValid | 0x300 | 13;
+    Check(state, "native entry virtual BASIC56 requires a GP error payload even when the physical CPU permits omission",
+        code_bound && code.Check() == NativeVmcs02Status::InvalidControl &&
+        code.plan.failure_field == kVmcsFieldVmentryIntrInfo);
+    Fixture zero;
+    NativeVmxMsrBank zero_profile{};
+    const bool zero_bound = BindEventProfile(zero, zero_profile);
+    zero_profile.values[0x485 - kNativeVmxMsrFirst] = 0;
+    zero.fields[kVmcsFieldVmentryIntrInfo] = kValid | 0x400 | 0x80;
+    zero.fields[kVmcsFieldVmentryInstructionLength] = 0;
+    Check(state, "native entry virtual MISC30 rejects hidden zero length events despite raw support",
+        zero_bound && zero.Check() == NativeVmcs02Status::InvalidControl &&
+        zero.plan.failure_field == kVmcsFieldVmentryInstructionLength);
+    Fixture mtf;
+    NativeVmxMsrBank mtf_profile{};
+    const bool mtf_bound = BindEventProfile(mtf, mtf_profile);
+    mtf_profile.capabilities.primary_controls.allowed_one &= ~(1ULL << 27);
+    mtf_profile.values[0x482 - kNativeVmxMsrFirst] &= ~(1ULL << (32 + 27));
+    mtf_profile.values[0x48E - kNativeVmxMsrFirst] &= ~(1ULL << (32 + 27));
+    mtf.fields[kVmcsFieldVmentryIntrInfo] = kValid | 0x700;
+    Check(state, "native entry virtual MTF capability bounds pending MTF metadata independently of physical support",
+        mtf_bound && mtf.Check() == NativeVmcs02Status::InvalidControl &&
+        mtf.plan.failure_field == kVmcsFieldVmentryIntrInfo);
+    bool invalid_binding = true;
+    for (u32 damage = 0; damage < 3; ++damage) {
+        Fixture fixture;
+        NativeVmxMsrBank profile{};
+        invalid_binding &= BindEventProfile(fixture, profile);
+        if (damage == 0) ++profile.capabilities.generation;
+        if (damage == 1) ++profile.capabilities.logical_index;
+        if (damage == 2) profile.data_ready = false;
+        invalid_binding &= fixture.Check() == NativeVmcs02Status::InvalidBinding &&
+            fixture.plan.info == 0 && fixture.plan.error_code == 0;
+    }
+    Check(state, "native standalone event validation rejects stale foreign and unavailable virtual banks",
+        invalid_binding);
+    Fixture valid;
+    NativeVmxMsrBank valid_profile{};
+    const bool valid_bound = BindEventProfile(valid, valid_profile);
+    valid.fields[kVmcsFieldVmentryIntrInfo] = kValid | 0x300 | 6;
+    Check(state, "native event metadata permitted by both virtual and physical capabilities remains unchanged",
+        valid_bound && valid.Check() == NativeVmcs02Status::Success &&
+        valid.plan.info == (kValid | 0x300 | 6));
+    Fixture raw;
+    raw.caps.vmx_basic = 1ULL << 58;
+    raw.fields[kVmcsFieldVmentryIntrInfo] |= kNested;
+    Check(state, "native null virtual event profile preserves the existing physical template behavior",
+        raw.Check() == NativeVmcs02Status::Success && (raw.plan.info & kNested) != 0);
+}
+
 }  // namespace
 
 void RunNativeEntryEventContract(const fs::path& root, TestState& state) {
     CheckTypes(state);
     CheckCapabilities(state);
     CheckFailures(state);
+    CheckVirtualEventContract(state);
     const auto backend = ReadText(root / "src/vmx/native_nested_entry.cpp", state);
     const auto builder = ReadText(root / "src/nested/native_vmcs02.cpp", state);
     Check(state, "native entry event capabilities use the existing per CPU generation checked MISC snapshot",

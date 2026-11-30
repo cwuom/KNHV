@@ -33,6 +33,13 @@ bool InjectGp(VcpuContext& vcpu, GuestContext& context) {
 
 }  // namespace
 
+const knhv::NativeVmxMsrBank* knhv_native::NativeVirtualVmxMsrData(const VcpuContext& vcpu) {
+    if (vcpu.NativeEntry == nullptr) return nullptr;
+    return knhv::SelectNativeNestedVmxMsrs(vcpu.NativeEntry->vmx_msrs, vcpu.NativeEntry->virtual_vmx_msrs,
+        vcpu.NestedCapabilitySample.generation, vcpu.NestedCapabilitySample.logical_index,
+        vcpu.NativeEntry->hardware_binding.ready);
+}
+
 bool HasNativeVmxMsrData(const VcpuContext& vcpu) {
     return vcpu.NativeEntry != nullptr && knhv::IsNativeVmxMsrBankUsable(&vcpu.NativeEntry->vmx_msrs,
         vcpu.NestedCapabilitySample.generation, vcpu.NestedCapabilitySample.logical_index);
@@ -59,7 +66,7 @@ bool HandleNativeVmxMsr(VcpuContext* vcpu, GuestContext* context, u32 length, bo
     }
     const u32 cpl = (context->GuestCr0 & 1U) == 0 ? 0 :
         (context->Rflags & (1U << 17)) != 0 ? 3 : static_cast<u32>((ss >> 5) & 3U);
-    const auto query = knhv::QueryNativeVmxMsr(&vcpu->NativeEntry->vmx_msrs,
+    const auto query = knhv::QueryNativeVmxMsr(knhv_native::NativeVirtualVmxMsrData(*vcpu),
         vcpu->NestedCapabilitySample.generation, vcpu->NestedCapabilitySample.logical_index,
         static_cast<u32>(context->Rcx), writing, cpl);
     if (query.disposition == knhv::NativeVmxMsrDisposition::GuestGp) {

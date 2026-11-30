@@ -162,7 +162,7 @@ bool ContinueOwnedExit(VcpuContext& vcpu, GuestContext& context, const knhv::Nat
     const knhv::NativeContinueInput input{&entry.exit_capture, &entry.plan02, &entry.runtime02,
         {context.Rax, context.Rdx, context.Rcx, context.GuestXss}, exceptions, capabilities.xss_arch_mask,
         g_XsavesEnabled ? g_GuestXssWriteMask & g_XsavesMask : 0, capabilities.xss_available,
-        &entry.vmx_msrs, vcpu.NestedCapabilitySample.generation, vcpu.NestedCapabilitySample.logical_index,
+        knhv_native::NativeVirtualVmxMsrData(vcpu), vcpu.NestedCapabilitySample.generation, vcpu.NestedCapabilitySample.logical_index,
         knhv_native::NativeNmiStepSource02(vcpu), knhv_native::NativeNmiInjectionSource02(vcpu), private_stop};
     if (knhv::BuildNativeContinuePlan(input, entry.continuation) != knhv::NativeContinueStatus::Success) return false;
     if (entry.continuation.action == knhv::NativeContinueAction::ReflectGp) {

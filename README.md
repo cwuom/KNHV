@@ -2,14 +2,19 @@
 
 KanoHypervisor is an experimental Intel VT-x hypervisor for Windows x64.
 
-Hardware nested VMX is under development. General L1 execution remains
-disabled. Compatibility with unmodified VMX drivers, clock behavior, and
-hardware performance have not been validated.
+The nested VMX backend runs L2 through hardware VMCS02. Entry is enabled
+only after per-CPU resources, VMCS ownership, and a uniform capability
+profile pass validation on every active processor. VMX capability MSRs
+expose the supported control subset.
+
+Compatibility with unmodified VMX drivers, clock behavior, and hardware
+performance still require validation on an isolated target.
 
 ## Requirements
 
 - Windows x64
 - Intel processor with VMX and EPT enabled in firmware
+- One processor group, at most 64 logical processors, and 4-level host paging
 - Visual Studio C++ build tools and MASM
 - Windows SDK and matching Windows Driver Kit
 - CMake and Ninja
@@ -20,7 +25,7 @@ hypervisor is already active.
 
 ## Build
 
-Run from the repository root:
+Run from the repository root in a Visual Studio Developer PowerShell:
 
 ```powershell
 .\tools\Build-Driver.ps1 -Configuration Debug
@@ -48,17 +53,28 @@ execution requires separate validation on the isolated target.
 
 ## Hardware options
 
-Both options default to `OFF`:
+Both options default to `OFF`. Hardware nested entry requires
+`KNHV_NATIVE_HOST_MEMORY=ON`:
+
+```powershell
+$build = 'build/vscode/Hardware'
+.\tools\Build-Driver.ps1 -Configuration Release `
+    -BuildDirectory $build -ConfigureOnly
+cmake -S . -B $build -DKNHV_NATIVE_HOST_MEMORY=ON
+.\tools\Build-Driver.ps1 -Configuration Release -BuildDirectory $build
+```
 
 | CMake option | Purpose |
 | --- | --- |
-| `KNHV_NATIVE_HOST_MEMORY` | Owned host page tables and per-CPU physical windows |
+| `KNHV_NATIVE_HOST_MEMORY` | Owned host paging, physical windows, and nested entry |
 | `KNHV_RUN_NATIVE_L2_PROBE` | Fixed hardware L2 probe using VMLAUNCH and VMRESUME |
 
-Query the loaded driver on the test target:
+Query the loaded driver on the test target. The engine status reports
+availability and its generation; VMCS02 selection alone does not prove L2
+execution. All active processors must be launched for nested entry.
 
 ```powershell
-.\build\vscode\Debug\bin\KNHV_NativeVmxProbe.exe --status
+.\build\vscode\Hardware\bin\KNHV_NativeVmxProbe.exe --status
 ```
 
 ## Source layout

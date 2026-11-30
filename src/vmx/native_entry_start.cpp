@@ -13,7 +13,8 @@ knhv::NativeEntryStartInput Input(VcpuContext& vcpu) {
 bool Source(const VcpuContext& vcpu) {
     const auto* entry = vcpu.NativeEntry;
     const u32 cpu = vcpu.NestedCapabilitySample.logical_index;
-    return entry != nullptr && entry->coordinator.vcpu == vcpu.NestedState && vcpu.NestedState != nullptr &&
+    return entry != nullptr && HasNativeNestedHardwareGrant(vcpu) &&
+        entry->coordinator.vcpu == vcpu.NestedState && vcpu.NestedState != nullptr &&
         entry->coordinator.logical_index == cpu && CurrentProcessorIndex() == cpu && HasNativeVmxMsrData(vcpu) &&
         entry->plan_status == knhv::NativeVmcs02Status::Success && entry->programming.Succeeded() &&
         entry->vmcs02_active && !entry->physical_launched && !entry->memory.active && entry->saved_l1 != nullptr &&

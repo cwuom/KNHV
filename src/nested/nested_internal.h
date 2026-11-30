@@ -46,6 +46,7 @@ enum FieldControlKind : u8 {
 
 const FieldRule* FindFieldRule(u32 encoding);
 u32 FieldIndex(const FieldRule* rule);
+u32 MaximumFieldEncodingIndex();
 bool IsCanonicalAddress(u64 value, u32 address_bits);
 bool IsLinearRangeCanonical(const NestedVcpu* vcpu, u64 linear, u32 length);
 bool IsPhysicalAddress(u64 value, u32 address_bits);

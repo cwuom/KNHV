@@ -547,6 +547,11 @@ bool ReadMsrSafe(u32 msr, u64* value);
 bool WriteMsrSafe(u32 msr, u64 value);
 void CaptureNestedCapabilitySample(VcpuContext* vcpu);
 void CaptureNativeNestedHostCapabilities(VcpuContext& vcpu, u64 generation);
+void PrepareNativeNestedHardwareAfterFirstExit(VcpuContext& vcpu, GuestContext& context);
+bool PublishNativeNestedHardwareRuntime();
+void WithdrawNativeNestedHardwareRuntime();
+u64 NativeNestedHardwareGeneration(const VcpuContext& vcpu, const GuestContext* context = nullptr);
+bool HasNativeNestedHardwareGrant(const VcpuContext& vcpu);
 bool InitializeNativeNestedVcpu(VcpuContext* vcpu);
 namespace knhv { struct NativeRetirementSnapshot; }
 bool CompleteNativeOrdinaryInstruction(VcpuContext& vcpu, GuestContext& context, u32 length,

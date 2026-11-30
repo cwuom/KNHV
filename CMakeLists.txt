@@ -203,6 +203,7 @@ set(SOURCES
         src/vmx/native_teardown.cpp
         src/vmx/native_handoff_mapping.cpp
         src/vmx/native_nested_entry.cpp
+        src/vmx/native_nested_runtime.cpp
         src/vmx/native_entry_start.cpp
         src/vmx/native_nmi_delivery.cpp
         src/vmx/native_nmi_kick.cpp
@@ -242,6 +243,7 @@ set(SOURCES
         src/nested/native_msr_exit_binding.cpp
         src/nested/native_vmx_abort.cpp
         src/nested/native_vmx_msrs.cpp
+        src/nested/native_vmx_profile.cpp
         src/nested/native_vmexit.cpp
         src/nested/native_reflection.cpp
         src/nested/native_reflection_commit.cpp
@@ -440,6 +442,7 @@ if(KNHV_BUILD_TESTS)
             tests/native_entry_validation_test.cpp
             tests/native_entry_event_test.cpp
             tests/native_vmx_msrs_test.cpp
+            tests/native_vmx_profile_test.cpp
             tests/native_msr_fault_test.cpp
             tests/native_msr_lists_test.cpp
             tests/native_msr_preflight_test.cpp
@@ -585,6 +588,7 @@ if(KNHV_BUILD_TESTS)
             src/nested/native_msr_exit_binding.cpp
             src/nested/native_vmx_abort.cpp
             src/nested/native_vmx_msrs.cpp
+            src/nested/native_vmx_profile.cpp
             src/nested/native_vmexit.cpp
             src/nested/native_reflection.cpp
             src/nested/native_reflection_commit.cpp

@@ -493,6 +493,14 @@ extern "C" NTSTATUS StartHypervisor() {
             ReleaseCoordinatorAffinity(&coordinatorAffinity, &coordinatorBound);
             return STATUS_NOT_SUPPORTED;
         }
+        if (!IsStartupProcessorCountStable()) {
+            StopHypervisorInternal(true);
+            ReleaseCoordinatorAffinity(&coordinatorAffinity, &coordinatorBound);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        const bool nestedHardwareAvailable = PublishNativeNestedHardwareRuntime();
+        KNHV_PASSIVE_PRINT("[KNHV] nested hardware engine: %s\n",
+            nestedHardwareAvailable ? "available" : "not-available");
         InterlockedExchange(&g_HvLifecycle, kHvLifecycleRunning);
         ReleaseCoordinatorAffinity(&coordinatorAffinity,
                                     &coordinatorBound);
@@ -1008,6 +1016,9 @@ extern "C" NTSTATUS StartHypervisor() {
     // capability observation can take time, so verify the count again before publishing
     if (!IsStartupProcessorCountStable()) return rejectTopologyChange();
     if (!VerifyNativeHostMemoryProbes()) return rejectTopologyChange();
+    const bool nestedHardwareAvailable = PublishNativeNestedHardwareRuntime();
+    KNHV_PASSIVE_PRINT("[KNHV] nested hardware engine: %s\n",
+        nestedHardwareAvailable ? "available" : "not-available");
     InterlockedExchange(&g_HvLifecycle, kHvLifecycleRunning);
     if constexpr (!kUseBroadcastLaunch) {
         KNHV_PASSIVE_PRINT(
@@ -1120,6 +1131,7 @@ void StopHypervisorInternal(bool startRollback) {
         return;
     }
 
+    WithdrawNativeNestedHardwareRuntime();
     if (!StopRuntimeWatchdog()) {
         (void)QuarantineUnresolvedTargetWork();
         return;

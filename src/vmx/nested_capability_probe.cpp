@@ -31,6 +31,7 @@ void BeginNestedCapabilityObservation() {
 }
 
 void ResetNestedCapabilityObservation() {
+    WithdrawNativeNestedHardwareRuntime();
     RtlZeroMemory(&g_NestedCapabilityMatrix,
                   sizeof(g_NestedCapabilityMatrix));
     RtlZeroMemory(&g_NestedRuntimeProfile,

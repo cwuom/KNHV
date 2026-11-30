@@ -10,6 +10,8 @@
 #include "knhv_native_tsc_aux.h"
 #include "knhv_native_host12.h"
 #include "knhv_native_vmx_msrs.h"
+#include "knhv_native_vmx_profile.h"
+#include "knhv_native_nested_runtime.h"
 #include "knhv_native_msr_transfer.h"
 #include "knhv_native_msr_live.h"
 #include "knhv_native_msr_host_runtime.h"
@@ -69,6 +71,10 @@ struct EntryState {
     knhv::NativeTscAuxCommit tsc_aux_commit{};
     knhv::NativeHost12Snapshot host_capabilities{};
     knhv::NativeVmxMsrBank vmx_msrs{};
+    knhv::NativeVmxMsrBank virtual_vmx_msrs{};
+    knhv::NativeNestedEngineBinding hardware_binding{};
+    u64 hardware_grant_generation = 0;
+    u64 hardware_grant_sequence = 0;
     knhv::NativeMsrListPreflight msr_preflight{};
     knhv::NativeExitMsrHardwareCheck exit_msr_hardware{};
     MsrCandidateIdentity msr_identity{};
@@ -145,6 +151,8 @@ void SyncNativeContextShadows(VcpuContext& vcpu, const GuestContext& context);
 bool RestoreNativeNestedVmcs01(VcpuContext& vcpu);
 bool ReadVmcs12Image(void* context, u32 field, u64& value);
 bool ReadNativeRoot01Current(VcpuContext& vcpu, u64& frame);
+bool CheckNativeNestedRootProfile(VcpuContext& vcpu);
+const knhv::NativeVmxMsrBank* NativeVirtualVmxMsrData(const VcpuContext& vcpu);
 bool CaptureNativeMsrLive02(VcpuContext& vcpu, const GuestContext& context, bool prefix_valid);
 bool ApplyCapturedNativeKgs02(VcpuContext& vcpu, GuestContext& context);
 bool ExecuteNativeExitStore02(VcpuContext& vcpu, const GuestContext& context);

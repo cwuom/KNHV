@@ -209,7 +209,8 @@ bool InitializeNativeNestedVcpu(VcpuContext* vcpu) {
         return false;
     }
     knhv::NestedCapabilities capabilities = {};
-    if (!BuildCapabilities(vcpu->NativeEntry->vmx_msrs.capabilities, &capabilities)) {
+    const auto* virtual_msrs = knhv_native::NativeVirtualVmxMsrData(*vcpu);
+    if (virtual_msrs == nullptr || !BuildCapabilities(virtual_msrs->capabilities, &capabilities)) {
         InterlockedExchange(&vcpu->NestedStateReady, 0);
         return false;
     }
@@ -262,6 +263,9 @@ void ResetNativeNestedVcpu(VcpuContext* vcpu) {
     if (vcpu->NestedState != nullptr &&
         !knhv::ResetReleasedNativeNestedModel(*vcpu->NestedState, NativeNestedReleaseSnapshot(*vcpu))) return;
     if (vcpu->NativeEntry != nullptr) {
+        vcpu->NativeEntry->hardware_binding = {};
+        vcpu->NativeEntry->hardware_grant_generation = 0;
+        vcpu->NativeEntry->hardware_grant_sequence = 0;
         vcpu->NativeEntry->live01 = {};
         vcpu->NativeEntry->live02 = {};
         vcpu->NativeEntry->exit_store = {};

@@ -1,0 +1,260 @@
+#include "nested_vmx_internal.h"
+#include "native_host_memory_internal.h"
+
+namespace {
+
+using knhv_native::EntryState;
+using knhv_native::HostMemory;
+using knhv_native::HostWindow;
+
+alignas(8) volatile LONG64 g_native_nested_hardware_generation = 0;
+
+LONG ReadState(const volatile LONG& state) {
+    return InterlockedCompareExchange(const_cast<volatile LONG*>(&state), 0, 0);
+}
+
+u64 OwnerFrame(const VcpuContext& vcpu) {
+    return vcpu.HostStackTop >= VMEXIT_FRAME_SIZE ? vcpu.HostStackTop - VMEXIT_FRAME_SIZE : 0;
+}
+
+bool IsProtectedRange(const HostMemory& memory, u64 physical, u64 length) {
+    if (physical == 0 || length == 0 || physical > ~u64{0} - length ||
+        memory.protected_bytes == nullptr || memory.protected_count > knhv_native::kHostProofCapacity) return false;
+    u32 first = 0, last = memory.protected_count;
+    while (first < last) {
+        const u32 middle = first + (last - first) / 2;
+        if (memory.protected_bytes[middle].end <= physical) first = middle + 1;
+        else last = middle;
+    }
+    return first < memory.protected_count && memory.protected_bytes[first].begin <= physical &&
+        physical + length <= memory.protected_bytes[first].end;
+}
+
+bool IsRegisteredRange(const HostMemory& memory, const void* buffer, u64 length, u64 expected_physical = 0) {
+    const u64 begin = reinterpret_cast<u64>(buffer);
+    if (begin == 0 || length == 0 || begin > ~u64{0} - length || memory.proofs == nullptr ||
+        memory.proof_count == 0 || memory.proof_count > knhv_native::kHostProofCapacity ||
+        (expected_physical != 0 && expected_physical > ~u64{0} - length)) return false;
+    u64 offset = 0;
+    while (offset < length) {
+        bool covered = false;
+        for (u32 index = 0; index < memory.proof_count; ++index) {
+            const auto& proof = memory.proofs[index];
+            const u64 address = begin + offset;
+            if (address < proof.linear || address - proof.linear >= proof.length || (proof.flags & 1U) == 0) continue;
+            const u64 delta = address - proof.linear;
+            const u64 remaining = proof.length - delta;
+            const u64 chunk = length - offset < remaining ? length - offset : remaining;
+            if (proof.physical > ~u64{0} - delta) return false;
+            const u64 physical = proof.physical + delta;
+            if (!IsProtectedRange(memory, physical, chunk) ||
+                (expected_physical != 0 && physical != expected_physical + offset)) return false;
+            offset += chunk;
+            covered = true;
+            break;
+        }
+        if (!covered) return false;
+    }
+    return true;
+}
+
+bool HasRegisteredBuffers(const HostMemory& memory, const VcpuContext& vcpu) {
+    const auto& entry = *vcpu.NativeEntry;
+    const u32 physical_bits = entry.host_capabilities.capabilities.physical_bits;
+    if (physical_bits < 32 || physical_bits > 52 || !knhv::IsNativeVmcsFrame(vcpu.VmcsPhys) ||
+        !knhv::IsNativeVmcsFrame(vcpu.NativeVmcs02Phys) || !knhv::IsNativeVmcsFrame(vcpu.MsrBitmapPhys) ||
+        !knhv::IsNativeVmcsFrame(entry.merged_msr_bitmap_frame) ||
+        !knhv::IsNativeVmcsFrame(entry.entry_msr_shadow_frame) ||
+        (vcpu.VmcsPhys >> physical_bits) != 0 || (vcpu.NativeVmcs02Phys >> physical_bits) != 0 ||
+        (vcpu.MsrBitmapPhys >> physical_bits) != 0 || (entry.merged_msr_bitmap_frame >> physical_bits) != 0 ||
+        entry.entry_msr_shadow_frame > (1ULL << physical_bits) - knhv::kNativeEntryMsrShadowBytes) return false;
+    return IsRegisteredRange(memory, &vcpu, sizeof(vcpu)) &&
+        IsRegisteredRange(memory, &entry, sizeof(entry)) &&
+        IsRegisteredRange(memory, vcpu.NestedState, sizeof(*vcpu.NestedState)) &&
+        IsRegisteredRange(memory, NativeEntryControl(vcpu), sizeof(knhv::NativeVmEntryControl)) &&
+        IsRegisteredRange(memory, reinterpret_cast<const void*>(OwnerFrame(vcpu)), sizeof(GuestContext)) &&
+        IsRegisteredRange(memory, entry.saved_l1, sizeof(GuestContext)) &&
+        IsRegisteredRange(memory, vcpu.VmcsVirt, PAGE_SIZE, vcpu.VmcsPhys) &&
+        IsRegisteredRange(memory, vcpu.NativeVmcs02Virt, PAGE_SIZE, vcpu.NativeVmcs02Phys) &&
+        IsRegisteredRange(memory, vcpu.MsrBitmapVirt, PAGE_SIZE, vcpu.MsrBitmapPhys) &&
+        IsRegisteredRange(memory, entry.merged_msr_bitmap, PAGE_SIZE, entry.merged_msr_bitmap_frame) &&
+        IsRegisteredRange(memory, entry.entry_msr_shadow_buffer, knhv::kNativeEntryMsrShadowBytes,
+            entry.entry_msr_shadow_frame);
+}
+
+bool HasCapabilityIdentity(const HostMemory& memory, const VcpuContext& vcpu, u64 generation, u32 cpu) {
+    const auto& entry = *vcpu.NativeEntry;
+    const auto& sample = vcpu.NestedCapabilitySample;
+    const auto& address = vcpu.NestedProbeAddressSample;
+    const auto& host = entry.host_capabilities;
+    return generation != 0 && sample.generation == generation && sample.logical_index == cpu &&
+        knhv::IsVmxCapabilitySampleUsable(&sample) &&
+        knhv::IsNativeVmxMsrBankUsable(&entry.vmx_msrs, generation, cpu) &&
+        RtlCompareMemory(&entry.vmx_msrs.capabilities, &sample, sizeof(sample)) == sizeof(sample) &&
+        host.ready && host.vmx_misc_known && host.generation == generation && host.logical_index == cpu &&
+        host.vmx_misc == entry.vmx_msrs.values[0x485U - knhv::kNativeVmxMsrFirst] &&
+        address.generation == generation && address.logical_index == cpu &&
+        address.nx == knhv::VmxProbeNxState::Supported && address.physical_bits == host.raw_physical_bits &&
+        address.physical_bits == memory.physical_bits && host.capabilities.physical_bits >= 32 &&
+        host.capabilities.physical_bits <= host.raw_physical_bits;
+}
+
+bool HasIdleWindow(const HostWindow& window, const VcpuContext& vcpu, u32 cpu) {
+    if (window.cpu != cpu || window.vcpu != &vcpu || ReadState(window.ready) != 1 ||
+        ReadState(window.probe_status) != 2 || window.probe_failure != 0 || ReadState(window.busy) != 0) return false;
+    for (u32 slot = 0; slot < 2; ++slot) {
+        if (window.ptes[slot] == nullptr || InterlockedCompareExchange64(window.ptes[slot], 0, 0) != 0) return false;
+    }
+    return true;
+}
+
+knhv::NativeNestedEngineSource BuildEngineSource(VcpuContext& vcpu, GuestContext& context,
+    HostMemory& memory, HostWindow& window, u64 generation, u32 cpu) {
+    auto& entry = *vcpu.NativeEntry;
+    knhv::NativeNestedEngineSource source{&entry.coordinator, NativeEntryControl(vcpu), &entry.virtual_vmx_msrs,
+        reinterpret_cast<u64>(&vcpu), reinterpret_cast<u64>(&context), vcpu.VmcsPhys, vcpu.NativeVmcs02Phys,
+        0, generation, cpu, CurrentProcessorIndex(), 0};
+    if (ReadState(memory.ready) == 1 && knhv::IsNativeVmcsFrame(memory.root) && vcpu.HostCr3 == memory.root &&
+        (__readcr3() & knhv::kNativePagingAddressMask) == memory.root) source.resources |= knhv::kNativeNestedHostMemory;
+    if (HasIdleWindow(window, vcpu, cpu)) source.resources |= knhv::kNativeNestedWindowProbed;
+    if (ReadState(vcpu.NativeVmcs02Verified) == 1 && ReadState(vcpu.VmcsCurrent) == VmcsCurrentStateActive &&
+        knhv_native::ReadNativeRoot01Current(vcpu, source.current_vmcs)) source.resources |= knhv::kNativeNestedVmcsVerified;
+    if (HasRegisteredBuffers(memory, vcpu)) source.resources |= knhv::kNativeNestedBuffersRegistered;
+    if (CanReleaseNativeNestedEntry(vcpu) && CanReleaseNativeL2Probe(vcpu) &&
+        ReadState(vcpu.NativeL2NmiPending) == 0) source.resources |= knhv::kNativeNestedNmiReusable;
+    if (HasCapabilityIdentity(memory, vcpu, generation, cpu)) source.resources |= knhv::kNativeNestedCapabilityIdentity;
+    if (knhv::IsNativeVmxMsrBankUsable(&entry.virtual_vmx_msrs, generation, cpu))
+        source.resources |= knhv::kNativeNestedProjectionValid;
+    if (source.resources == (knhv::kNativeNestedRequiredResources & ~knhv::kNativeNestedRootProfile) &&
+        knhv_native::CheckNativeNestedRootProfile(vcpu)) source.resources |= knhv::kNativeNestedRootProfile;
+    return source;
+}
+
+bool BindHardwareAdmission(EntryState& entry) {
+    const auto& sample = entry.virtual_vmx_msrs.capabilities;
+    const u64 features = knhv::GetVmxCapabilityFeatureFlags(&sample);
+    knhv::NestedLayerOffer offer{};
+    offer.size = sizeof(offer);
+    offer.version = knhv::kNestedLayerContractVersion;
+    offer.flags = knhv::kNestedLayerEngineReady | knhv::kNestedLayerForwardsNested;
+    offer.generation = entry.coordinator.epoch;
+    offer.exposed_features = offer.forwarded_features = features;
+    offer.exposed_ept_vpid_caps = offer.forwarded_ept_vpid_caps = sample.ept_vpid_cap;
+    knhv::NestedAdmissionRequest request{};
+    request.size = sizeof(request);
+    request.version = knhv::kNestedLayerContractVersion;
+    request.child_layer = 1;
+    request.expected_generation = entry.coordinator.epoch;
+    request.required_features = features;
+    request.required_ept_vpid_caps = sample.ept_vpid_cap;
+    knhv::NestedAdmissionDecision admission{};
+    return knhv::EvaluateNestedAdmission(&offer, &request, &admission) == knhv::NestedAdmissionState::Admitted &&
+        admission.flags == 0 && knhv::BindNestedAdmission(entry.coordinator.vcpu, &admission);
+}
+
+bool IsBindingLive(const VcpuContext& vcpu, u64 generation, u32 cpu) {
+    if (vcpu.NativeEntry == nullptr || vcpu.NestedState == nullptr || ReadState(vcpu.NestedStateReady) != 1 ||
+        vcpu.NestedCapabilitySample.generation != generation || vcpu.NestedCapabilitySample.logical_index != cpu) return false;
+    const auto& entry = *vcpu.NativeEntry;
+    const auto& binding = entry.hardware_binding;
+    return binding.coordinator == &entry.coordinator && binding.model == vcpu.NestedState && binding.cpu == cpu &&
+        binding.vmcs01 == vcpu.VmcsPhys && binding.vmcs02 == vcpu.NativeVmcs02Phys && binding.frame == OwnerFrame(vcpu) &&
+        knhv::IsNativeNestedEngineLive(binding, entry.virtual_vmx_msrs, reinterpret_cast<u64>(&vcpu), generation);
+}
+
+bool IsCurrentOwner(const VcpuContext& vcpu, u32 cpu) {
+    return g_VcpuData != nullptr && cpu < g_ProcessorCount && &g_VcpuData[cpu] == &vcpu && CurrentProcessorIndex() == cpu;
+}
+
+}  // namespace
+
+void PrepareNativeNestedHardwareAfterFirstExit(VcpuContext& vcpu, GuestContext& context) {
+    if constexpr (KNHV_NATIVE_HOST_MEMORY) {
+        if (ReadState(g_HvLifecycle) != kHvLifecycleStarting || ReadState(vcpu.VmExitCount) != 1 ||
+            vcpu.NativeEntry == nullptr || vcpu.NestedState == nullptr || vcpu.NativeEntry->hardware_binding.ready ||
+            context.HaltVm != 0 || context.AbortVm != 0 || reinterpret_cast<u64>(&context) != OwnerFrame(vcpu)) return;
+        const u32 cpu = vcpu.NestedCapabilitySample.logical_index;
+        auto* memory = knhv_native::g_native_host_memory;
+        if (!IsCurrentOwner(vcpu, cpu) || memory == nullptr || memory->cpu_count != g_ProcessorCount ||
+            cpu >= memory->cpu_count || cpu >= knhv_native::kHostCpuCapacity || memory->windows[cpu] == nullptr ||
+            ReadState(vcpu.State) != VcpuLaunched || ReadState(vcpu.NestedStateReady) != 1) return;
+        const u64 generation = static_cast<u64>(InterlockedCompareExchange64(&g_NestedCapabilityGeneration, 0, 0));
+        auto source = BuildEngineSource(vcpu, context, *memory, *memory->windows[cpu], generation, cpu);
+        knhv::NativeNestedEngineBinding binding{};
+        if (!knhv::BindNativeNestedEngine(source, binding) || !BindHardwareAdmission(*vcpu.NativeEntry)) return;
+        binding.ready = false;
+        vcpu.NativeEntry->hardware_binding = binding;
+        MemoryBarrier();
+        vcpu.NativeEntry->hardware_binding.ready = true;
+    }
+}
+
+bool PublishNativeNestedHardwareRuntime() {
+    if constexpr (KNHV_NATIVE_HOST_MEMORY) {
+        if (ReadState(g_HvLifecycle) != kHvLifecycleStarting) return false;
+        WithdrawNativeNestedHardwareRuntime();
+        const u32 expected = ExpectedLaunchProcessorCount();
+        const u64 generation = static_cast<u64>(InterlockedCompareExchange64(&g_NestedCapabilityGeneration, 0, 0));
+        const auto* memory = knhv_native::g_native_host_memory;
+        if (g_VcpuData == nullptr || expected == 0 || expected != g_ProcessorCount || generation == 0 ||
+            expected != KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) || memory == nullptr ||
+            ReadState(memory->ready) != 1 || memory->cpu_count != expected || expected > knhv_native::kHostCpuCapacity ||
+            !knhv::IsVmxCapabilityMatrixValid(&g_NestedCapabilityMatrix) ||
+            g_NestedCapabilityMatrix.expected_count != expected || g_NestedCapabilityMatrix.valid_count != expected ||
+            g_NestedCapabilityMatrix.generation != generation) return false;
+        for (u32 cpu = 0; cpu < expected; ++cpu) {
+            const auto& vcpu = g_VcpuData[cpu];
+            if (!ShouldLaunchOnThisProcessor(cpu) || ReadState(vcpu.State) != VcpuLaunched ||
+                !IsBindingLive(vcpu, generation, cpu) || memory->windows[cpu] == nullptr ||
+                !HasIdleWindow(*memory->windows[cpu], vcpu, cpu) || !CanReleaseNativeNestedEntry(vcpu) ||
+                !knhv::AreNativeNestedProfilesEqual(g_VcpuData[0].NativeEntry->virtual_vmx_msrs,
+                    vcpu.NativeEntry->virtual_vmx_msrs)) return false;
+        }
+        knhv::NestedRuntimeProfile candidate{};
+        if (!knhv::BuildNestedRuntimeProfile(&g_NestedCapabilityMatrix, true, &candidate) ||
+            !knhv::IsNestedRuntimeProfileValid(&candidate) ||
+            candidate.state != static_cast<u32>(knhv::NestedRuntimeState::ExecutableCandidate) ||
+            ReadState(g_HvLifecycle) != kHvLifecycleStarting ||
+            expected != KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS)) return false;
+        g_NestedRuntimeProfile = candidate;
+        MemoryBarrier();
+        InterlockedExchange64(&g_native_nested_hardware_generation, static_cast<LONG64>(generation));
+        return true;
+    } else {
+        return false;
+    }
+}
+
+void WithdrawNativeNestedHardwareRuntime() {
+    InterlockedExchange64(&g_native_nested_hardware_generation, 0);
+}
+
+u64 NativeNestedHardwareGeneration(const VcpuContext& vcpu, const GuestContext* context) {
+    if constexpr (KNHV_NATIVE_HOST_MEMORY) {
+        if (ReadState(g_HvLifecycle) != kHvLifecycleRunning) return 0;
+        const u64 generation = static_cast<u64>(InterlockedCompareExchange64(&g_native_nested_hardware_generation, 0, 0));
+        if (generation == 0 || !IsCurrentOwner(vcpu, vcpu.NestedCapabilitySample.logical_index) ||
+            !IsBindingLive(vcpu, generation, vcpu.NestedCapabilitySample.logical_index) ||
+            (context != nullptr && vcpu.NativeEntry->hardware_binding.frame != reinterpret_cast<u64>(context))) return 0;
+        MemoryBarrier();
+        return ReadState(g_HvLifecycle) == kHvLifecycleRunning &&
+            InterlockedCompareExchange64(&g_native_nested_hardware_generation, 0, 0) == static_cast<LONG64>(generation)
+                ? generation : 0;
+    } else {
+        return 0;
+    }
+}
+
+bool HasNativeNestedHardwareGrant(const VcpuContext& vcpu) {
+    if constexpr (KNHV_NATIVE_HOST_MEMORY) {
+        if (vcpu.NativeEntry == nullptr) return false;
+        const auto& entry = *vcpu.NativeEntry;
+        const auto& ticket = entry.ticket;
+        return knhv::IsNativeNestedPreparedGrant(entry.hardware_binding, entry.virtual_vmx_msrs,
+            reinterpret_cast<u64>(&vcpu), entry.hardware_grant_generation, entry.hardware_grant_sequence,
+            entry.coordinator, ticket) && IsCurrentOwner(vcpu, ticket.logical_index) &&
+            IsBindingLive(vcpu, entry.hardware_grant_generation, ticket.logical_index);
+    } else {
+        return false;
+    }
+}

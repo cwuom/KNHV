@@ -2,6 +2,9 @@
 #include "knhv_native_vmcs02.h"
 #include "knhv_native_host12.h"
 #include "knhv_nested_entry.h"
+#include "knhv_native_vmx_profile.h"
+#include "knhv_native_vmexit.h"
+#include "knhv_native_reflection.h"
 #include "nested_test_fixture.h"
 #include "../src/nested/nested_internal.h"
 
@@ -125,6 +128,252 @@ struct PhysicalOps {
     }
     bool InvalidateEpt(u64 value) { invalidated = value; return !fail_invalidate; }
 };
+
+bool BindVirtualProfile(Vmcs02Fixture& fixture, NativeVmxMsrBank& projected) {
+    auto raw = BuildTestNativeVmxMsrBank();
+    const VmxControlCapability* source[] = {&fixture.caps.pin_controls,
+        &fixture.caps.primary_controls, &fixture.caps.secondary_controls,
+        &fixture.caps.entry_controls, &fixture.caps.exit_controls};
+    VmxControlCapability* target[] = {&raw.capabilities.pin_controls,
+        &raw.capabilities.primary_controls, &raw.capabilities.secondary_controls,
+        &raw.capabilities.entry_controls, &raw.capabilities.exit_controls};
+    for (u32 index = 0; index < 5; ++index) {
+        target[index]->allowed_one = source[index]->allowed_one;
+        target[index]->mandatory_one = source[index]->mandatory_one;
+    }
+    raw.capabilities.ept_vpid_cap = fixture.caps.ept_vpid_cap;
+    fixture.caps = raw.capabilities;
+    fixture.input.virtual_vmx_msrs = &projected;
+    return BuildNativeNestedVmxProfile(raw, raw.capabilities.generation,
+        raw.capabilities.logical_index, projected);
+}
+
+void CheckVirtualControlContract(TestState& state) {
+    Vmcs02Fixture baseline;
+    NativeVmxMsrBank projected{};
+    const bool bound = BindVirtualProfile(baseline, projected);
+    Check(state, "native02 a matching projected bank permits the existing physical entry plan",
+        bound && baseline.Build() == NativeVmcs02Status::Success);
+    Vmcs02Fixture host64;
+    NativeVmxMsrBank host64_profile{};
+    const bool host_bound = BindVirtualProfile(host64, host64_profile);
+    host64.l1[kVmcsFieldExitControls] &= ~(1ULL << 9);
+    Check(state, "native02 missing virtual mandatory HOST64 is invalid control even when raw physical controls allow zero",
+        host_bound && host64.Build() == NativeVmcs02Status::InvalidControl &&
+        host64.plan.failure_field == kVmcsFieldExitControls &&
+        host64.plan.image.count == 0 && host64.plan.ept_pointer == 0);
+    bool hidden = true;
+    for (const auto field : {kVmcsFieldPinControls, kVmcsFieldPrimaryControls,
+             kVmcsFieldSecondaryControls, kVmcsFieldEntryControls, kVmcsFieldExitControls}) {
+        Vmcs02Fixture fixture;
+        NativeVmxMsrBank profile{};
+        hidden &= BindVirtualProfile(fixture, profile);
+        const u64 bit = field == kVmcsFieldPinControls ? 1ULL << 6 :
+            field == kVmcsFieldPrimaryControls ? 1ULL << 17 :
+            field == kVmcsFieldSecondaryControls ? 1ULL << 13 :
+            field == kVmcsFieldEntryControls ? 1ULL << 22 : 1ULL << 31;
+        fixture.l1[field] |= bit;
+        hidden &= fixture.Build() == NativeVmcs02Status::InvalidControl &&
+            fixture.plan.failure_field == field && fixture.plan.image.count == 0;
+    }
+    Check(state, "native02 virtual hidden control bits fail error seven classification before physical support policy",
+        hidden);
+    bool invalid_bank = true;
+    for (u32 damage = 0; damage < 4; ++damage) {
+        Vmcs02Fixture fixture;
+        NativeVmxMsrBank profile{};
+        invalid_bank &= BindVirtualProfile(fixture, profile);
+        if (damage == 0) ++profile.capabilities.generation;
+        if (damage == 1) ++profile.capabilities.logical_index;
+        if (damage == 2) profile.data_ready = false;
+        if (damage == 3) profile.present = 0;
+        invalid_bank &= fixture.Build() == NativeVmcs02Status::InvalidBinding &&
+            fixture.plan.image.count == 0 && fixture.plan.ept_pointer == 0;
+    }
+    Check(state, "native02 rejects stale foreign unavailable and inconsistent projected banks before publishing fields",
+        invalid_bank);
+    Vmcs02Fixture physical;
+    NativeVmxMsrBank physical_profile{};
+    const bool physical_bound = BindVirtualProfile(physical, physical_profile);
+    physical.caps.secondary_controls.allowed_one &= ~(1ULL << 3);
+    Check(state, "native02 virtual admission cannot authorize controls unavailable in the physical CPU",
+        physical_bound && physical.Build() == NativeVmcs02Status::InvalidControl &&
+        physical.plan.failure_field == kVmcsFieldSecondaryControls);
+    Vmcs02Fixture replacement;
+    NativeVmxMsrBank replacement_profile{};
+    const bool first = BindVirtualProfile(replacement, replacement_profile) &&
+        replacement.Build() == NativeVmcs02Status::Success;
+    replacement.l1[kVmcsFieldPinControls] |= 1U << 6;
+    Check(state, "native02 a rejected virtual control replacement clears an already built physical image",
+        first && replacement.Build() == NativeVmcs02Status::InvalidControl &&
+        replacement.plan.image.count == 0 && replacement.plan.ept_pointer == 0);
+}
+
+void SetActivityHost(Vmcs02Fixture& fixture) {
+    constexpr u64 kernel = 0xFFFF800000001000ULL;
+    fixture.l1[kVmcsFieldHostCr0] = 0x80010033;
+    fixture.l1[kVmcsFieldHostCr3] = 0x1000;
+    fixture.l1[kVmcsFieldHostCr4] = 0x2060;
+    for (const auto field : {kVmcsFieldHostEsSelector, kVmcsFieldHostSsSelector,
+             kVmcsFieldHostDsSelector, kVmcsFieldHostFsSelector, kVmcsFieldHostGsSelector})
+        fixture.l1[field] = 0;
+    fixture.l1[kVmcsFieldHostCsSelector] = 0x10;
+    fixture.l1[kVmcsFieldHostTrSelector] = 0x40;
+    for (const auto field : {kVmcsFieldHostFsBase, kVmcsFieldHostGsBase,
+             kVmcsFieldHostTrBase, kVmcsFieldHostGdtrBase, kVmcsFieldHostIdtrBase,
+             kVmcsFieldHostSysenterEsp, kVmcsFieldHostSysenterEip,
+             kVmcsFieldHostRip, kVmcsFieldHostRsp})
+        fixture.l1[field] = kernel + 0x1000ULL * (field & 0xFFU);
+    fixture.l1[kVmcsFieldHostSysenterCs] = 0x10;
+}
+
+void SetActivityCandidate(Vmcs02Fixture& fixture, u32 activity, bool ia32e) {
+    fixture.l1[kVmcsFieldGuestActivityState] = activity;
+    fixture.l1[kVmcsFieldEntryControls] |= (1U << 14) | (1U << 15);
+    if (!ia32e) fixture.l1[kVmcsFieldEntryControls] &= ~(1ULL << 9);
+    fixture.l1[kVmcsFieldExitControls] = 1U << 9;
+    fixture.l1[kVmcsFieldGuestPat] = 0x0007040600070406ULL;
+    fixture.l1[kVmcsFieldGuestEfer] = ia32e ? 0xD00 : 0x800;
+    for (u32 index = 0; index < 4; ++index)
+        fixture.l1[kVmcsFieldGuestPdptr0 + index * 2] = 0;
+    SetActivityHost(fixture);
+}
+
+NativeVmexitStatus CaptureActivityFailure(PhysicalOps& physical,
+                                        NativeVmexitCapture& capture) {
+    physical.fields[kVmcsFieldExitReason] = 0x80000021U;
+    physical.fields[kVmcsFieldExitQualification] = 0;
+    physical.fail_read = kVmcsFieldGuestActivityState;
+    const NativeVmexitSource source{&physical,
+        [](void* context, u32 field, u64& value) {
+            return static_cast<PhysicalOps*>(context)->ReadField(field, value);
+        },
+        [](void* context, u64& value) {
+            return static_cast<PhysicalOps*>(context)->ReadCurrent(value);
+        }, kVmcs02};
+    return CaptureNativeVmexit(source, capture);
+}
+
+void CheckVirtualActivityContract(TestState& state) {
+    for (const bool ia32e : {false, true}) {
+        for (u32 activity = 1; activity <= 3; ++activity) {
+            Vmcs02Fixture fixture;
+            NativeVmxMsrBank projected{};
+            SetActivityCandidate(fixture, activity, ia32e);
+            const bool built = BindVirtualProfile(fixture, projected) &&
+                fixture.Build() == NativeVmcs02Status::Success;
+            const auto entry12 = fixture.l1[kVmcsFieldEntryControls];
+            const auto exit12 = fixture.l1[kVmcsFieldExitControls];
+            Check(state, "native02 hidden virtual activity requests force a hardware guest state failure without editing VMCS12 controls",
+                built && fixture.plan.forced_activity_failure &&
+                fixture.Value(kVmcsFieldGuestActivityState) == 4 &&
+                fixture.l1[kVmcsFieldGuestActivityState] == activity &&
+                fixture.plan.virtual_entry == entry12 && fixture.plan.virtual_exit == exit12);
+            Check(state, "native02 forced activity failure keeps inherited PAT EFER and CET determinate across unordered guest state loading",
+                built && fixture.Value(kVmcsFieldGuestPat) == kPat01 &&
+                fixture.Value(kVmcsFieldGuestEfer) == (ia32e ? 0xD01U : 0x801U) &&
+                fixture.Value(kVmcsFieldGuestSCet) == 0 &&
+                fixture.Value(kVmcsFieldGuestSsp) == 0 &&
+                fixture.Value(kVmcsFieldGuestInterruptSspTable) == 0);
+            PhysicalOps physical;
+            NativeVmexitCapture capture{};
+            NativeVmcsImage update{};
+            const bool programmed = built &&
+                ProgramNativeVmcs02(physical, kVmcs01, kVmcs02, fixture.plan).Succeeded();
+            const bool captured = programmed &&
+                CaptureActivityFailure(physical, capture) == NativeVmexitStatus::Success;
+            const NativeVmexitUpdateSource update_source{&fixture, Vmcs02Fixture::Read12,
+                &fixture.plan.image, fixture.plan.virtual_exit};
+            const bool updated = captured && BuildNativeVmexitUpdate12(capture,
+                update_source, update) == NativeVmexitStatus::Success;
+            u64 unused = 0;
+            Check(state, "native02 late failure capture and VMCS12 update never expose poisoned activity or unsaved guest MSRs",
+                updated && capture.entry_failure && capture.guest.count == 0 &&
+                !update.Get(kVmcsFieldGuestActivityState, unused) &&
+                !update.Get(kVmcsFieldGuestPat, unused) &&
+                fixture.l1[kVmcsFieldGuestActivityState] == activity &&
+                fixture.l1[kVmcsFieldGuestPat] == 0x0007040600070406ULL &&
+                fixture.l1[kVmcsFieldGuestEfer] == (ia32e ? 0xD00U : 0x800U));
+            NativeHost12Capabilities host_caps{48, 48, 0xD01, 0, true, true, true};
+            NativeHost12Result host{};
+            const bool validated = ValidateNativeHost12(fixture.input,
+                host_caps, 0xD01, host) == NativeHost12Status::Valid;
+            const NativeReflectionInput reflection_input{&host, &capture,
+                &fixture.source, &fixture.plan, &fixture.caps,
+                {0x80010033, 0x1000, 0x2060, true}, 48};
+            NativeReflectionPlan reflection{};
+            u64 pat = 0, efer = 0, cet = ~u64{0};
+            Check(state, "native02 forced reason33 follows the existing host reflection inheritance proof to resume L1",
+                updated && validated && BuildNativeReflectionPlan(reflection_input,
+                    reflection) == NativeReflectionStatus::Success &&
+                reflection.image.Get(kVmcsFieldGuestPat, pat) && pat == kPat01 &&
+                reflection.image.Get(kVmcsFieldGuestEfer, efer) && efer == 0xD01 &&
+                reflection.image.Get(kVmcsFieldGuestSCet, cet) && cet == 0);
+        }
+    }
+    for (const u32 activity : {0U, 4U, 0xFFFFFFFFU}) {
+        Vmcs02Fixture fixture;
+        NativeVmxMsrBank projected{};
+        fixture.l1[kVmcsFieldGuestActivityState] = activity;
+        Check(state, "native02 active and already invalid activity values retain their original hardware validation behavior",
+            BindVirtualProfile(fixture, projected) &&
+            fixture.Build() == NativeVmcs02Status::Success &&
+            !fixture.plan.forced_activity_failure &&
+            fixture.Value(kVmcsFieldGuestActivityState) == activity);
+    }
+    Vmcs02Fixture explicit_loads;
+    NativeVmxMsrBank explicit_profile{};
+    SetActivityCandidate(explicit_loads, 1, true);
+    explicit_loads.l1[kVmcsFieldExitControls] |=
+        (1U << 19) | (1U << 21) | (1U << 28);
+    Check(state, "native02 forced activity failure leaves candidate MSRs intact when HOST12 explicitly loads those fields",
+        BindVirtualProfile(explicit_loads, explicit_profile) &&
+        explicit_loads.Build() == NativeVmcs02Status::Success &&
+        explicit_loads.plan.forced_activity_failure &&
+        explicit_loads.Value(kVmcsFieldGuestPat) == 0x0007040600070406ULL &&
+        explicit_loads.Value(kVmcsFieldGuestEfer) == 0xD00 &&
+        explicit_loads.Value(kVmcsFieldGuestSCet) == 8);
+    bool mixed_loads = true;
+    for (const u32 load : {1U << 19, 1U << 21, 1U << 28}) {
+        Vmcs02Fixture fixture;
+        NativeVmxMsrBank projected{};
+        SetActivityCandidate(fixture, 1, true);
+        fixture.l1[kVmcsFieldExitControls] |= load;
+        mixed_loads &= BindVirtualProfile(fixture, projected) &&
+            fixture.Build() == NativeVmcs02Status::Success &&
+            fixture.plan.forced_activity_failure &&
+            fixture.Value(kVmcsFieldGuestPat) ==
+                (load == (1U << 19) ? 0x0007040600070406ULL : kPat01) &&
+            fixture.Value(kVmcsFieldGuestEfer) ==
+                (load == (1U << 21) ? 0xD00U : 0xD01U) &&
+            fixture.Value(kVmcsFieldGuestSCet) == (load == (1U << 28) ? 8U : 0U);
+    }
+    Check(state, "native02 each forced failure MSR retains candidate state only when its matching HOST12 load is enabled",
+        mixed_loads);
+    explicit_loads.l1[kVmcsFieldEptPointer] |= 1U << 7;
+    Check(state, "native02 a later invalid EPT control clears the prior activity failure proof and executable image",
+        explicit_loads.Build() == NativeVmcs02Status::InvalidControl &&
+        !explicit_loads.plan.forced_activity_failure &&
+        explicit_loads.plan.image.count == 0 && explicit_loads.plan.ept_pointer == 0);
+    Vmcs02Fixture raw;
+    SetActivityCandidate(raw, 1, true);
+    Check(state, "native02 null virtual profile preserves inactive template state and original candidate MSRs",
+        raw.Build() == NativeVmcs02Status::Success &&
+        !raw.plan.forced_activity_failure &&
+        raw.Value(kVmcsFieldGuestActivityState) == 1 &&
+        raw.Value(kVmcsFieldGuestPat) == 0x0007040600070406ULL &&
+        raw.Value(kVmcsFieldGuestEfer) == 0xD00 && raw.Value(kVmcsFieldGuestSCet) == 8);
+    Vmcs02Fixture active;
+    NativeVmxMsrBank active_profile{};
+    SetActivityCandidate(active, 0, true);
+    Check(state, "native02 active virtual guests keep their candidate PAT EFER and CET when HOST12 inherits them",
+        BindVirtualProfile(active, active_profile) &&
+        active.Build() == NativeVmcs02Status::Success &&
+        !active.plan.forced_activity_failure &&
+        active.Value(kVmcsFieldGuestActivityState) == 0 &&
+        active.Value(kVmcsFieldGuestPat) == 0x0007040600070406ULL &&
+        active.Value(kVmcsFieldGuestEfer) == 0xD00 && active.Value(kVmcsFieldGuestSCet) == 8);
+}
 
 void CheckImages(TestState& state) {
     Vmcs02Fixture fixture;
@@ -831,6 +1080,8 @@ void CheckMsrListControls(TestState& state) {
 }  // namespace
 
 void RunNativeVmcs02Contract(TestState& state) {
+    CheckVirtualControlContract(state);
+    CheckVirtualActivityContract(state);
     CheckImages(state);
     CheckExternalInterrupts(state);
     CheckLegacyGuests(state);
