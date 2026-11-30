@@ -369,6 +369,16 @@ void RunNativeEntryStartContract(const fs::path& root, TestState& state) {
     CheckHardwareRootProfile(state);
     CheckHardwareGrant(state);
     CheckCommit(state); CheckRejected(state); CheckFailures(state);
+    const auto publication = ReadText(root / "src/vmx/native_nested_runtime.cpp", state);
+    Check(state, "hardware publication summarizes projected samples after complete raw and whole bank checks",
+        ContainsInOrder(publication, {"bool PublishNativeNestedHardwareRuntime()",
+            "knhv::IsVmxCapabilityMatrixValid(&g_NestedCapabilityMatrix)",
+            "knhv::AreNativeNestedProfilesEqual(",
+            "if (!BuildProjectedHardwareRuntimeProfile(expected, candidate)",
+            "knhv::NestedRuntimeState::ExecutableCandidate", "g_NestedRuntimeProfile = candidate"}) &&
+        ContainsInOrder(publication, {"bool BuildProjectedHardwareRuntimeProfile(",
+            "ExAllocatePool2(", "virtual_vmx_msrs.capabilities",
+            "knhv::BuildNativeNestedProjectedRuntimeProfile(", "ExFreePoolWithTag(samples, TAG_HV00)"}));
     NestedResult allowed{};
     allowed.status = HvStatus::Success;
     allowed.action = NestedAction::EnterL2;

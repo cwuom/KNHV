@@ -95,6 +95,7 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeL2RootContract(state);
     RunNativeVmEntryContract(state);
     RunNativeEntryStartContract(options.root, state);
+    RunNativePublishedProfileContract(state);
     RunNativeHostPagingContract(state);
     RunNativeHostStateContract(options.root, state);
     RunNativeMemoryContract(options.root, state);

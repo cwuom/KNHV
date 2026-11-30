@@ -486,6 +486,7 @@ if(KNHV_BUILD_TESTS)
             tests/native_l2_root_test.cpp
             tests/native_vm_entry_test.cpp
             tests/native_entry_start_test.cpp
+            tests/native_published_profile_test.cpp
             tests/native_host_paging_test.cpp
             tests/native_host_state_test.cpp
             tests/native_memory_test.cpp

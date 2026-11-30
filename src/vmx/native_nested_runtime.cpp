@@ -244,6 +244,25 @@ bool IsCurrentOwner(const VcpuContext& vcpu, u32 cpu) {
     return g_VcpuData != nullptr && cpu < g_ProcessorCount && &g_VcpuData[cpu] == &vcpu && CurrentProcessorIndex() == cpu;
 }
 
+bool BuildProjectedHardwareRuntimeProfile(u32 expected, knhv::NestedRuntimeProfile& candidate) {
+    knhv::InitializeNestedRuntimeProfile(&candidate);
+    const SIZE_T bytes = sizeof(knhv::VmxCapabilitySample) * expected;
+    auto* samples = static_cast<knhv::VmxCapabilitySample*>(ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, bytes, TAG_HV00));
+    if (samples == nullptr) {
+        KNHV_PASSIVE_PRINT("[KNHV] nested engine projected samples unavailable: processors=%u bytes=%llu\n",
+            expected, static_cast<u64>(bytes));
+        return false;
+    }
+    // the caller checks whole bank equality before summarizing the contract exposed to L1
+    for (u32 cpu = 0; cpu < expected; ++cpu)
+        samples[cpu] = g_VcpuData[cpu].NativeEntry->virtual_vmx_msrs.capabilities;
+    const bool built = knhv::BuildNativeNestedProjectedRuntimeProfile(
+        g_NestedCapabilityMatrix, samples, expected, candidate);
+    ExFreePoolWithTag(samples, TAG_HV00);
+    return built;
+}
+
 }  // namespace
 
 void PrepareNativeNestedHardwareAfterFirstExit(VcpuContext& vcpu, GuestContext& context) {
@@ -310,7 +329,7 @@ bool PublishNativeNestedHardwareRuntime() {
                     vcpu.NativeEntry->virtual_vmx_msrs)) return ReportBindingFailure(vcpu, cpu, generation);
         }
         knhv::NestedRuntimeProfile candidate{};
-        if (!knhv::BuildNestedRuntimeProfile(&g_NestedCapabilityMatrix, true, &candidate) ||
+        if (!BuildProjectedHardwareRuntimeProfile(expected, candidate) ||
             !knhv::IsNestedRuntimeProfileValid(&candidate) ||
             candidate.state != static_cast<u32>(knhv::NestedRuntimeState::ExecutableCandidate) ||
             ReadState(g_HvLifecycle) != kHvLifecycleStarting ||

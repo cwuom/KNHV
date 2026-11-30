@@ -4,6 +4,7 @@
 #include "knhv_native_vmcs02.h"
 #include "knhv_native_vmx_msrs.h"
 #include "knhv_nested_entry.h"
+#include "knhv_nested_runtime.h"
 
 namespace knhv {
 
@@ -98,6 +99,24 @@ inline bool AreNativeNestedProfilesEqual(const NativeVmxMsrBank& left, const Nat
         left.capabilities.vmx_basic != right.capabilities.vmx_basic) return false;
     for (u32 index = 0; index < kNativeVmxMsrCount; ++index)
         if (left.values[index] != right.values[index]) return false;
+    return true;
+}
+
+// the caller proves whole-bank equality because samples contain only the capability summary
+inline bool BuildNativeNestedProjectedRuntimeProfile(const VmxCapabilityMatrix& observed,
+    const VmxCapabilitySample* projected, u32 sample_count, NestedRuntimeProfile& profile) {
+    profile = {};
+    if (!IsVmxCapabilityMatrixValid(&observed) || observed.expected_count == 0 ||
+        observed.sample_count != observed.expected_count || observed.valid_count != observed.expected_count ||
+        observed.generation == 0 || sample_count != observed.expected_count) return false;
+    VmxCapabilityMatrix matrix{};
+    if (!BuildVmxCapabilityMatrix(projected, sample_count, observed.expected_count, &matrix) ||
+        !IsVmxCapabilityMatrixValid(&matrix) || matrix.generation != observed.generation ||
+        (matrix.feature_union & ~observed.feature_intersection) != 0 ||
+        (matrix.ept_vpid_union & ~observed.ept_vpid_intersection) != 0) return false;
+    NestedRuntimeProfile candidate{};
+    if (!BuildNestedRuntimeProfile(&matrix, true, &candidate)) return false;
+    profile = candidate;
     return true;
 }
 

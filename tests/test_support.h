@@ -104,6 +104,7 @@ void RunNativeL2ExecutionContract(TestState& state);
 void RunNativeL2RootContract(TestState& state);
 void RunNativeVmEntryContract(TestState& state);
 void RunNativeEntryStartContract(const fs::path& root, TestState& state);
+void RunNativePublishedProfileContract(TestState& state);
 void RunNativeHostPagingContract(TestState& state);
 void RunNativeHostStateContract(const fs::path& root, TestState& state);
 void RunNativeMemoryContract(const fs::path& root, TestState& state);
