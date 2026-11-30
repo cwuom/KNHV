@@ -514,6 +514,7 @@ if(KNHV_BUILD_TESTS)
             tests/native_xstate_cpuid_test.cpp
             tests/native_xstate_transition_test.cpp
             tests/native_xstate_preservation_test.cpp
+            tests/native_cet_supervisor_state_test.cpp
             tests/native_xstate_transfer_test.cpp
             tests/native_xstate_transfer_asm.asm
             tests/launch_rejection_test.cpp

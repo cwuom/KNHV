@@ -111,6 +111,7 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeXstateCpuidContract(state);
     RunNativeXstateTransitionContract(state);
     RunNativeXstatePreservationContract(state);
+    RunNativeCetSupervisorStateContract(state);
     RunNativeXstateTransferContract(state);
     RunLaunchRejectionContract(options.root, state);
     RunNestedEntryContract(state);

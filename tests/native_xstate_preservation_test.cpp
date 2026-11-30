@@ -10,7 +10,7 @@ using Status = XstatePreservationStatus;
 using Format = XstatePreservationFormat;
 
 struct Fixture {
-    u64 user = 0x207, supervisor = 0x19900;
+    u64 user = 0x207, supervisor = 0x18900;
     u32 features = 0xF;
     std::array<CpuidResult, 63> components{};
     Fixture() {
@@ -35,8 +35,9 @@ struct Fixture {
     }
 };
 
-XstateCapabilities Capabilities() {
+XstateCapabilities Capabilities(bool supervisor_cet = false) {
     Fixture fixture;
+    if (supervisor_cet) fixture.supervisor |= 1ULL << 12;
     XstateCapabilities caps{};
     CaptureXstateCapabilities(Fixture::Read, &fixture, caps);
     return caps;
@@ -205,6 +206,88 @@ void CheckPerCpu(TestState& state) {
         ValidateXstatePreservationCpu(sealed, plan, sealed, request) == Status::InvalidInput);
 }
 
+void CheckSupervisorCet(TestState& state) {
+    const auto caps = Capabilities(true);
+    auto request = Request();
+    XstatePreservationPlan plan{};
+    const bool built = BuildXstatePreservationPlan(caps, request, plan) == Status::Success;
+    Check(state, "private CET_S preservation includes physical component12 without changing native Hss",
+        built && plan.host_supervisor == 0x900 && plan.supervisor == 0x1900 &&
+        plan.native_layout.compacted_bytes == 976 && plan.private_layout.compacted_bytes == 1008 &&
+        plan.private_layout.standard_bytes == 2696 && plan.image_bytes == 1008);
+    Check(state, "a sealed CET_S preservation plan validates the full private supervisor descriptor set",
+        built && ValidateXstatePreservationCpu(caps, plan, caps, request) == Status::Success);
+    request.host_supervisor = 0; request.native_compacted_bytes = 832;
+    Check(state, "an empty native supervisor selector still preserves only physical CET_S privately",
+        BuildXstatePreservationPlan(caps, request, plan) == Status::Success &&
+        plan.host_supervisor == 0 && plan.supervisor == 0x1000 && plan.image_bytes == 864);
+    request = Request();
+    request.capacity = 1007;
+    Failure(state, "CET_S private capacity includes its bytes even when Windows Hss omits it",
+        caps, request, Status::CapacityExceeded);
+    request.capacity = 1008;
+    Check(state, "the exact private CET_S image capacity is sufficient",
+        BuildXstatePreservationPlan(caps, request, plan) == Status::Success && plan.image_bytes == 1008);
+    request.host_supervisor = 0x1900; request.native_compacted_bytes = 1000;
+    Check(state, "native Hss may already select CET_S while native H and private P sizes remain distinct",
+        BuildXstatePreservationPlan(caps, request, plan) == Status::Success &&
+        plan.host_supervisor == 0x1900 && plan.supervisor == 0x1900 &&
+        plan.native_layout.compacted_bytes == 1000 && plan.image_bytes == 1008);
+    request = Request(); request.native_compacted_bytes = 1008;
+    Failure(state, "private CET_S size cannot replace the measured native Hss size",
+        caps, request, Status::NativeSizeMismatch);
+    request = Request(); request.host_supervisor = 0x1900;
+    Failure(state, "selecting native CET_S requires the corresponding measured native size",
+        caps, request, Status::NativeSizeMismatch);
+    request = Request();
+    const auto absent = Capabilities();
+    Check(state, "a CPU without physical CET_S retains Hss without inventing component12",
+        BuildXstatePreservationPlan(absent, request, plan) == Status::Success &&
+        plan.supervisor == 0x900 && plan.image_bytes == 984);
+    request.host_supervisor |= 1ULL << 12;
+    Failure(state, "native Hss cannot select CET_S that the processor does not enumerate",
+        absent, request, Status::InvalidHostSelection);
+    request = Request(); request.format = Format::Xsave;
+    request.host_supervisor = 0; request.native_compacted_bytes = 832;
+    Check(state, "ordinary XSAVE does not select CET_S even when the processor enumerates it",
+        BuildXstatePreservationPlan(caps, request, plan) == Status::Success &&
+        plan.supervisor == 0 && plan.image_bytes == 2696);
+    request = Request();
+    for (u32 fault = 0; fault < 2; ++fault) {
+        auto broken = caps;
+        if (fault == 0) broken.components[12].size = 0;
+        else broken.components[12].flags = 0;
+        Failure(state, "invalid CET_S component size or user type cannot publish a private plan",
+            broken, request, Status::InvalidCapabilities);
+    }
+    auto padded = caps;
+    padded.user_supported |= 1ULL << 40; padded.components[40] = {48, 4096, 2};
+    const bool sealed = BuildXstatePreservationPlan(padded, request, plan) == Status::Success;
+    auto local = padded;
+    local.components[12].size = 25;
+    XstateLayout local_layout{};
+    Check(state, "equal native and private image sizes do not hide a different CET_S component size",
+        sealed && plan.image_bytes == 1072 &&
+        ComputeXstateLayout(local, padded.user_supported, 0x1900, local_layout) == XstateStatus::Success &&
+        local_layout.standard_bytes == 4144 && local_layout.compacted_bytes == 1072 &&
+        ValidateXstatePreservationCpu(padded, plan, local, request) == Status::IncompatibleLayout);
+    auto aligned = caps;
+    aligned.components[11].size = 56;
+    request.native_compacted_bytes = 1016;
+    const bool aligned_built = BuildXstatePreservationPlan(aligned, request, plan) == Status::Success;
+    local = aligned; local.components[12].flags |= 2U;
+    Check(state, "CET_S alignment descriptors are compared even when both layouts already align to64",
+        aligned_built && plan.image_bytes == 1048 &&
+        ComputeXstateLayout(local, 0x207, 0x1900, local_layout) == XstateStatus::Success &&
+        local_layout.compacted_bytes == 1048 &&
+        ValidateXstatePreservationCpu(aligned, plan, local, request) == Status::IncompatibleLayout);
+    request = Request();
+    const bool original = BuildXstatePreservationPlan(caps, request, plan) == Status::Success;
+    local = caps; local.supervisor_supported &= ~(1ULL << 12);
+    Check(state, "a later CPU cannot omit the bootstrap CPU private CET_S component",
+        original && ValidateXstatePreservationCpu(caps, plan, local, request) == Status::IncompatibleLayout);
+}
+
 void CheckFxsave(TestState& state) {
     XstateCapabilities unavailable{};
     XstatePreservationRequest request{};
@@ -228,6 +311,7 @@ void RunNativeXstatePreservationContract(TestState& state) {
     CheckPrivateImage(state);
     CheckFailures(state);
     CheckPerCpu(state);
+    CheckSupervisorCet(state);
     CheckFxsave(state);
 }
 }  // namespace knhv_tests

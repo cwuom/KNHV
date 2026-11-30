@@ -51,7 +51,7 @@
 #define IA32_XSS_CET_U                      (1ULL << 11)
 #define IA32_XSS_CET_S                      (1ULL << 12)
 // preservation and guest policy are separate contracts
-#define IA32_XSS_PRESERVABLE_MASK            (IA32_XSS_IPT | IA32_XSS_CET_U)
+#define IA32_XSS_PRESERVABLE_MASK            (IA32_XSS_IPT | IA32_XSS_CET_U | IA32_XSS_CET_S)
 #define IA32_XSS_GUEST_KNOWN_MASK            IA32_XSS_CET_U
 
 // VMX_MISC[14] means that Intel PT may trace after VMXON. It does not by itself

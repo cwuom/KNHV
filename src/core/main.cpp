@@ -10,6 +10,7 @@
 extern "C" PDRIVER_OBJECT g_HvDriverObject = nullptr;
 extern VcpuContext* g_VcpuData;
 void ResetXstatePreservationContract();
+bool IsSupervisorCetStateVmcsSafe(u64, u64, u64, u64, u64);
 
 static constexpr const char* kDriverContractTag =
     "KNHV-ALLCPU-SEQUENTIAL-TEARDOWN-RETRY-DIAG-CET-PL0-PRESERVE-SEGMENT-"
@@ -292,16 +293,15 @@ bool IsVmxSupported() {
     }
 
     // Windows 11 25H2 commonly leaves CR4.CET set while CET state is inactive.
-    // The host frame preserves CET_U through XSAVES and the VMCS carries the
-    // supervisor PL0 and interrupt-table fields across each VMX transition.
+    // the private image preserves CET MSRs while VMCS fields carry S_CET,
+    // live SSP and the interrupt table across supported VMX transitions
     // Active user or supervisor enforcement still remains outside this build.
     if ((userCet & IA32_CET_ENABLE_MASK) != 0 || pl3Ssp != 0) {
         return RejectVmx("active user CET state is outside the safe VMX contract");
     }
-    if ((supervisorCet & IA32_CET_ENABLE_MASK) != 0 ||
-        pl1Ssp != 0 || pl2Ssp != 0) {
+    if (!IsSupervisorCetStateVmcsSafe(supervisorCet, pl0Ssp, pl1Ssp, pl2Ssp, interruptSspTable)) {
         return RejectVmx(
-            "active or unpreserved supervisor CET state is outside the safe VMX contract");
+            "supervisor CET state is invalid, active or lacks preservation");
     }
     const bool hasSupervisorVmcsState =
         supervisorCet != 0 || pl0Ssp != 0 || interruptSspTable != 0;

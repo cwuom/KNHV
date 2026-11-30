@@ -427,8 +427,7 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             (localXssRead && (localXss & ~IA32_XSS_PRESERVABLE_MASK) != 0) ||
             (localXssRead && (localXss & ~g_EnumeratedXssMask) != 0) ||
             (g_XsavesEnabled && localXss != g_HostXssMask) ||
-            (!g_XsavesEnabled && localXssRead && localXss != 0) ||
-            (localXssRead && (localXss & IA32_XSS_CET_S) != 0)) {
+            (!g_XsavesEnabled && localXssRead && localXss != 0)) {
             InterlockedExchange(&vcpu->State, VcpuFailed);
             return 0;
         }

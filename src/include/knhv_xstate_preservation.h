@@ -76,7 +76,9 @@ inline XstatePreservationStatus BuildXstatePreservationPlan(const XstateCapabili
     candidate.host_user = request.host_user;
     candidate.host_supervisor = request.host_supervisor;
     candidate.user = caps.user_supported;
-    candidate.supervisor = request.format == Format::Xsaves ? request.host_supervisor : 0;
+    // CET_S preserves PL0-PL2 MSRs even when the native or guest selector omits them
+    candidate.supervisor = request.format == Format::Xsaves
+        ? request.host_supervisor | (caps.supervisor_supported & (1ULL << 12)) : 0;
     const auto status = ComputeXstateLayout(caps, candidate.user, candidate.supervisor, candidate.private_layout);
     if (status == XstateStatus::CapacityExceeded) return Status::CapacityExceeded;
     if (status != XstateStatus::Success) return Status::InvalidCapabilities;

@@ -14,13 +14,17 @@ struct Model {
     Word mode = 0, xsaves = 0, fixed_xss = 0, xcr0 = 0, xss = 0;
     Word errors = 0, event_count = 0, native = 0;
     Word fixed_user = 0;
-    std::array<Word, 7> reserved{};
+    std::array<Word, 3> cet_s{};
+    Word live_ssp = 0;
+    std::array<Word, 3> reserved{};
     std::array<Word, 64> live{};
     Word root_xcr0 = 0, root_xss = 0, r8 = 0, r9 = 0, r10 = 0;
     std::array<Word, 11> padding{};
     std::array<Event, 32> events{};
 };
 static_assert(offsetof(Model, fixed_user) == 0x40);
+static_assert(offsetof(Model, cet_s) == 0x48);
+static_assert(offsetof(Model, live_ssp) == 0x60);
 static_assert(offsetof(Model, live) == 0x80);
 static_assert(offsetof(Model, root_xcr0) == 0x280);
 static_assert(offsetof(Model, events) == 0x300);
@@ -31,6 +35,11 @@ struct alignas(64) Frame {
 };
 constexpr std::size_t kGuestXcr0 = 0x1108, kGuestXss = 0x1110;
 constexpr std::size_t kHostXcr0 = 0x1168, kHostXss = 0x1170;
+// this payload location belongs to the model, not the hardware XSAVE layout
+constexpr std::size_t kModelCetS = 0x220;
+constexpr Word kLiveSsp = 0xFFFFF00055555000ULL;
+constexpr std::array<Word, 3> kClobberedCetS = {
+    0x1111111111111111ULL, 0x2222222222222222ULL, 0x3333333333333333ULL};
 extern "C" Word HvTestNativeXstateTransferAbi(void* frame, Model* model);
 
 void Put(Frame& frame, std::size_t offset, Word value) {
@@ -43,11 +52,14 @@ Word Get(const Frame& frame, std::size_t offset) {
 }
 
 void CheckTransfer(TestState& state, Word mode, Word host, Word private_user, Word guest,
-                   Word fixed_xss, Word host_xss, Word guest_xss, bool native) {
+                   Word fixed_xss, Word host_xss, Word guest_xss, bool native,
+                   const std::array<Word, 3>& cet_s = {}) {
     Model model{};
     model.mode = mode; model.xsaves = mode == 2 ? 1 : 0;
     model.fixed_xss = fixed_xss; model.xcr0 = guest; model.xss = guest_xss;
     model.fixed_user = private_user;
+    model.cet_s = cet_s;
+    model.live_ssp = kLiveSsp;
     model.native = native ? 1 : 0;
     for (std::size_t i = 0; i < model.live.size(); ++i)
         model.live[i] = i % 3 == 0 ? 0 : 0x1234000000000000ULL + i;
@@ -68,12 +80,28 @@ void CheckTransfer(TestState& state, Word mode, Word host, Word private_user, Wo
           abi == 1, detail);
     bool components = true;
     for (std::size_t i = 0; i < original.size(); ++i) {
-        const Word expected = (mask & (Word{1} << i)) != 0
+        const Word expected = i != 12 && (mask & (Word{1} << i)) != 0
             ? original[i] : 0xBAD0000000000000ULL + i;
         components = components && model.live[i] == expected;
     }
     Check(state, "shared XSTATE transfer restores fixed components after root clobber with smaller guest selectors",
           components, detail);
+    const bool cet_selected = mode == 2 && (fixed_xss & 0x1000) != 0;
+    const bool cet_initial = cet_s == std::array<Word, 3>{};
+    Check(state, "CET_S restores all PL0 PL1 PL2 values only when private component12 is selected",
+          model.cet_s == (cet_selected ? cet_s : kClobberedCetS), detail);
+    Check(state, "CET_S transfer preserves the independent live SSP marker",
+          model.live_ssp == kLiveSsp, detail);
+    if (cet_selected) {
+        bool image = ((Get(frame, 0x200) & 0x1000) != 0) == !cet_initial;
+        for (std::size_t i = 0; i < cet_s.size(); ++i) {
+            const auto offset = kModelCetS + i * sizeof(Word);
+            image = image && Get(frame, offset) ==
+                (cet_initial ? Get(before, offset) : cet_s[i]);
+        }
+        Check(state, "CET_S init tracking uses all three PL values and ignores stale payload for initial state",
+              image, detail);
+    }
     if (host == 1 && mode != 0)
         Check(state, "private SSE survives root clobber while the root selector remains x87-only",
               model.root_xcr0 == 1 && original[1] != 0 &&
@@ -108,12 +136,15 @@ void CheckTransfer(TestState& state, Word mode, Word host, Word private_user, Wo
           order, detail);
     bool metadata = frame.before == before.before && frame.after == before.after;
     for (std::size_t i = 0; i < frame.bytes.size(); ++i) {
-        const bool component = i < 0x200 && (mask & (Word{1} << (i / 8))) != 0;
+        const bool component = i < 0x200 && i / 8 != 12 &&
+            (mask & (Word{1} << (i / 8))) != 0;
+        const bool cet_payload = cet_selected && i >= kModelCetS &&
+            i < kModelCetS + sizeof(cet_s);
         const bool header = mode != 0 && i >= 0x200 && i < 0x208;
         const bool compacted = mode == 2 && i >= 0x208 && i < 0x210;
         const bool selector = (i >= kGuestXcr0 && i < kGuestXcr0 + 8) ||
             (i >= kGuestXss && i < kGuestXss + 8);
-        if (!component && !header && !compacted && !selector)
+        if (!component && !cet_payload && !header && !compacted && !selector)
             metadata = metadata && frame.bytes[i] == before.bytes[i];
     }
     Check(state, "shared XSTATE transfer leaves frame metadata host selectors and adjacent guards intact",
@@ -125,10 +156,52 @@ void CheckTransfer(TestState& state, Word mode, Word host, Word private_user, Wo
           model.r10 == reinterpret_cast<std::uintptr_t>(frame.bytes.data()), detail);
     Check(state, "XSAVES publishes the fixed compacted mask including its high half",
           mode != 2 || Get(frame, 0x208) == (mask | (Word{1} << 63)), detail);
+    if (cet_selected) {
+        model.event_count = 0;
+        model.errors = 0;
+        model.events.fill({});
+        model.xss = 0x1900;
+        const auto reenabled = HvTestNativeXstateTransferAbi(frame.bytes.data(), &model);
+        Check(state, "guest reenable of XSS12 retains PL values after another full shared transfer",
+              reenabled == 1 && model.errors == 0 && model.cet_s == cet_s &&
+              model.live_ssp == kLiveSsp, detail);
+        Check(state, "guest reenable installs Gss1900 while root retains Hss900",
+              model.xss == 0x1900 && model.root_xss == 0x900 &&
+              Get(frame, kGuestXss) == 0x1900, detail);
+    }
+}
+
+void CheckCetSupervisor(TestState& state) {
+    constexpr std::array<std::array<Word, 3>, 5> values = {{
+        {0, 0, 0},
+        {0x70001000, 0xFFFF800000002004ULL, 0x7FFFFFFFE004ULL},
+        {0xFFFF800000001004ULL, 0, 0},
+        {0, 0xFFFF800000002004ULL, 0},
+        {0, 0, 0x70003004}
+    }};
+    for (const bool native : {false, true}) {
+        for (const Word host : {Word{1}, Word{7}, Word{0x207}}) {
+            for (const Word private_user : {Word{7}, Word{0x207}}) {
+                if ((host & ~private_user) != 0) continue;
+                for (const Word guest : {Word{1}, Word{3}, Word{7}, Word{0x207}}) {
+                    if ((guest & ~private_user) != 0) continue;
+                    for (const Word guest_xss : {Word{0}, Word{0x900}, Word{0x1000}, Word{0x1900}})
+                        for (const auto& pl : values)
+                            CheckTransfer(state, 2, host, private_user, guest,
+                                          0x1900, 0x900, guest_xss, native, pl);
+                }
+            }
+        }
+        for (const auto& pl : values)
+            for (const Word guest_xss : {Word{0}, Word{0x900}})
+                CheckTransfer(state, 2, 7, 0x207, 1, 0x900, 0x900,
+                              guest_xss, native, pl);
+    }
 }
 }  // namespace
 
 void RunNativeXstateTransferContract(TestState& state) {
+    CheckCetSupervisor(state);
     for (const bool native : {false, true}) {
         for (const Word mode : {Word{1}, Word{2}}) {
             for (const Word host : {Word{7}, Word{0x207}}) {

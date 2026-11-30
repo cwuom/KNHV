@@ -11,6 +11,8 @@ MODEL_ERRORS equ 28h
 MODEL_EVENT_COUNT equ 30h
 MODEL_NATIVE equ 38h
 MODEL_FIXED_USER equ 40h
+MODEL_CET_S equ 48h
+MODEL_LIVE_SSP equ 60h
 MODEL_LIVE equ 80h
 MODEL_ROOT_XCR0 equ 280h
 MODEL_ROOT_XSS equ 288h
@@ -18,6 +20,8 @@ MODEL_R8 equ 290h
 MODEL_R9 equ 298h
 MODEL_R10 equ 2A0h
 MODEL_EVENTS equ 300h
+; this is a fixture payload offset, not a hardware component12 offset
+MODEL_CET_S_IMAGE equ 220h
 
 ; record bounded events without calls or changes to live restore pointers
 XSTATE_RECORD macro kind
@@ -96,7 +100,7 @@ endm
 
 ; each modeled component has an independent nonzero or initial value
 XS_SAVE macro address, kind
-    local component, next, done
+    local component, generic, next, done
     lea r12, address
     if kind eq 7
         mov r11, 3
@@ -115,6 +119,23 @@ XS_SAVE macro address, kind
 component:
     bt r11, rdi
     jnc next
+    cmp edi, 12
+    jne generic
+    if kind eq 5
+        mov rsi, [rbx + MODEL_CET_S]
+        or rsi, [rbx + MODEL_CET_S + 8]
+        or rsi, [rbx + MODEL_CET_S + 10h]
+        jz next
+        mov rsi, [rbx + MODEL_CET_S]
+        mov [r12 + MODEL_CET_S_IMAGE], rsi
+        mov rsi, [rbx + MODEL_CET_S + 8]
+        mov [r12 + MODEL_CET_S_IMAGE + 8], rsi
+        mov rsi, [rbx + MODEL_CET_S + 10h]
+        mov [r12 + MODEL_CET_S_IMAGE + 10h], rsi
+        bts qword ptr [r12 + 200h], 12
+    endif
+    jmp next
+generic:
     mov rsi, [rbx + rdi * 8 + MODEL_LIVE]
     if kind eq 5
         test rsi, rsi
@@ -134,7 +155,7 @@ done:
 endm
 
 XS_RESTORE macro address, kind
-    local component, next, initialize, writeValue
+    local component, generic, next, initialize, writeValue, cetInitial
     lea r12, address
     if kind eq 10
         mov r11, 3
@@ -146,6 +167,25 @@ XS_RESTORE macro address, kind
 component:
     bt r11, rdi
     jnc next
+    cmp edi, 12
+    jne generic
+    if kind eq 8
+        bt qword ptr [r12 + 200h], 12
+        jnc cetInitial
+        mov rsi, [r12 + MODEL_CET_S_IMAGE]
+        mov [rbx + MODEL_CET_S], rsi
+        mov rsi, [r12 + MODEL_CET_S_IMAGE + 8]
+        mov [rbx + MODEL_CET_S + 8], rsi
+        mov rsi, [r12 + MODEL_CET_S_IMAGE + 10h]
+        mov [rbx + MODEL_CET_S + 10h], rsi
+        jmp next
+cetInitial:
+        mov qword ptr [rbx + MODEL_CET_S], 0
+        mov qword ptr [rbx + MODEL_CET_S + 8], 0
+        mov qword ptr [rbx + MODEL_CET_S + 10h], 0
+    endif
+    jmp next
+generic:
     if kind ne 10
         bt qword ptr [r12 + 200h], rdi
         jnc initialize
@@ -221,6 +261,12 @@ clobber:
     inc edi
     cmp edi, 64
     jb clobber
+    mov rax, 1111111111111111h
+    mov [rbx + MODEL_CET_S], rax
+    mov rax, 2222222222222222h
+    mov [rbx + MODEL_CET_S + 8], rax
+    mov rax, 3333333333333333h
+    mov [rbx + MODEL_CET_S + 10h], rax
     mov r8, 1122334455667788h
     mov r9, 8877665544332211h
     mov r10, rbp

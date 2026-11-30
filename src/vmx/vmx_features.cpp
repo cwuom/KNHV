@@ -502,19 +502,6 @@ bool InitializeVmxFeatureContract() {
         g_XstateMode = XstateSaveXsaves;
     }
 
-    // the frame mask is immutable for this VMX run and represents preservation,
-    // not the current guest selector
-    g_XsavesMask = g_XsavesEnabled
-                        ? g_HostXssMask
-                        : 0;
-    // expose only supervisor components that the fixed frame can restore. this
-    // includes the initial host selector, so CPUID and WRMSR share one contract
-    g_SupportedXssMask =
-        g_XsavesEnabled
-            ? (g_XsavesMask & enumeratedXss & IA32_XSS_PRESERVABLE_MASK)
-            : 0;
-    g_GuestXssWriteMask = g_SupportedXssMask;
-
     knhv::XstateCapabilities physical{};
     const auto captured = knhv::CaptureXstateCapabilities(ReadNativeXstateCpuid, nullptr, physical);
     if (captured != knhv::XstateStatus::Success || physical.user_supported != supportedXcr0 ||
@@ -532,21 +519,25 @@ bool InitializeVmxFeatureContract() {
     knhv::XstatePreservationPlan privatePlan{};
     const auto planned = knhv::BuildXstatePreservationPlan(physical, preservation, privatePlan);
     if (planned != knhv::XstatePreservationStatus::Success) {
+        const u64 requiredXss = g_XsavesEnabled
+            ? hostXss | (physical.supervisor_supported & IA32_XSS_CET_S) : 0;
         knhv::XstateLayout required{};
-        const auto sizeStatus = knhv::ComputeXstateLayout(physical, physical.user_supported, g_XsavesMask, required);
+        const auto sizeStatus = knhv::ComputeXstateLayout(physical, physical.user_supported, requiredXss, required);
         KNHV_PASSIVE_PRINT("[KNHV] private XSTATE rejected: reason=%s H=0x%llX P=0x%llX "
             "Pss=0x%llX native=%u/%u private=%u/%u capacity=%u size_status=%u pku=%u pke=%u\n",
-            knhv::XstatePreservationStatusName(planned), hostXcr0, physical.user_supported, g_XsavesMask,
+            knhv::XstatePreservationStatusName(planned), hostXcr0, physical.user_supported, requiredXss,
             nativeStandardSize, xsavesSize, required.standard_bytes, required.compacted_bytes,
             preservation.capacity, static_cast<u32>(sizeStatus), preservation.pku_supported ? 1U : 0U,
             preservation.host_pke ? 1U : 0U);
         return false;
     }
+    const u64 guestXssWriteMask = g_XsavesEnabled
+        ? privatePlan.supervisor & enumeratedXss & IA32_XSS_PRESERVABLE_MASK : 0;
 
     KNHV_PASSIVE_PRINT("[KNHV] XSTATE preservation: XSAVES=%u H=0x%llX P=0x%llX "
         "HOST_XSS=0x%llX PRESERVE_XSS=0x%llX GUEST_WRITE_XSS=0x%llX "
         "native=%u/%u private=%u/%u image=%u\n", g_XsavesEnabled ? 1U : 0U,
-        hostXcr0, privatePlan.user, hostXss, privatePlan.supervisor, g_GuestXssWriteMask,
+        hostXcr0, privatePlan.user, hostXss, privatePlan.supervisor, guestXssWriteMask,
         privatePlan.native_layout.standard_bytes, privatePlan.native_layout.compacted_bytes,
         privatePlan.private_layout.standard_bytes, privatePlan.private_layout.compacted_bytes, privatePlan.image_bytes);
 
@@ -576,6 +567,9 @@ bool InitializeVmxFeatureContract() {
 
     g_XstatePreservationCapabilities = physical;
     g_XstatePreservationPlan = privatePlan;
+    g_XsavesMask = privatePlan.supervisor;
+    g_SupportedXssMask = guestXssWriteMask;
+    g_GuestXssWriteMask = guestXssWriteMask;
     g_XsaveStateSize = privatePlan.image_bytes;
     MemoryBarrier();
     g_XsaveXcr0Mask = privatePlan.user;

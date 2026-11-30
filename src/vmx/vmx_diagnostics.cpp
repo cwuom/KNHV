@@ -1,6 +1,7 @@
 // VMCS diagnostics and first-exit proof helpers
 
 #include "vmm_internal.h"
+#include "knhv_cet_supervisor_state.h"
 #include "nested_vmx_internal.h"
 #include "knhv_debugctl_capability.h"
 #include "knhv_native_nested_release.h"
@@ -248,29 +249,19 @@ bool IsCanonical(u64 value) {
 bool IsSupervisorCetStateVmcsSafe(
     u64 supervisorCet, u64 pl0Ssp, u64 pl1Ssp, u64 pl2Ssp,
     u64 interruptSspTable) {
-    // vmx checks the CET fields even when the enable bits are clear. keep the
-    // same reserved-bit, bitmap, SSP, and interrupt-table rules as VM-entry
-    constexpr u64 kCetReservedBits = 0xFULL << 6;
-    constexpr u64 kCetSuppress = 1ULL << 10;
-    constexpr u64 kCetTracker = 1ULL << 11;
-    constexpr u64 kCetBitmapBaseAlignmentBits = 0x3ULL << 12;
-    constexpr u64 kSspReservedBits = 0x3ULL;
-
-    if ((supervisorCet & IA32_CET_ENABLE_MASK) != 0 ||
-        (supervisorCet & kCetReservedBits) != 0 ||
-        (supervisorCet & kCetBitmapBaseAlignmentBits) != 0 ||
-        !IsCanonical(supervisorCet) ||
-        ((supervisorCet & kCetSuppress) != 0 &&
-         (supervisorCet & kCetTracker) != 0)) {
-        return false;
+    static_assert(knhv::kInactiveCetEnforcementMask == IA32_CET_ENABLE_MASK);
+    u8 cpuBits = 48;
+    int registers[4]{};
+    __cpuid(registers, static_cast<int>(0x80000000U));
+    if (static_cast<u32>(registers[0]) >= 0x80000008U) {
+        __cpuidex(registers, static_cast<int>(0x80000008U), 0);
+        const auto reported = static_cast<u8>((static_cast<u32>(registers[0]) >> 8) & 0xFF);
+        if (reported == 48 || reported == 57) cpuBits = reported;
     }
-    if (!IsCanonical(pl0Ssp) || (pl0Ssp & kSspReservedBits) != 0) {
-        return false;
-    }
-    // pl1/pl2 have no vmcs fields in this monitor. keep rejecting a live
-    // value rather than silently exposing an unpreserved supervisor state
-    if (pl1Ssp != 0 || pl2Ssp != 0) return false;
-    return IsCanonical(interruptSspTable);
+    const u8 vmcsBits = g_LinearAddressBits == 57 ? 57 : 48;
+    const bool preserved = g_XsavesEnabled != 0 && (g_XsavesMask & IA32_XSS_CET_S) != 0;
+    return knhv::IsInactiveSupervisorCetStateSafe(
+        {supervisorCet, pl0Ssp, pl1Ssp, pl2Ssp, interruptSspTable}, vmcsBits, cpuBits, preserved);
 }
 
 void SetVmxHostIdtHandler(HvIdtGate64* gate,
