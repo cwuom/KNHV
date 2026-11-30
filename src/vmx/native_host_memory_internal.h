@@ -71,12 +71,18 @@ struct HostMemory {
     volatile LONG64 arrived = 0;
     volatile LONG coordinator = -1;
     volatile LONG abort_clone = 0;
+    volatile LONG clone_abort_reasons = 0;
+    volatile LONG64 clone_abort_cpus = 0;
     volatile LONG release = 0;
     volatile LONG ready = 0;
     knhv::NativePagingResult clone{};
+    const char* resource_name = "none";
+    u32 resource_cpu = kHostCpuCapacity;
 };
 
 extern HostMemory* g_native_host_memory;
+bool HostMemoryFailure(const HostMemory& memory, const char* stage,
+                       u64 value0 = 0, u64 value1 = 0, u32 index = ~0U);
 knhv::NativeMemoryStatus CheckNativePhysicalContext(const HostWindow& window, u64 guest_cr0);
 bool AllocateOwnedTable(HostMemory& memory, u64& frame, u64*& entries);
 u64* FindOwnedTable(HostMemory& memory, u64 frame);

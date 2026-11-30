@@ -20,6 +20,8 @@ struct PagingFixture {
     u32 capacity = 16;
     bool budget = true;
     bool readable = true;
+    u32 unreadable_level = 0;
+    u32 unreadable_index = 0;
 
     PagingFixture() {
         source[0x1000][kSelf] = 0x1003;
@@ -42,7 +44,7 @@ struct PagingFixture {
         return true;
     }
     bool ReadSourceEntry(u32 level, u32 path, u32 index, u64& value) const {
-        if (!readable) return false;
+        if (!readable || (level == unreadable_level && index == unreadable_index)) return false;
         u64 frame = kInput.source_root;
         for (u32 current = 4; current > level; --current) {
             const u32 slot = (path >> ((current - level - 1U) * 9U)) & 0x1FFU;
@@ -63,6 +65,11 @@ struct PagingFixture {
     }
 };
 
+bool FailureAt(const NativePagingResult& result, u32 level, u32 path, u32 index, u64 entry) {
+    return result.failure_level == level && result.failure_path == path &&
+        result.failure_index == index && result.failure_entry == entry;
+}
+
 void CheckClone(TestState& state) {
     PagingFixture fixture;
     const auto before = fixture.source;
@@ -72,7 +79,8 @@ void CheckClone(TestState& state) {
               result.root != 0 && result.tables == 4 && fixture.source == before &&
               fixture.target[result.root][1] == 0 &&
               (fixture.target[result.root][kSelf] & kNativePagingAddressMask) == result.root &&
-              result.leaves_4k == 1 && result.leaves_2m == 1 && result.leaves_1g == 1);
+              result.leaves_4k == 1 && result.leaves_2m == 1 && result.leaves_1g == 1 &&
+              FailureAt(result, 0, 0, 0, 0));
     NativeHostTranslation translated;
     const bool translated_small = WalkNativeHostPaging(fixture, result.root, 48, 0xFFFF800000000123ULL, translated);
     Check(state, "owned host paging preserves the data frame and effective supervisor permissions",
@@ -99,11 +107,25 @@ void CheckFailures(TestState& state) {
     const auto rejected = CloneNativeHostPaging(invalid, kInput);
     Check(state, "reserved large-page address bits reject the whole host clone",
           rejected.status == NativePagingStatus::InvalidSource && rejected.root == 0);
+    Check(state, "a rejected host entry reports its source coordinates and raw bits",
+          FailureAt(rejected, 3, kKernel, 1, invalid.source[0x2000][1]));
     PagingFixture unreadable;
     unreadable.readable = false;
     const auto missing = CloneNativeHostPaging(unreadable, kInput);
     Check(state, "unreadable source tables cannot become an owned host root",
           missing.status == NativePagingStatus::SourceReadFailed && missing.root == 0);
+    Check(state, "an unreadable recursive root reports the failed self slot",
+          FailureAt(missing, 4, 0, kSelf, 0));
+    Check(state, "host table exhaustion reports the parent entry that needed storage",
+          FailureAt(partial, 3, kKernel, 0, exhausted.source[0x2000][0]));
+    PagingFixture deep_failure;
+    deep_failure.unreadable_level = 1;
+    const auto deep = CloneNativeHostPaging(deep_failure, kInput);
+    Check(state, "host source read errors preserve the deepest failure through recursive callers",
+          deep.status == NativePagingStatus::SourceReadFailed && deep.root == 0 &&
+              FailureAt(deep, 1, kKernel << 18U, 0, 0));
+    Check(state, "host clone deadline reports the root allocation without publishing it",
+          FailureAt(deadline, 4, 0, kSelf, timed_out.source[0x1000][kSelf]));
 }
 
 void CheckRecursiveAlias(TestState& state) {

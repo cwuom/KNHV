@@ -9,6 +9,16 @@ namespace knhv_native {
 
 HostMemory* g_native_host_memory = nullptr;
 
+bool HostMemoryFailure(const HostMemory& memory, const char* stage,
+                       u64 value0, u64 value1, u32 index) {
+    KNHV_PASSIVE_PRINT("[KNHV] host memory failure: stage=%s cpu=%u resource=%s index=%u\n",
+        stage, memory.resource_cpu, memory.resource_name, index);
+    KNHV_PASSIVE_PRINT("[KNHV] host memory detail: value0=0x%llX value1=0x%llX "
+                       "tables=%u proofs=%u protected=%u\n",
+        value0, value1, memory.used_tables, memory.proof_count, memory.protected_count);
+    return false;
+}
+
 namespace {
 
 u32 FrameHash(u64 frame) {
@@ -19,30 +29,33 @@ bool RegisterFrames(HostMemory& memory) {
     for (u32 index = 0; index < kHostTableCapacity; ++index) {
         const u64 frame = static_cast<u64>(MmGetPhysicalAddress(memory.arena + index * PAGE_SIZE).QuadPart);
         if (!knhv::native_host_paging_detail::ValidFrame(frame, memory.physical_bits) ||
-            frame == memory.source_root) return false;
+            frame == memory.source_root) return HostMemoryFailure(memory, "arena-frame", frame, memory.source_root, index);
         memory.frames[index] = frame;
         u32 slot = FrameHash(frame);
         for (u32 attempt = 0; attempt < kHostTableHashSize; ++attempt) {
             const u32 previous = memory.frame_hash[slot];
             if (previous == 0) { memory.frame_hash[slot] = index + 1; break; }
-            if (memory.frames[previous - 1] == frame) return false;
+            if (memory.frames[previous - 1] == frame) return HostMemoryFailure(memory, "arena-duplicate", frame, previous - 1, index);
             slot = (slot + 1) & (kHostTableHashSize - 1);
-            if (attempt + 1 == kHostTableHashSize) return false;
+            if (attempt + 1 == kHostTableHashSize) return HostMemoryFailure(memory, "arena-hash-full", frame, slot, index);
         }
     }
     return true;
 }
 
-bool RecordResource(HostMemory& memory, const void* resource, u64 length, u32 flags = 1) {
-    if (resource == nullptr || length == 0) return false;
+bool RecordResource(HostMemory& memory, const char* name, const void* resource, u64 length, u32 flags = 1) {
+    memory.resource_name = name;
+    if (resource == nullptr || length == 0) return HostMemoryFailure(memory, "resource-empty", reinterpret_cast<u64>(resource), length);
     u64 linear = reinterpret_cast<u64>(resource);
-    if (linear > ~u64{0} - length || (linear >> 48) != 0xFFFFU) return false;
+    if (linear > ~u64{0} - length || (linear >> 48) != 0xFFFFU) return HostMemoryFailure(memory, "resource-range", linear, length);
     while (length != 0) {
-        if (memory.proof_count == kHostProofCapacity || memory.protected_count == kHostProofCapacity) return false;
+        if (memory.proof_count == kHostProofCapacity || memory.protected_count == kHostProofCapacity)
+            return HostMemoryFailure(memory, "resource-capacity", linear, length);
         const u32 chunk = static_cast<u32>(min(length, PAGE_SIZE - (linear & (PAGE_SIZE - 1))));
         const u64 physical = static_cast<u64>(MmGetPhysicalAddress(reinterpret_cast<void*>(linear)).QuadPart);
         if (physical == 0 || physical >= (1ULL << memory.physical_bits) ||
-            chunk > (1ULL << memory.physical_bits) - physical) return false;
+            chunk > (1ULL << memory.physical_bits) - physical)
+            return HostMemoryFailure(memory, "resource-physical", linear, physical);
         memory.proofs[memory.proof_count++] = {linear, physical, chunk, flags};
         memory.protected_bytes[memory.protected_count++] = {physical, physical + chunk};
         linear += chunk;
@@ -52,48 +65,58 @@ bool RecordResource(HostMemory& memory, const void* resource, u64 length, u32 fl
 }
 
 bool RecordDriverImage(HostMemory& memory) {
-    if (g_HvDriverObject == nullptr || g_HvDriverObject->DriverStart == nullptr) return false;
+    memory.resource_name = "driver-image";
+    if (g_HvDriverObject == nullptr || g_HvDriverObject->DriverStart == nullptr)
+        return HostMemoryFailure(memory, "image-object", reinterpret_cast<u64>(g_HvDriverObject));
     const auto* base = static_cast<const u8*>(g_HvDriverObject->DriverStart);
     const u64 size = g_HvDriverObject->DriverSize;
-    if (size < sizeof(IMAGE_NT_HEADERS64) + sizeof(IMAGE_DOS_HEADER)) return false;
+    if (size < sizeof(IMAGE_NT_HEADERS64) + sizeof(IMAGE_DOS_HEADER)) return HostMemoryFailure(memory, "image-size", size);
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
-        static_cast<u64>(dos->e_lfanew) > size - sizeof(IMAGE_NT_HEADERS64)) return false;
+        static_cast<u64>(dos->e_lfanew) > size - sizeof(IMAGE_NT_HEADERS64))
+        return HostMemoryFailure(memory, "image-dos", dos->e_magic, static_cast<u32>(dos->e_lfanew));
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
-        nt->FileHeader.NumberOfSections == 0 || nt->FileHeader.NumberOfSections > 96) return false;
+        nt->FileHeader.NumberOfSections == 0 || nt->FileHeader.NumberOfSections > 96)
+        return HostMemoryFailure(memory, "image-nt", nt->Signature, nt->FileHeader.NumberOfSections);
     const auto* sections = IMAGE_FIRST_SECTION(nt);
     const u64 section_offset = reinterpret_cast<const u8*>(sections) - base;
-    if (section_offset > size || sizeof(IMAGE_SECTION_HEADER) * nt->FileHeader.NumberOfSections > size - section_offset ||
-        !RecordResource(memory, base, min(size, static_cast<u64>(PAGE_SIZE)), 0)) return false;
+    if (section_offset > size || sizeof(IMAGE_SECTION_HEADER) * nt->FileHeader.NumberOfSections > size - section_offset)
+        return HostMemoryFailure(memory, "image-sections", section_offset, size);
+    if (!RecordResource(memory, "driver-header", base, min(size, static_cast<u64>(PAGE_SIZE)), 0)) return false;
     for (u32 index = 0; index < nt->FileHeader.NumberOfSections; ++index) {
         const auto& section = sections[index];
         if ((section.Characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0 ||
             RtlCompareMemory(section.Name, "PAGE", 4) == 4 || section.Misc.VirtualSize == 0) continue;
-        if (section.VirtualAddress >= size || section.Misc.VirtualSize > size - section.VirtualAddress) return false;
+        if (section.VirtualAddress >= size || section.Misc.VirtualSize > size - section.VirtualAddress)
+            return HostMemoryFailure(memory, "image-section-range", section.VirtualAddress, section.Misc.VirtualSize, index);
         const u32 flags = ((section.Characteristics & IMAGE_SCN_MEM_WRITE) != 0 ? 1U : 0U) |
             ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 ? 2U : 0U);
-        if (!RecordResource(memory, base + section.VirtualAddress, section.Misc.VirtualSize, flags)) return false;
+        if (!RecordResource(memory, "driver-section", base + section.VirtualAddress, section.Misc.VirtualSize, flags)) {
+            KNHV_PASSIVE_PRINT("[KNHV] host image section: index=%u name=%.8s flags=0x%X\n",
+                index, section.Name, flags);
+            return false;
+        }
     }
     return true;
 }
 
 bool RecordVcpuResources(HostMemory& memory, VcpuContext& vcpu) {
-    if (!RecordResource(memory, vcpu.VmxOnVirt, PAGE_SIZE) ||
-        !RecordResource(memory, vcpu.VmcsVirt, PAGE_SIZE) ||
-        !RecordResource(memory, vcpu.MsrBitmapVirt, PAGE_SIZE) ||
-        !RecordResource(memory, vcpu.HostStack, kVmxHostStackSize) ||
-        !RecordResource(memory, vcpu.VmxHostIdt, knhv::kNativeHostIdtBytes) ||
-        !RecordResource(memory, vcpu.TraceRing, sizeof(HvTraceRecord) * vcpu.TraceCapacity) ||
-        !RecordResource(memory, vcpu.NestedState, sizeof(knhv::NestedVcpu)) ||
-        !RecordResource(memory, vcpu.NativeEntry, sizeof(EntryState)) ||
-        !RecordResource(memory, vcpu.NativeEntry->saved_l1, sizeof(GuestContext))) return false;
+    if (!RecordResource(memory, "vmxon", vcpu.VmxOnVirt, PAGE_SIZE) ||
+        !RecordResource(memory, "vmcs01", vcpu.VmcsVirt, PAGE_SIZE) ||
+        !RecordResource(memory, "msr-bitmap", vcpu.MsrBitmapVirt, PAGE_SIZE) ||
+        !RecordResource(memory, "host-stack", vcpu.HostStack, kVmxHostStackSize) ||
+        !RecordResource(memory, "host-idt", vcpu.VmxHostIdt, knhv::kNativeHostIdtBytes) ||
+        !RecordResource(memory, "trace-ring", vcpu.TraceRing, sizeof(HvTraceRecord) * vcpu.TraceCapacity) ||
+        !RecordResource(memory, "nested-state", vcpu.NestedState, sizeof(knhv::NestedVcpu)) ||
+        !RecordResource(memory, "native-entry", vcpu.NativeEntry, sizeof(EntryState)) ||
+        !RecordResource(memory, "saved-l1", vcpu.NativeEntry->saved_l1, sizeof(GuestContext))) return false;
     if (vcpu.NativeEntry->merged_msr_bitmap != nullptr &&
-        !RecordResource(memory, vcpu.NativeEntry->merged_msr_bitmap, PAGE_SIZE)) return false;
+        !RecordResource(memory, "merged-msr-bitmap", vcpu.NativeEntry->merged_msr_bitmap, PAGE_SIZE)) return false;
     if (vcpu.NativeEntry->entry_msr_shadow_buffer != nullptr &&
-        !RecordResource(memory, vcpu.NativeEntry->entry_msr_shadow_buffer, knhv::kNativeEntryMsrShadowBytes)) return false;
-    if (vcpu.NativeVmcs02Virt != nullptr && !RecordResource(memory, vcpu.NativeVmcs02Virt, PAGE_SIZE)) return false;
-    return vcpu.NativeL2 == nullptr || RecordResource(memory, vcpu.NativeL2, sizeof(knhv::NativeL2Probe));
+        !RecordResource(memory, "entry-msr-shadow", vcpu.NativeEntry->entry_msr_shadow_buffer, knhv::kNativeEntryMsrShadowBytes)) return false;
+    if (vcpu.NativeVmcs02Virt != nullptr && !RecordResource(memory, "vmcs02", vcpu.NativeVmcs02Virt, PAGE_SIZE)) return false;
+    return vcpu.NativeL2 == nullptr || RecordResource(memory, "l2-probe", vcpu.NativeL2, sizeof(knhv::NativeL2Probe));
 }
 
 void SiftRanges(knhv::NativePhysicalRange* ranges, u32 root, u32 count) {
@@ -125,7 +148,7 @@ void SortAndMergeProtected(HostMemory& memory) {
 
 bool CaptureRam(HostMemory& memory) {
     auto* ranges = MmGetPhysicalMemoryRangesEx2(nullptr, 0);
-    if (ranges == nullptr) return false;
+    if (ranges == nullptr) return HostMemoryFailure(memory, "ram-query");
     bool valid = false;
     for (u32 index = 0; index <= kHostRamCapacity; ++index) {
         const u64 begin = static_cast<u64>(ranges[index].BaseAddress.QuadPart);
@@ -133,41 +156,53 @@ bool CaptureRam(HostMemory& memory) {
         if (begin == 0 && length == 0) { valid = index != 0; break; }
         if (index == kHostRamCapacity || length == 0 || begin >= (1ULL << memory.physical_bits) ||
             length > (1ULL << memory.physical_bits) - begin ||
-            (index != 0 && begin < memory.ram[index - 1].end)) break;
+            (index != 0 && begin < memory.ram[index - 1].end)) {
+            HostMemoryFailure(memory, "ram-range", begin, length, index);
+            break;
+        }
         memory.ram[memory.ram_count++] = {begin, begin + length};
     }
     ExFreePool(ranges);
-    return valid;
+    return valid || HostMemoryFailure(memory, "ram-map", memory.ram_count);
 }
 
 bool PrepareBacking(HostMemory& memory) {
+    memory.resource_name = "backing";
     memory.arena = static_cast<u8*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,
         static_cast<SIZE_T>(kHostTableCapacity) * PAGE_SIZE, TAG_HV00));
     memory.proofs = static_cast<MappingProof*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,
         sizeof(MappingProof) * kHostProofCapacity, TAG_HV00));
     memory.protected_bytes = static_cast<knhv::NativePhysicalRange*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,
         sizeof(knhv::NativePhysicalRange) * kHostProofCapacity, TAG_HV00));
-    if (memory.arena == nullptr || memory.proofs == nullptr || memory.protected_bytes == nullptr ||
-        (reinterpret_cast<u64>(memory.arena) & (PAGE_SIZE - 1)) != 0 || !RegisterFrames(memory) || !CaptureRam(memory)) return false;
+    if (memory.arena == nullptr || memory.proofs == nullptr || memory.protected_bytes == nullptr)
+        return HostMemoryFailure(memory, "backing-allocation", memory.arena == nullptr,
+            (memory.proofs == nullptr ? 1ULL : 0ULL) | (memory.protected_bytes == nullptr ? 2ULL : 0ULL));
+    if ((reinterpret_cast<u64>(memory.arena) & (PAGE_SIZE - 1)) != 0)
+        return HostMemoryFailure(memory, "arena-alignment", reinterpret_cast<u64>(memory.arena));
+    if (!RegisterFrames(memory) || !CaptureRam(memory)) return false;
     for (u32 cpu = 0; cpu < memory.cpu_count; ++cpu) {
+        memory.resource_cpu = cpu;
+        memory.resource_name = "host-window";
         auto* window = static_cast<HostWindow*>(ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(HostWindow), TAG_HV00));
         memory.windows[cpu] = window;
-        if (window == nullptr || (reinterpret_cast<u64>(window) & (PAGE_SIZE - 1)) != 0) return false;
+        if (window == nullptr || (reinterpret_cast<u64>(window) & (PAGE_SIZE - 1)) != 0)
+            return HostMemoryFailure(memory, "window-allocation", reinterpret_cast<u64>(window));
         window->cpu = cpu;
         window->vcpu = &g_VcpuData[cpu];
         for (u32 page = 0; page < 2; ++page) {
             window->test_frames[page] = static_cast<u64>(MmGetPhysicalAddress(window->test_pages + page * PAGE_SIZE).QuadPart);
         }
-        if (!RecordResource(memory, window, sizeof(HostWindow), 5) || !RecordVcpuResources(memory, g_VcpuData[cpu])) return false;
+        if (!RecordResource(memory, "host-window", window, sizeof(HostWindow), 5) || !RecordVcpuResources(memory, g_VcpuData[cpu])) return false;
     }
-    return RecordResource(memory, &memory, sizeof(memory)) &&
-        RecordResource(memory, memory.arena, static_cast<u64>(kHostTableCapacity) * PAGE_SIZE, 5) &&
-        RecordResource(memory, memory.proofs, sizeof(MappingProof) * kHostProofCapacity) &&
-        RecordResource(memory, memory.protected_bytes, sizeof(knhv::NativePhysicalRange) * kHostProofCapacity) &&
-        RecordResource(memory, g_VcpuData, sizeof(VcpuContext) * memory.cpu_count) &&
-        RecordResource(memory, g_HvTargetCpuWork, sizeof(TargetCpuWork) * memory.cpu_count) &&
-        RecordResource(memory, g_HvTargetLaunchDpcWork, sizeof(TargetLaunchDpcWork) * memory.cpu_count) &&
-        RecordResource(memory, g_HvCrashBlob, g_HvCrashBlobSize) && RecordDriverImage(memory);
+    memory.resource_cpu = kHostCpuCapacity;
+    return RecordResource(memory, "host-memory", &memory, sizeof(memory)) &&
+        RecordResource(memory, "table-arena", memory.arena, static_cast<u64>(kHostTableCapacity) * PAGE_SIZE, 5) &&
+        RecordResource(memory, "mapping-proofs", memory.proofs, sizeof(MappingProof) * kHostProofCapacity) &&
+        RecordResource(memory, "protected-ranges", memory.protected_bytes, sizeof(knhv::NativePhysicalRange) * kHostProofCapacity) &&
+        RecordResource(memory, "vcpu-array", g_VcpuData, sizeof(VcpuContext) * memory.cpu_count) &&
+        RecordResource(memory, "cpu-workers", g_HvTargetCpuWork, sizeof(TargetCpuWork) * memory.cpu_count) &&
+        RecordResource(memory, "launch-workers", g_HvTargetLaunchDpcWork, sizeof(TargetLaunchDpcWork) * memory.cpu_count) &&
+        RecordResource(memory, "crash-blob", g_HvCrashBlob, g_HvCrashBlobSize) && RecordDriverImage(memory);
 }
 
 }  // namespace
@@ -201,9 +236,19 @@ bool PrepareNativeHostMemory() {
         if (g_native_host_memory != nullptr || KeGetCurrentIrql() != PASSIVE_LEVEL ||
             KeQueryActiveGroupCount() != 1 || g_ProcessorCount == 0 || g_ProcessorCount > kHostCpuCapacity ||
             g_LinearAddressBits != 48 || (__readcr4() & CR4_LA57) != 0 ||
-            (__readcr0() & kHostCacheDisableMask) != 0) return false;
+            (__readcr0() & kHostCacheDisableMask) != 0) {
+            KNHV_PASSIVE_PRINT("[KNHV] host memory preconditions failed: existing=%u irql=%u "
+                               "groups=%u cpus=%u linear_bits=%u cr0=0x%llX cr4=0x%llX\n",
+                g_native_host_memory != nullptr ? 1U : 0U, static_cast<u32>(KeGetCurrentIrql()),
+                static_cast<u32>(KeQueryActiveGroupCount()), g_ProcessorCount, g_LinearAddressBits,
+                __readcr0(), __readcr4());
+            return false;
+        }
         void* storage = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(HostMemory), TAG_HV00);
-        if (storage == nullptr) return false;
+        if (storage == nullptr) {
+            KNHV_PASSIVE_PRINT("[KNHV] host memory allocation failed: bytes=%llu\n", static_cast<u64>(sizeof(HostMemory)));
+            return false;
+        }
         auto& memory = *new (storage) HostMemory{};
         g_native_host_memory = &memory;
         memory.cpu_count = g_ProcessorCount;
@@ -213,7 +258,9 @@ bool PrepareNativeHostMemory() {
         memory.physical_bits = static_cast<u32>(registers[0]) & 0xFFU;
         __cpuidex(registers, 0x80000001, 0);
         memory.supports_1gb = (static_cast<u32>(registers[3]) & (1U << 26)) != 0;
-        if (memory.physical_bits < 32 || memory.physical_bits > 52 || !PrepareBacking(memory)) return false;
+        if (memory.physical_bits < 32 || memory.physical_bits > 52)
+            return HostMemoryFailure(memory, "physical-width", memory.physical_bits);
+        if (!PrepareBacking(memory)) return false;
         SortAndMergeProtected(memory);
         if (!BootstrapOwnedHostPaging(memory)) return false;
         MemoryBarrier();

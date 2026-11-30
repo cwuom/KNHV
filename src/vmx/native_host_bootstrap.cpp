@@ -36,17 +36,28 @@ struct PagingOps {
 
 bool CloneExpired(HostMemory& memory) { return __rdtsc() - memory.start_tsc >= kHostCloneBudget; }
 
+enum class CloneAbort : LONG {
+    InvalidCpu = 1, MissingPge = 2, DuplicateCpu = 4,
+    SourceContext = 8, ArrivalDeadline = 16, ReleaseDeadline = 32
+};
+
+void AbortClone(HostMemory& memory, CloneAbort reason, u32 cpu) {
+    InterlockedOr(&memory.clone_abort_reasons, static_cast<LONG>(reason));
+    if (cpu < kHostCpuCapacity) InterlockedOr64(&memory.clone_abort_cpus, static_cast<LONG64>(1ULL << cpu));
+    InterlockedExchange(&memory.abort_clone, 1);
+}
+
 ULONG_PTR CloneOnFrozenProcessors(ULONG_PTR context) {
     auto& memory = *reinterpret_cast<HostMemory*>(context);
     PROCESSOR_NUMBER processor{};
     KeGetCurrentProcessorNumberEx(&processor);
     const u32 cpu = processor.Number;
     const bool valid_cpu = processor.Group == 0 && cpu < memory.cpu_count;
-    if (!valid_cpu) InterlockedExchange(&memory.abort_clone, 1);
+    if (!valid_cpu) AbortClone(memory, CloneAbort::InvalidCpu, kHostCpuCapacity);
     if (valid_cpu) {
         int identity[4]{};
         __cpuidex(identity, 1, 0);
-        if ((static_cast<u32>(identity[3]) & (1U << 13)) == 0) InterlockedExchange(&memory.abort_clone, 1);
+        if ((static_cast<u32>(identity[3]) & (1U << 13)) == 0) AbortClone(memory, CloneAbort::MissingPge, cpu);
         memory.cpu_seals[cpu] = __readmsr(MSR_GS_BASE);
         __cpuidex(identity, 7, 0);
         memory.windows[cpu]->supports_cet =
@@ -56,30 +67,31 @@ ULONG_PTR CloneOnFrozenProcessors(ULONG_PTR context) {
         memory.windows[cpu]->supports_1gb = (static_cast<u32>(identity[3]) & (1U << 26)) != 0;
         const u64 bit = 1ULL << cpu;
         const u64 previous = static_cast<u64>(InterlockedOr64(&memory.arrived, static_cast<LONG64>(bit)));
-        if ((previous & bit) != 0) InterlockedExchange(&memory.abort_clone, 1);
+        if ((previous & bit) != 0) AbortClone(memory, CloneAbort::DuplicateCpu, cpu);
     }
     bool coordinator = false;
     if (valid_cpu && (__readcr3() & knhv::kNativePagingAddressMask) == memory.source_root) {
         if ((__readcr4() & CR4_LA57) != 0 || (__readcr0() & kHostCacheDisableMask) != 0 ||
-            __readmsr(MSR_IA32_PAT) != memory.source_pat) InterlockedExchange(&memory.abort_clone, 1);
+            __readmsr(MSR_IA32_PAT) != memory.source_pat) AbortClone(memory, CloneAbort::SourceContext, cpu);
         coordinator = InterlockedCompareExchange(&memory.coordinator, static_cast<LONG>(cpu), -1) == -1;
     }
     if (coordinator) {
         while (static_cast<u64>(InterlockedCompareExchange64(&memory.arrived, 0, 0)) != memory.expected_mask &&
                InterlockedCompareExchange(&memory.abort_clone, 0, 0) == 0) {
-            if (CloneExpired(memory)) InterlockedExchange(&memory.abort_clone, 1);
+            if (CloneExpired(memory)) AbortClone(memory, CloneAbort::ArrivalDeadline, cpu);
             YieldProcessor();
         }
         PagingOps ops{memory};
         const knhv::NativePagingInput input{memory.source_root, memory.physical_bits,
             memory.self_slot, true, memory.supports_1gb};
         if (ops.WithinBudget()) memory.clone = knhv::CloneNativeHostPaging(ops, input);
+        else if (CloneExpired(memory)) memory.clone.status = knhv::NativePagingStatus::Deadline;
         MemoryBarrier();
         InterlockedExchange(&memory.release, 1);
     } else {
         while (InterlockedCompareExchange(&memory.release, 0, 0) == 0) {
             if (CloneExpired(memory)) {
-                InterlockedExchange(&memory.abort_clone, 1);
+                AbortClone(memory, CloneAbort::ReleaseDeadline, valid_cpu ? cpu : kHostCpuCapacity);
                 // after a coordinator has claimed the source, only it may release the freeze
                 if (InterlockedCompareExchange(&memory.coordinator, -2, -1) == -1) {
                     InterlockedExchange(&memory.release, 1);
@@ -110,7 +122,7 @@ bool FindSourceSelfSlot(HostMemory& memory) {
         }
     }
     RtlZeroMemory(memory.arena, PAGE_SIZE);
-    return found;
+    return found || HostMemoryFailure(memory, "source-self-slot", static_cast<u32>(status), copied);
 }
 
 bool InstallScratchTables(HostMemory& memory) {
@@ -162,29 +174,73 @@ bool ValidateOwnedRange(HostMemory& memory, u64 linear, u64 length, u32 flags) {
 }
 
 bool BootstrapOwnedHostPaging(HostMemory& memory) {
+    memory.resource_name = "bootstrap";
     KAPC_STATE attach{};
     KeStackAttachProcess(reinterpret_cast<PRKPROCESS>(PsInitialSystemProcess), &attach);
     memory.source_pat = __readmsr(MSR_IA32_PAT);
-    bool valid = (__readcr3() & knhv::kNativePagingAddressMask) == memory.source_root &&
-        (__readmsr(MSR_IA32_EFER) & (1ULL << 11)) != 0 &&
-        (memory.source_pat & 0xFFU) == 6 && FindSourceSelfSlot(memory);
+    const u64 current_root = __readcr3() & knhv::kNativePagingAddressMask;
+    const u64 efer = __readmsr(MSR_IA32_EFER);
+    bool valid = current_root == memory.source_root && (efer & (1ULL << 11)) != 0 &&
+        (memory.source_pat & 0xFFU) == 6;
+    if (!valid) {
+        KNHV_PASSIVE_PRINT("[KNHV] host source context: cr3=0x%llX expected=0x%llX "
+                           "pat=0x%llX efer=0x%llX\n",
+            current_root, memory.source_root, memory.source_pat, efer);
+    }
+    if (valid) valid = FindSourceSelfSlot(memory);
     const u64 mask = static_cast<u64>(KeQueryGroupAffinity(0));
     const u64 expected = memory.cpu_count == 64 ? ~u64{0} : ((1ULL << memory.cpu_count) - 1);
-    valid = valid && mask == expected && KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) == memory.cpu_count;
+    const u32 active = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+    if (mask != expected || active != memory.cpu_count) {
+        KNHV_PASSIVE_PRINT("[KNHV] host source topology: mask=0x%llX expected=0x%llX "
+                           "active=%u expected_cpus=%u\n", mask, expected, active, memory.cpu_count);
+        valid = false;
+    }
     if (valid) {
         memory.expected_mask = expected;
         memory.start_tsc = __rdtsc();
         KeIpiGenericCall(CloneOnFrozenProcessors, reinterpret_cast<ULONG_PTR>(&memory));
         valid = memory.abort_clone == 0 && static_cast<u64>(memory.arrived) == expected &&
             memory.clone.status == knhv::NativePagingStatus::Success && memory.clone.root != 0;
+        if (!valid) {
+            KNHV_PASSIVE_PRINT("[KNHV] host clone: status=%u tables=%u/%u leaves=%u/%u/%u "
+                               "elapsed=0x%llX budget=0x%llX\n",
+                static_cast<u32>(memory.clone.status), memory.used_tables, kHostTableCapacity,
+                memory.clone.leaves_4k, memory.clone.leaves_2m, memory.clone.leaves_1g,
+                __rdtsc() - memory.start_tsc, kHostCloneBudget);
+            KNHV_PASSIVE_PRINT("[KNHV] host freeze: arrived=0x%llX expected=0x%llX "
+                               "coordinator=%ld abort=%ld reasons=0x%lX cpus=0x%llX\n",
+                static_cast<u64>(memory.arrived), expected, memory.coordinator, memory.abort_clone,
+                memory.clone_abort_reasons, static_cast<u64>(memory.clone_abort_cpus));
+            KNHV_PASSIVE_PRINT("[KNHV] host clone entry: level=%u path=0x%X index=%u entry=0x%llX\n",
+                memory.clone.failure_level, memory.clone.failure_path,
+                memory.clone.failure_index, memory.clone.failure_entry);
+        }
     }
     KeUnstackDetachProcess(&attach);
-    if (!valid || !knhv::NativeHostSealsValid(memory.cpu_seals, memory.cpu_count)) return false;
+    if (!valid) return HostMemoryFailure(memory, "bootstrap-source-or-clone");
+    if (!knhv::NativeHostSealsValid(memory.cpu_seals, memory.cpu_count)) {
+        for (u32 cpu = 0; cpu < memory.cpu_count; ++cpu)
+            KNHV_PASSIVE_PRINT("[KNHV] host CPU seal: cpu=%u gs=0x%llX\n", cpu, memory.cpu_seals[cpu]);
+        return HostMemoryFailure(memory, "cpu-seals");
+    }
     memory.root = memory.clone.root;
-    if (!InstallScratchTables(memory)) return false;
+    if (!InstallScratchTables(memory)) return HostMemoryFailure(memory, "scratch-tables", memory.root);
     for (u32 index = 0; index < memory.proof_count; ++index) {
         const auto& proof = memory.proofs[index];
-        if (!ValidateOwnedMapping(memory, proof.linear, proof.physical, proof.length, proof.flags)) return false;
+        if (!ValidateOwnedMapping(memory, proof.linear, proof.physical, proof.length, proof.flags)) {
+            PagingOps ops{memory};
+            knhv::NativeHostTranslation translated{};
+            const bool walked = knhv::WalkNativeHostPaging(ops, memory.root,
+                memory.physical_bits, proof.linear, translated);
+            KNHV_PASSIVE_PRINT("[KNHV] host mapping proof: index=%u va=0x%llX expected_pa=0x%llX "
+                               "bytes=%u flags=0x%X\n", index, proof.linear, proof.physical, proof.length, proof.flags);
+            KNHV_PASSIVE_PRINT("[KNHV] host mapping actual: walked=%u pa=0x%llX rw=%u exec=%u "
+                               "supervisor=%u cache=%u pat=0x%llX\n", walked ? 1U : 0U, translated.physical,
+                translated.writable ? 1U : 0U, translated.executable ? 1U : 0U,
+                translated.supervisor ? 1U : 0U, translated.cache_index, memory.source_pat);
+            return HostMemoryFailure(memory, "mapping-proof", proof.linear, proof.physical, index);
+        }
     }
     return true;
 }

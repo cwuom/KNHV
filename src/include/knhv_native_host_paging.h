@@ -27,6 +27,10 @@ struct NativePagingResult {
     u32 leaves_4k = 0;
     u32 leaves_2m = 0;
     u32 leaves_1g = 0;
+    u32 failure_level = 0;
+    u32 failure_path = 0;
+    u32 failure_index = 0;
+    u64 failure_entry = 0;
 };
 
 struct NativeHostTranslation {
@@ -76,6 +80,15 @@ struct CloneState {
     NativePagingResult result{};
     u64 root = 0;
 
+    bool Fail(NativePagingStatus status, u32 level, u32 path, u32 index, u64 entry) {
+        result.status = status;
+        result.failure_level = level;
+        result.failure_path = path;
+        result.failure_index = index;
+        result.failure_entry = entry;
+        return false;
+    }
+
     bool Allocate(u64& frame, u64*& table) {
         if (!ops.WithinBudget()) { result.status = NativePagingStatus::Deadline; return false; }
         if (!ops.AllocateTable(frame, table)) {
@@ -94,18 +107,15 @@ struct CloneState {
         const u32 first = level == 4 ? 256U : 0U;
         for (u32 index = first; index < kNativePagingEntries; ++index) {
             if ((index & 63U) == 0 && !ops.WithinBudget()) {
-                result.status = NativePagingStatus::Deadline;
-                return false;
+                return Fail(NativePagingStatus::Deadline, level, path, index, 0);
             }
             u64 entry = 0;
             if (!ops.ReadSourceEntry(level, path, index, entry)) {
-                result.status = NativePagingStatus::SourceReadFailed;
-                return false;
+                return Fail(NativePagingStatus::SourceReadFailed, level, path, index, 0);
             }
             if ((entry & 1U) == 0) continue;
             if (!ValidEntry(entry, level, input)) {
-                result.status = NativePagingStatus::InvalidSource;
-                return false;
+                return Fail(NativePagingStatus::InvalidSource, level, path, index, entry);
             }
             const u64 source_frame = entry & kNativePagingAddressMask;
             if (level == 4 && source_frame == input.source_root) {
@@ -118,7 +128,8 @@ struct CloneState {
             } else {
                 u64 frame = 0;
                 u64* child = nullptr;
-                if (!Allocate(frame, child) || !Copy(level - 1U, (path << 9U) | index, child)) return false;
+                if (!Allocate(frame, child)) return Fail(result.status, level, path, index, entry);
+                if (!Copy(level - 1U, (path << 9U) | index, child)) return false;
                 // owned table frames have a verified WB kernel alias and use host PAT slot zero
                 target[index] = (entry & ~(kNativePagingAddressMask | 0x18ULL)) | frame;
             }
@@ -137,15 +148,17 @@ NativePagingResult CloneNativeHostPaging(Ops& ops, const NativePagingInput& inpu
     CloneState<Ops> state{ops, input};
     u64 self_entry = 0;
     if (!ops.ReadSourceEntry(4, 0, input.self_slot, self_entry)) {
-        state.result.status = NativePagingStatus::SourceReadFailed;
+        state.Fail(NativePagingStatus::SourceReadFailed, 4, 0, input.self_slot, 0);
         return state.result;
     }
     if ((self_entry & 1U) == 0 || (self_entry & kNativePagingAddressMask) != input.source_root) {
-        state.result.status = NativePagingStatus::InvalidSource;
+        state.Fail(NativePagingStatus::InvalidSource, 4, 0, input.self_slot, self_entry);
         return state.result;
     }
     u64* root = nullptr;
-    if (state.Allocate(state.root, root) && state.Copy(4, 0, root)) {
+    if (!state.Allocate(state.root, root)) {
+        state.Fail(state.result.status, 4, 0, input.self_slot, self_entry);
+    } else if (state.Copy(4, 0, root)) {
         state.result.status = NativePagingStatus::Success;
         state.result.root = state.root;
     }
