@@ -9,6 +9,8 @@
 #include "knhv_native_handoff.h"
 #include "knhv_native_return_proof.h"
 #include "knhv_native_return_mapping.h"
+#include "knhv_native_launch_commit.h"
+#include "knhv_native_launch_retarget.h"
 #include "knhv_xstate_layout.h"
 
 using u64 = unsigned __int64;
@@ -729,6 +731,10 @@ struct VcpuContext {
     knhv_native::EntryState* NativeEntry;
     knhv::NativeReturnProof NativeReturnProof;
     knhv::NativeReturnMappingPlan NativeReturnPlan;
+    knhv::NativeLaunchRecord NativeLaunch;
+    knhv::NativeLaunchSnapshot NativeLaunchPrepared;
+    knhv::NativeLaunchSnapshot NativeLaunchCurrent;
+    knhv::NativeLaunchRetargetPlan NativeLaunchPlan;
 };
 
 static_assert(offsetof(VcpuContext, NativeHandoff) ==

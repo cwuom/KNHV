@@ -118,6 +118,9 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeCallLayoutContract(options.root, state);
     RunNativeFarCallContract(state);
     RunNativeLaunchFrameContract(state);
+    RunNativeLaunchCommitContract(state);
+    RunNativeLaunchRetargetContract(state);
+    RunNativeCpuFreezeContract(state);
     RunNativeReturnProofContract(state);
     RunNativeReturnValidationContract(state);
     RunNativeReturnMappingContract(state);

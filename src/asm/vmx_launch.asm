@@ -4,6 +4,7 @@ include native_call.inc
 include native_far_call.inc
 include native_return_preflight.inc
 include native_launch_frame.inc
+include native_launch_stack.inc
 .errnz NATIVE_CALL_STACK_BYTES - NATIVE_FAR_BODY_BYTES
 
 .code
@@ -11,6 +12,10 @@ include native_launch_frame.inc
 PUBLIC HvLaunchGuest
 PUBLIC GuestStartThunk
 PUBLIC EnableHvCallback
+PUBLIC HvNativeLaunchFirstCpuidInstruction, HvNativeLaunchFirstCpuidContinuation
+IF KNHV_NATIVE_HOST_MEMORY
+PUBLIC EnablePreparedHvCallback
+ENDIF
 PUBLIC HvCall
 PUBLIC HvNativeCallMappingBegin
 PUBLIC HvNativeCallMappingEnd
@@ -59,11 +64,13 @@ GuestStartThunkFrame proc frame
     NATIVE_LAUNCH_FRAME_PROLOG guestSyntheticFrameReady
 GuestStartThunk::
     db 0F3h, 00Fh, 01Eh, 0FAh
+    mov eax, 04B4E5350h
+    mov ecx, 0
+HvNativeLaunchFirstCpuidInstruction::
+    cpuid
+HvNativeLaunchFirstCpuidContinuation::
     cmp byte ptr [g_CetVmcsEnabled], 0
     je guestCetBootstrapReady
-    mov eax, 04B4E5350h
-    xor ecx, ecx
-    cpuid
     mov eax, 04B4E5350h
     mov ecx, 1
     cpuid
@@ -94,6 +101,13 @@ EnableHvCallback proc frame
     test al, al
     jz enableHvRestore
 
+IF KNHV_NATIVE_HOST_MEMORY
+    ; the runtime joins every IPI before the outer DPC frame is restored
+    sub rsp, 20h
+    call RunPreparedNativeLaunchFrozen
+    add rsp, 20h
+    jmp enableHvRestore
+ELSE
     mov ecx, HV_TRACE_PRE_VMLAUNCH
     sub rsp, 20h
     call HvTraceCurrentVcpuEvent
@@ -140,9 +154,78 @@ launchMarkerFailure:
     call AbortHvLaunch
     add rsp, 20h
 
+ENDIF
 enableHvRestore:
     NATIVE_LAUNCH_FRAME_RESTORE enableHvEpilog, enableHvReturn
 EnableHvCallback endp
+
+IF KNHV_NATIVE_HOST_MEMORY
+; the successful guest returns to this inner IPI caller using its own flags
+EnablePreparedHvCallback proc frame
+    .endprolog
+    db 0F3h, 00Fh, 01Eh, 0FAh
+    NATIVE_LAUNCH_STACK_CHECK g_HvNativeLaunchStackGuard, preparedStackRejected
+    jmp HvPreparedLaunchFrame
+preparedStackRejected:
+    ret
+EnablePreparedHvCallback endp
+
+; keep the bounded stack check outside the 237-byte frame prologue
+HvPreparedLaunchFrame proc frame
+    NATIVE_LAUNCH_FRAME_PROLOG enablePreparedFrameReady
+    mov rcx, [rsp + 168h]
+    lea rdx, [rsp]
+    lea r8, GuestStartThunk
+    sub rsp, 20h
+    call PrepareFrozenHvCallback
+    add rsp, 20h
+    test al, al
+    ; rejection leaves cleanup with the runtime owner after the API joins
+    jz enablePreparedRestore
+    mov ecx, HV_TRACE_PRE_VMLAUNCH
+    sub rsp, 20h
+    call HvTraceCurrentVcpuEvent
+    add rsp, 20h
+    mov ecx, HV_FAULT_BEFORE_VMLAUNCH
+    sub rsp, 20h
+    call HvFaultInjectedCurrent
+    add rsp, 20h
+    test al, al
+    jnz preparedInjectedFailure
+    mov ecx, HV_FAULT_VMLAUNCH_FAIL
+    sub rsp, 20h
+    call HvFaultInjectedCurrent
+    add rsp, 20h
+    test al, al
+    jnz preparedInjectedFailure
+    sub rsp, 20h
+    call MarkCurrentVcpuLaunched
+    add rsp, 20h
+    test al, al
+    jz preparedMarkerFailure
+    sub rsp, 20h
+    call HvLaunchGuest
+    add rsp, 20h
+    mov rcx, rax
+    sub rsp, 20h
+    call AbortHvLaunch
+    add rsp, 20h
+    jmp enablePreparedRestore
+preparedInjectedFailure:
+    xor ecx, ecx
+    sub rsp, 20h
+    call AbortHvLaunch
+    add rsp, 20h
+    jmp enablePreparedRestore
+preparedMarkerFailure:
+    mov rcx, VMX_LAUNCH_MARKER_FAILURE_MAGIC
+    sub rsp, 20h
+    call AbortHvLaunch
+    add rsp, 20h
+enablePreparedRestore:
+    NATIVE_LAUNCH_FRAME_RESTORE enablePreparedEpilog, enablePreparedReturn
+HvPreparedLaunchFrame endp
+ENDIF
 
 ; HvCall (VMCALL Wrapper)
 ; RCX = Magic, RDX = Command, R8 = Arg1, R9 = Arg2

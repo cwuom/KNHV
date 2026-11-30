@@ -100,6 +100,11 @@ u32 HvGetSegmentLimit(u16 selector);
 u32 HvGetSegmentAr(u16 selector);
 
 ULONG_PTR EnableHvCallback(ULONG_PTR context);
+ULONG_PTR EnablePreparedHvCallback(ULONG_PTR epoch);
+void RunPreparedNativeLaunchFrozen();
+ULONG PrepareFrozenHvCallback(u64 epoch, void* guest_stack, void* guest_ip);
+extern knhv::NativeLaunchStackGuard g_HvNativeLaunchStackGuard;
+extern const u8 HvNativeLaunchFirstCpuidInstruction[], HvNativeLaunchFirstCpuidContinuation[];
 ULONG PrepareHvCallback(ULONG_PTR context, void* guest_stack,
                         void* guest_ip);
 void AbortHvLaunch(u64 rflags);
@@ -821,6 +826,14 @@ bool HandleCrAccess(GuestContext* context);
 bool HandleXsetbv(GuestContext* context, VcpuContext* vcpu);
 u64 GetTssBase(u64 gdt_base, u16 gdt_limit, u16 selector);
 bool SetupVmcs(const VcpuContext* vcpu, void* guest_sp, void* guest_ip);
+bool CapturePreparedNativeLaunchState(VcpuContext& vcpu);
+bool RetargetFrozenNativeLaunchState(VcpuContext& vcpu, u64 epoch, void* guest_sp, void* guest_ip);
+bool ReadFrozenNativeLaunch(u32 cpu, u64& epoch);
+bool MatchesFrozenNativeLaunch(u32 cpu, u64 epoch);
+bool NativeLaunchFreezeHeld();
+bool ObserveFrozenNativeLaunchExit(VcpuContext& vcpu, GuestContext& context, u32 length);
+void CompleteFrozenNativeLaunchExit(VcpuContext& vcpu, GuestContext& context);
+void FailFrozenNativeLaunch(VcpuContext& vcpu);
 
 extern "C" ULONG_PTR ProbeIpiRendezvousCallback(ULONG_PTR context);
 extern "C" ULONG_PTR LaunchIpiDispatchCallback(ULONG_PTR context);

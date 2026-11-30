@@ -206,6 +206,9 @@ set(SOURCES
         src/vmx/native_handoff_mapping.cpp
         src/vmx/native_return_preflight.cpp
         src/vmx/native_stop_freeze.cpp
+        src/vmx/native_launch_freeze.cpp
+        src/vmx/native_launch_retarget.cpp
+        src/vmx/native_launch_receipt.cpp
         src/vmx/native_nested_entry.cpp
         src/vmx/native_nested_runtime.cpp
         src/vmx/native_entry_start.cpp
@@ -322,6 +325,9 @@ set_property(SOURCE src/asm/vmx_launch.asm tests/native_call_asm.asm tests/nativ
 set_property(SOURCE src/asm/vmx_launch.asm tests/native_launch_frame_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_launch_frame.inc")
+set_property(SOURCE src/asm/vmx_launch.asm tests/native_launch_frame_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_launch_stack.inc")
 set_property(SOURCE src/asm/vmx_launch.asm tests/native_return_preflight_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_return_preflight.inc"
@@ -537,6 +543,9 @@ if(KNHV_BUILD_TESTS)
             tests/native_far_call_asm.asm
             tests/native_launch_frame_test.cpp
             tests/native_launch_frame_asm.asm
+            tests/native_launch_commit_test.cpp
+            tests/native_launch_retarget_test.cpp
+            tests/native_cpu_freeze_test.cpp
             tests/native_return_proof_test.cpp
             tests/native_return_validation_test.cpp
             tests/native_return_mapping_test.cpp
@@ -696,6 +705,41 @@ if(KNHV_BUILD_TESTS)
     endif()
     add_test(NAME KNHV_ContractTests
             COMMAND KNHV_ContractTests --root "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_executable(KNHV_LaunchRuntimeTests
+            tests/native_launch_runtime_test.cpp
+            src/vmx/native_launch_freeze.cpp
+            src/vmx/native_launch_receipt.cpp)
+    knhv_set_artifact_layout(KNHV_LaunchRuntimeTests program)
+    if(_knhv_toolchain_includes)
+        target_include_directories(KNHV_LaunchRuntimeTests SYSTEM BEFORE PRIVATE
+                                   ${_knhv_toolchain_includes})
+    endif()
+    target_include_directories(KNHV_LaunchRuntimeTests BEFORE PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_launch_runtime_fixture"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/include")
+    if(_knhv_user_toolchain_libdirs)
+        target_link_directories(KNHV_LaunchRuntimeTests PRIVATE
+                                ${_knhv_user_toolchain_libdirs})
+    endif()
+    target_compile_definitions(KNHV_LaunchRuntimeTests PRIVATE KNHV_NATIVE_HOST_MEMORY=1)
+    target_compile_options(KNHV_LaunchRuntimeTests PRIVATE
+            /W4 /WX /EHs /EHc- /GR /GS /permissive- /std:c++17 /utf-8)
+    set_property(TARGET KNHV_LaunchRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY
+                 "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    set_property(TARGET KNHV_LaunchRuntimeTests APPEND_STRING PROPERTY
+                 LINK_FLAGS " /DEBUG /INCREMENTAL:NO")
+    if(_knhv_saved_cxx_standard_libraries)
+        target_link_libraries(KNHV_LaunchRuntimeTests PRIVATE ${_knhv_test_standard_libraries})
+    endif()
+    foreach(_knhv_launch_case IN ITEMS happy nmi-before-receipt nmi-before-publication
+            nmi-before-mark nmi-after-mark bad-source fatal-tail missing-mark
+            retarget-fail frame-reject early-abort stack-budget prebarrier-reject
+            two-cpu released-peer nmi-high-before-receipt
+            nmi-high-before-publication thunk-high-reject)
+        add_test(NAME "KNHV_LaunchRuntime_${_knhv_launch_case}"
+                 COMMAND KNHV_LaunchRuntimeTests "${_knhv_launch_case}")
+        set_tests_properties("KNHV_LaunchRuntime_${_knhv_launch_case}" PROPERTIES TIMEOUT 60)
+    endforeach()
     find_program(KNHV_WINDOWS_POWERSHELL NAMES powershell.exe)
     if(KNHV_WINDOWS_POWERSHELL)
         add_test(NAME KNHV_NestedPerformanceGateTests

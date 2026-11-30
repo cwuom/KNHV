@@ -1,4 +1,5 @@
 include native_launch_frame.inc
+include native_launch_stack.inc
 
 OBS_MODE equ 0
 OBS_REQUEST_FLAGS equ 8
@@ -17,6 +18,9 @@ OBS_ROUTE equ 0F8h
 OBS_XMMS equ 100h
 OBS_FRAME equ 1A0h
 OBS_SEED_XMMS equ 330h
+OBS_INNER equ 3D0h
+OBS_SEED_RBP equ 3D8h
+extern HvTestNestedLaunchUnwind:proc
 
 .const
 clobberMxcsr dword 1F80h
@@ -27,6 +31,24 @@ public HvTestLaunchGuestEntry, HvTestLaunchGuestRestore
 public HvTestLaunchGuestEpilog, HvTestLaunchGuestReturn
 public HvTestLaunchStatusCapture
 public HvTestNativeLaunchFrame, HvTestNativeLaunchStatus, HvTestLaunchFrameEntry
+public HvTestNativeLaunchStackGuard
+
+; the shared guard never touches the substituted stack pointer
+HvTestNativeLaunchStackGuard proc frame
+    .endprolog
+    mov r9, rcx
+    mov rcx, rdx
+    mov rax, rsp
+    mov rsp, r8
+    NATIVE_LAUNCH_STACK_CHECK r9, testStackRejected
+    mov rsp, rax
+    mov eax, 1
+    ret
+testStackRejected:
+    mov rsp, rax
+    mov eax, 0
+    ret
+HvTestNativeLaunchStackGuard endp
 
 HvTestLaunchFrameEntry proc frame
     NATIVE_LAUNCH_FRAME_PROLOG HvTestLaunchFrameReady
@@ -41,6 +63,25 @@ copyFrame:
     inc r8
     cmp r8, 31h
     jne copyFrame
+    test qword ptr [rax + OBS_MODE], 4
+    jz notOuterFrame
+    mov rcx, [rax + OBS_INNER]
+    sub rsp, 20h
+    call HvTestNativeLaunchFrame
+    add rsp, 20h
+    mov rax, [rbp + 0E8h]
+    mov qword ptr [rax + OBS_ROUTE], 3
+    jmp HvTestLaunchRestore
+notOuterFrame:
+    test qword ptr [rax + OBS_MODE], 8
+    jz noNestedUnwind
+    cld
+    mov rcx, rax
+    sub rsp, 20h
+    call HvTestNestedLaunchUnwind
+    add rsp, 20h
+    mov rax, [rbp + 0E8h]
+noNestedUnwind:
     sub rsp, 20h
 HvTestLaunchTemporaryCall::
     mov [rax + OBS_TEMP_RSP], rsp
@@ -181,7 +222,7 @@ HvTestNativeLaunchFrame proc frame
     mov rax, 0A1A2A3A4A5A6A7A8h
     mov rdx, 0D1D2D3D4D5D6D7D8h
     mov rbx, 0B1B2B3B4B5B6B7B8h
-    mov rbp, 0B5B5B5B5B5B5B5B5h
+    mov rbp, [rcx + OBS_SEED_RBP]
     mov rsi, 5152535455565758h
     mov rdi, 6162636465666768h
     mov r8, 8182838485868788h

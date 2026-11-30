@@ -635,6 +635,7 @@ void InvalidateValidatedFirstExitProbe(VcpuContext* vcpu, u32 cpuId) {
 }
 
 void FailFirstExitProbeAtFatalBoundary(VcpuContext* vcpu, u32 cpuId) {
+    if (vcpu != nullptr) FailFrozenNativeLaunch(*vcpu);
     FailFirstExitProbeIfActive(vcpu, cpuId);
     InvalidateValidatedFirstExitProbe(vcpu, cpuId);
 }

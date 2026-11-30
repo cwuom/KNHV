@@ -19,8 +19,12 @@ struct alignas(16) Observation {
     std::array<M128A, 10> vectors;
     std::array<unsigned char, 0x188> frame;
     alignas(16) std::array<M128A, 10> seed_vectors;
+    Observation* inner;
+    Word seed_rbp, nested_unwind_frames, reserved;
 };
-static_assert(sizeof(Observation) == 0x3D0);
+static_assert(sizeof(Observation) == 0x3F0);
+static_assert(offsetof(Observation, inner) == 0x3D0);
+static_assert(offsetof(Observation, seed_rbp) == 0x3D8);
 static_assert(offsetof(Observation, gprs) == 0x60);
 static_assert(offsetof(Observation, returned_rsp) == 0x48);
 static_assert(offsetof(Observation, home) == 0xD8);
@@ -30,6 +34,7 @@ static_assert(offsetof(Observation, seed_vectors) == 0x330);
 
 extern "C" void HvTestNativeLaunchFrame(Observation*);
 extern "C" Word HvTestNativeLaunchStatus(unsigned int);
+extern "C" Word HvTestNativeLaunchStackGuard(const Word*, Word, Word);
 extern "C" unsigned char HvTestLaunchFrameReady, HvTestLaunchTemporaryCall;
 extern "C" unsigned char HvTestLaunchRestore, HvTestLaunchEpilog, HvTestLaunchReturn;
 extern "C" unsigned char HvTestLaunchGuestEntry, HvTestLaunchGuestRestore;
@@ -45,7 +50,7 @@ constexpr std::array<std::size_t, 15> kSlots{
 std::array<Word, 15> ExpectedGprs(const Observation& observed) {
     return {0xA1A2A3A4A5A6A7A8ULL, reinterpret_cast<Word>(&observed),
         0xD1D2D3D4D5D6D7D8ULL, 0xB1B2B3B4B5B6B7B8ULL,
-        0xB5B5B5B5B5B5B5B5ULL, 0x5152535455565758ULL,
+        observed.seed_rbp, 0x5152535455565758ULL,
         0x6162636465666768ULL, 0x8182838485868788ULL,
         0x9192939495969798ULL, 0xA0A1A2A3A4A5A6A7ULL,
         0xB0B1B2B3B4B5B6B7ULL, 0xC0C1C2C3C4C5C6C7ULL,
@@ -69,6 +74,7 @@ DWORD Execute(Observation* observed) {
 }
 
 void Seed(Observation& observed) {
+    observed.seed_rbp = 0xB5B5B5B5B5B5B5B5ULL;
     for (std::size_t index = 0; index < observed.seed_vectors.size(); ++index) {
         observed.seed_vectors[index].Low = 0xA100000000000000ULL + index;
         observed.seed_vectors[index].High =
@@ -146,6 +152,89 @@ bool Unwind(CONTEXT& context) {
     return true;
 }
 
+extern "C" void HvTestNestedLaunchUnwind(Observation* observed) {
+    CONTEXT context{};
+    RtlCaptureContext(&context);
+    DWORD64 image = 0;
+    const auto wanted = RtlLookupFunctionEntry(
+        reinterpret_cast<DWORD64>(&HvTestLaunchFrameReady), &image, nullptr);
+    for (unsigned int depth = 0; depth < 24 && wanted != nullptr; ++depth) {
+        DWORD64 current_image = 0;
+        const auto current = RtlLookupFunctionEntry(context.Rip, &current_image, nullptr);
+        if (current == nullptr) break;
+        if (current_image == image && current->BeginAddress == wanted->BeginAddress) {
+            ++observed->nested_unwind_frames;
+            if (observed->nested_unwind_frames == 2) break;
+        }
+        if (!Unwind(context)) break;
+    }
+}
+
+void CheckNestedBehavior(TestState& state) {
+    for (Word mode = 0; mode < 4; ++mode) {
+        for (const Word flags : {0ULL, 1ULL, 0x40ULL, 0x41ULL, 0xD5ULL, 0x800ULL, 0x400ULL, 0xCD5ULL}) {
+            Observation outer{}, inner{};
+            Seed(outer); Seed(inner);
+            outer.mode = 4; outer.inner = &inner;
+            outer.requested_flags = flags;
+            outer.expected_mxcsr = 0x3F80;
+            inner.mode = mode | 8;
+            inner.requested_flags = flags ^ 0xCD5;
+            inner.expected_mxcsr = 0x5F80;
+            inner.seed_rbp = 0x7273747576777879ULL;
+            for (auto& vector : inner.seed_vectors) vector.Low ^= 0xFFFFFFFFULL;
+            const auto exception = Execute(&outer);
+            Check(state, "two actual launch frames return to the outer caller", exception == 0);
+            if (exception != 0) continue;
+            Check(state, "the IPI-style inner call preserves independent frame addresses and anchors",
+                outer.route == 3 && inner.route == ((mode & 1) != 0 ? 2ULL : 1ULL) &&
+                inner.frame_rsp < outer.frame_rsp && inner.frame_rsp != 0 &&
+                inner.anchor == inner.frame_rsp + 0x80 && outer.anchor == outer.frame_rsp + 0x80);
+            Check(state, "inner and outer returns preserve their own complete original flags",
+                outer.seen_flags == outer.expected_flags && inner.seen_flags == inner.expected_flags &&
+                (outer.seen_flags & 0xCD5) == flags &&
+                (inner.seen_flags & 0xCD5) == inner.requested_flags);
+            Check(state, "both frames restore distinct RBP RSI and every other GPR",
+                outer.gprs == ExpectedGprs(outer) && inner.gprs == ExpectedGprs(inner) &&
+                SavedWord(outer, 0x150) == outer.seed_rbp &&
+                SavedWord(inner, 0x150) == inner.seed_rbp &&
+                SavedWord(inner, 0x148) == ExpectedGprs(inner)[5]);
+            Check(state, "nested clobbering preserves both independent vector and MXCSR images",
+                outer.seen_mxcsr == outer.expected_mxcsr && inner.seen_mxcsr == inner.expected_mxcsr &&
+                std::memcmp(outer.vectors.data(), outer.seed_vectors.data(), sizeof(outer.vectors)) == 0 &&
+                std::memcmp(inner.vectors.data(), inner.seed_vectors.data(), sizeof(inner.vectors)) == 0);
+            Check(state, "both near returns balance their own stack and caller home area",
+                outer.returned_rsp == outer.caller_rsp && inner.returned_rsp == inner.caller_rsp &&
+                outer.home == kHome && inner.home == kHome);
+            Check(state, "Windows really unwinds through both simultaneously live shared frames",
+                inner.nested_unwind_frames == 2);
+        }
+    }
+}
+
+void CheckStackGuard(TestState& state) {
+    constexpr Word e = 0x10008, epoch = 17, required = 0x1800;
+    const std::array<Word, 4> valid{epoch, e - required, e + 8, required};
+    Check(state, "shared stack guard accepts exact lower and upper bounds without a stack access",
+        HvTestNativeLaunchStackGuard(valid.data(), epoch, e) == 1);
+    for (std::size_t slot = 0; slot < valid.size(); ++slot) {
+        auto invalid = valid;
+        invalid[slot] = slot == 1 ? valid[slot] + 1 : valid[slot] - 1;
+        if (slot == 3) invalid[slot] = 0x3AF;
+        Check(state, "shared stack guard rejects stale epoch insufficient bounds or a short budget",
+            HvTestNativeLaunchStackGuard(invalid.data(), epoch, e) == 0);
+    }
+    Check(state, "a zero epoch cannot authorize the first stack write",
+        HvTestNativeLaunchStackGuard(valid.data(), 0, e) == 0);
+    Check(state, "a misaligned actual entry RSP cannot reach the frame prologue",
+        HvTestNativeLaunchStackGuard(valid.data(), epoch, e + 8) == 0);
+    const std::array<Word, 4> wide{epoch, 0, ~Word{0}, required};
+    Check(state, "the stack guard rejects required-byte subtraction underflow",
+        HvTestNativeLaunchStackGuard(wide.data(), epoch, 8) == 0);
+    Check(state, "the stack guard rejects the return-slot upper-bound overflow",
+        HvTestNativeLaunchStackGuard(wide.data(), epoch, ~Word{0} - 7) == 0);
+}
+
 void SetNonvolatile(CONTEXT& context, const std::array<Word, 15>& values,
                     const Observation& observed) {
     context.Rbx = values[3]; context.Rbp = values[4];
@@ -220,6 +309,8 @@ void CheckUnwind(TestState& state) {
 
 void RunNativeLaunchFrameContract(TestState& state) {
     CheckBehavior(state);
+    CheckNestedBehavior(state);
+    CheckStackGuard(state);
     CheckUnwind(state);
     for (const unsigned int status : {0U, 1U, 0x40U, 0x41U})
         Check(state, "stack-free status capture returns only the original CF and ZF bits",

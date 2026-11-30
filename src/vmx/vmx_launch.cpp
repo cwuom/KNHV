@@ -949,6 +949,19 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             }
         }
 
+        if constexpr (KNHV_NATIVE_HOST_MEMORY) {
+            if (!CapturePreparedNativeLaunchState(*vcpu)) {
+                PublishVmcsFailure(vcpu, HvVmcsFailureControlPolicy,
+                    static_cast<u64>(vcpu->NativeLaunchPrepared.failure), vcpu->NativeLaunchPrepared.failure_index);
+                if (!HvClearCurrentVmcsAndRecord()) HvFailVmcsClear();
+                HvVmxOff();
+                vmxActive = false;
+                __writecr0(vcpu->OriginalCr0);
+                __writecr4(vcpu->OriginalCr4);
+                InterlockedExchange(&vcpu->State, VcpuFailed);
+                return 0;
+            }
+        }
         // the wrapper publishes Launched immediately before VMLAUNCH, after
         // this preparation has completed. until then this CPU is merely VMXON
         InterlockedExchange(&vcpu->LaunchCheckStage, LaunchCheckReady);

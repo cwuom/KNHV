@@ -6,6 +6,11 @@ extern VmExitHandler:proc
 extern PrepareNativeRootNmiEntry:proc
 extern PrepareNativeVmxAbortPark:proc
 extern PrepareHvCallback:proc
+IF KNHV_NATIVE_HOST_MEMORY
+extern RunPreparedNativeLaunchFrozen:proc
+extern PrepareFrozenHvCallback:proc
+extern g_HvNativeLaunchStackGuard:byte
+ENDIF
 extern g_HvLaunchAssemblyEntered:dword
 extern g_HvLaunchGuestEntered:dword
 extern g_HvLaunchVmlaunchIssued:dword

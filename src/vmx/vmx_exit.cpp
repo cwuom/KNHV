@@ -921,6 +921,7 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
     }
 
     if (entryFailure) {
+        FailFrozenNativeLaunch(*vcpu);
         // A VM-entry failure is not a running guest exit. Intel specifies that
         // the guest-state and most event fields remain unmodified. Keep only
         // the reason and its qualification, and never treat
@@ -1034,10 +1035,8 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
     }
     const long exitCount = InterlockedIncrement(&vcpu->VmExitCount);
     if (exitCount == 1) {
-        // The first non-entry exit is the first proof that GuestStartThunk
-        // returned into the guest and later reached a VM-exit boundary.  It
-        // is deliberately recorded here instead of adding code to the pure
-        // restore thunk.
+        // this counter records the first normal guest exit; the separate
+        // launch receipt proves the exact thunk and its later return
         InterlockedIncrement(&g_HvLaunchGuestStarted);
         InterlockedIncrement(&g_HvLaunchFirstVmExitEntered);
     }
@@ -1224,6 +1223,13 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
         return;
     }
 
+    if (!ObserveFrozenNativeLaunchExit(*vcpu, *Ctx, static_cast<u32>(exitLen))) {
+        Ctx->AbortVm = 0;
+        Ctx->HaltVm = 1;
+        vcpu->LastExitAction = kExitActionHalt;
+        FailFirstExitProbeAtFatalBoundary(vcpu, cpuId);
+        return;
+    }
     bool AdvanceRip = true;
     bool completedNestedVmx = false;
     const auto* ordinaryControl = NativeEntryControl(*vcpu);
@@ -1532,12 +1538,14 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
         } else InterlockedIncrement(&vcpu->VmResumeAttempts);
         return;
     }
-    if (!Ctx->HaltVm && !Ctx->AbortVm) {
+    if (!Ctx->HaltVm && !Ctx->AbortVm && !NativeLaunchFreezeHeld()) {
         RunNativeHostMemoryAfterFirstExit(*vcpu, cpuId, rawExitReason);
         RunNativeL2ProbeAfterFirstExit(*vcpu, cpuId, rawExitReason);
         PrepareNativeNestedHardwareAfterFirstExit(*vcpu, *Ctx);
     }
     CompleteFirstExitProbe(vcpu, cpuId);
+    CompleteFrozenNativeLaunchExit(*vcpu, *Ctx);
+    if (Ctx->HaltVm || Ctx->AbortVm) FailFirstExitProbeAtFatalBoundary(vcpu, cpuId);
     if (!Ctx->HaltVm && !Ctx->AbortVm) {
         InterlockedIncrement(&vcpu->VmResumeAttempts);
     }

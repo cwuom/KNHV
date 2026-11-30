@@ -1,0 +1,259 @@
+#include "native_launch_runtime_fixture/vmm_internal.h"
+
+#include <array>
+#include <iostream>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+namespace {
+using Phase = knhv::NativeLaunchPhase;
+struct ExpectedPark {};
+constexpr u64 kEntry = 0xFFFF800000010008ULL;
+constexpr u64 kFrame = kEntry - knhv::kNativeLaunchFrameBytes;
+std::string scenario;
+std::array<VcpuContext, 2> cpus;
+std::array<TargetLaunchDpcWork, 2> work;
+std::array<std::array<u32, 2>, 2> vmcs_regions{};
+alignas(16) GuestContext context;
+std::map<u64, u64> vmcs;
+thread_local u32 local_cpu = 0;
+thread_local int irql = DISPATCH_LEVEL;
+int checks = 0, failures = 0, api_calls = 0, api_returns = 0, aborts = 0;
+int inner_calls = 0, retargets = 0, observations = 0, nmis = 0;
+bool cet_hook = false, callback_returned_before_join = false;
+void Check(const char* name, bool good) {
+    ++checks;
+    if (!good) { ++failures; std::cout << "FAIL " << name << '\n'; }
+}
+void ObserveNmi() {
+    const auto saved = context;
+    auto& vcpu = cpus[0];
+    const auto old_reason = vcpu.LastExitReasonRaw;
+    vcpu.LastExitReasonRaw = 0;
+    ++vcpu.VmExitCount;
+    ++nmis;
+    const bool accepted = ObserveFrozenNativeLaunchExit(vcpu, context, 0);
+    vcpu.LastExitReasonRaw = old_reason;
+    context = saved;
+    if (!accepted) throw ExpectedPark{};
+}
+void ObserveHighExit(u32 reason) {
+    const auto saved = context;
+    auto& vcpu = cpus[0];
+    const auto old_reason = vcpu.LastExitReasonRaw;
+    const auto old_basic = vcpu.LastExitReasonBasic;
+    const auto old_phase = vcpu.NativeLaunch.phase;
+    const int old_irql = irql;
+    irql = HIGH_LEVEL;
+    vcpu.LastExitReasonRaw = vcpu.LastExitReasonBasic = reason;
+    context.GuestRip = vcpu.NativeLaunch.source.cpuid + 0x1000;
+    context.GuestRsp -= 0x80; context.Rbp -= 0x80;
+    ++vcpu.VmExitCount;
+    ++nmis;
+    const bool accepted = ObserveFrozenNativeLaunchExit(vcpu, context, reason == VM_EXIT_REASON_CPUID ? 2U : 0U);
+    Check("a HIGH_LEVEL handler exit preserves the startup receipt phase",
+        accepted && vcpu.NativeLaunch.phase == old_phase);
+    irql = old_irql;
+    vcpu.LastExitReasonRaw = old_reason; vcpu.LastExitReasonBasic = old_basic;
+    context = saved;
+    if (!accepted) throw ExpectedPark{};
+}
+void SetExit() {
+    auto& vcpu = cpus[0];
+    const auto& source = vcpu.NativeLaunch.source;
+    context = {};
+    context.GuestRip = source.cpuid; context.GuestRsp = source.frame;
+    context.Rbp = source.frame + 0x80; context.Rflags = source.flags & ~(1ULL << 16);
+    context.Rax = knhv::kNativeLaunchCpuidLeaf; context.Rcx = 0;
+    vcpu.VmExitCount = 1; vcpu.LastEventSnapshotValid = 1;
+    vcpu.LastExitReasonRaw = vcpu.LastExitReasonBasic = VM_EXIT_REASON_CPUID;
+    vcpu.LastExitInstructionLength = 2;
+    vcpu.LastGuestRip = context.GuestRip; vcpu.LastGuestRsp = context.GuestRsp;
+    vcpu.LastRflags = context.Rflags;
+    vmcs = {{VM_EXIT_REASON, VM_EXIT_REASON_CPUID}, {VM_EXIT_INSTRUCTION_LEN, 2},
+        {GUEST_RIP, context.GuestRip}, {GUEST_RSP, context.GuestRsp}, {GUEST_RFLAGS, context.Rflags},
+        {GUEST_INTERRUPTIBILITY_INFO, 0}, {GUEST_ACTIVITY_STATE, 0},
+        {GUEST_PENDING_DBG_EXCEPTIONS, 0}, {CONTROL_VM_ENTRY_INTR_INFO_FIELD, 0}};
+}
+void Initialize() {
+    g_ProcessorCount = scenario == "two-cpu" || scenario == "released-peer" || scenario == "prebarrier-reject" ? 2U : 1U;
+    for (u32 cpu = 0; cpu < g_ProcessorCount; ++cpu) {
+        auto& vcpu = cpus[cpu];
+        vcpu.VmcsVirt = vmcs_regions[cpu].data(); vcpu.VmcsPhys = 0x2000 + 0x1000 * cpu;
+        vcpu.HostStackTop = reinterpret_cast<u64>(&context) + VMEXIT_FRAME_SIZE;
+        vcpu.State = cpu == 0 ? VcpuVmxOn : VcpuUninitialized;
+        vcpu.LaunchStage = cpu == 0 ? LaunchStageReady : LaunchStageNone;
+        vcpu.LaunchCheckStage = LaunchCheckReady;
+        vcpu.VmcsCurrent = cpu == 0 ? VmcsCurrentStateActive : VmcsCurrentStateNone;
+        vcpu.NativeLaunchPrepared.ready = cpu == 0;
+        (void)knhv::InitializeNativeVmEntryControl(vcpu.entry, reinterpret_cast<u64>(&vcpu), vcpu.VmcsPhys);
+        auto& task = work[cpu];
+        task.ProcessorIndex = cpu; task.Target.Number = static_cast<BYTE>(cpu);
+        task.Generation = 1; task.State = TargetWorkExecuting; task.DpcQueued = 1;
+        task.ObservedIrql = DISPATCH_LEVEL; task.ObservedProcessorTag = static_cast<LONG>(cpu);
+    }
+    if (scenario == "two-cpu") {
+        cpus[1].State = VcpuLaunched; cpus[1].LaunchStage = LaunchStageGuestActive;
+        cpus[1].VmcsCurrent = VmcsCurrentStateActive;
+    }
+    if (scenario == "released-peer") { cpus[1].State = VcpuStopped; cpus[1].TeardownQuiesced = 1; }
+    if (scenario == "prebarrier-reject") cpus[1].State = VcpuParked;
+}
+}
+
+VcpuContext* g_VcpuData = cpus.data();
+u32 g_ProcessorCount = 1, g_LinearAddressBits = 48;
+volatile LONG g_HvLifecycle = kHvLifecycleStarting, g_HvTargetActiveProcessor = 0, g_HvTargetWorkGeneration = 1;
+TargetLaunchDpcWork* g_HvTargetLaunchDpcWork = work.data();
+HostFaultRecord g_HvHostFaultRecord;
+
+u64 FixtureReadCr4() { return CR4_VMXE; }
+u64 FixtureTicks() { return 100; }
+void* FixtureReturnAddress() { return reinterpret_cast<void*>(kEntry); }
+void FixtureDisable() { throw ExpectedPark{}; }
+u32 CurrentProcessorIndex() { return local_cpu; }
+int KeGetCurrentIrql() { return irql; }
+USHORT KeQueryActiveGroupCount() { return 1; }
+ULONG KeQueryActiveProcessorCountEx(USHORT) { return g_ProcessorCount; }
+ULONG_PTR KeQueryGroupAffinity(USHORT) { return (1ULL << g_ProcessorCount) - 1; }
+void KeGetCurrentProcessorNumberEx(PROCESSOR_NUMBER* p) { *p = {}; p->Number = static_cast<BYTE>(local_cpu); }
+ULONG KeGetProcessorIndexFromNumber(const PROCESSOR_NUMBER* p) { return p->Number; }
+ULONG_PTR KeIpiGenericCall(ULONG_PTR (*callback)(ULONG_PTR), ULONG_PTR epoch) {
+    ++api_calls;
+    const int previous_irql = irql;
+    irql = IPI_LEVEL;
+    std::thread peer;
+    if (g_ProcessorCount == 2) peer = std::thread([=] { local_cpu = 1; irql = IPI_LEVEL; (void)callback(epoch); });
+    try { (void)callback(epoch); }
+    catch (...) { if (peer.joinable()) peer.join(); throw; }
+    if (peer.joinable()) peer.join();
+    Check("actual callback has returned before the API reports join",
+        cpus[0].NativeLaunch.phase == Phase::GuestReturned ||
+        cpus[0].NativeLaunch.phase == Phase::NativeReturned || cpus[0].NativeLaunch.phase == Phase::Rejected);
+    callback_returned_before_join = true;
+    ++api_returns; irql = previous_irql;
+    return 0;
+}
+void IoGetStackLimits(ULONG_PTR* low, ULONG_PTR* high) { *low = kEntry - 0x10000; *high = kEntry + 0x1000; }
+ULONG_PTR IoGetRemainingStackSize() { return scenario == "stack-budget" ? 0x1000 : 0x10000; }
+bool IsNativeProcessorReleased(VcpuContext& vcpu) {
+    return vcpu.VmcsCurrent == VmcsCurrentStateNone &&
+        (vcpu.State == VcpuUninitialized || vcpu.State == VcpuFailed ||
+        (vcpu.State == VcpuStopped && vcpu.TeardownQuiesced == 1));
+}
+bool CanReleaseNativeNestedEntry(const VcpuContext&) { return true; }
+bool CanReleaseNativeL2Probe(const VcpuContext&) { return true; }
+u64 HvVmPtrSt(u64* current) {
+    Check("VMX pointer operations only run on the physical target", local_cpu == 0);
+    *current = cpus[0].VmcsPhys; return 0;
+}
+bool VmReadChecked(u64 field, u64* value) {
+    Check("VMCS reads only run on the target", local_cpu == 0);
+    const auto it = vmcs.find(field);
+    if (it == vmcs.end()) return false;
+    *value = it->second; return true;
+}
+void WriteHvTrace(VcpuContext*, u32, u32, u64, u64) {}
+bool RetargetFrozenNativeLaunchState(VcpuContext& vcpu, u64 epoch, void*, void*) {
+    ++retargets;
+    Check("retarget has an actual claimed startup epoch", MatchesFrozenNativeLaunch(0, epoch));
+    vcpu.NativeLaunchPlan.flags = 2 | (1ULL << 9) | (1ULL << 10) | (1ULL << 18);
+    return scenario != "retarget-fail";
+}
+bool NativeCetBootstrapIsLive(const VcpuContext&) {
+    if (scenario == "nmi-before-publication" && !cet_hook) { cet_hook = true; ObserveNmi(); }
+    if (scenario == "nmi-high-before-publication" && !cet_hook) {
+        cet_hook = true;
+        ObserveHighExit(VM_EXIT_REASON_CPUID);
+    }
+    return true;
+}
+extern "C" void AbortHvLaunch(u64) {
+    ++aborts;
+    Check("abort is physical and executes once", local_cpu == 0 && cpus[0].State != VcpuFailed && cpus[0].State != VcpuLaunched);
+    cpus[0].State = VcpuFailed; cpus[0].LaunchStage = LaunchStageAbort;
+    cpus[0].VmcsCurrent = VmcsCurrentStateNone;
+}
+extern "C" void MarkCurrentVcpuRunning() {
+    Check("the real return receipt precedes MarkRunning", cpus[0].NativeLaunch.phase == Phase::GuestReturned);
+    if (scenario == "nmi-before-mark") ObserveNmi();
+    if (scenario != "missing-mark") cpus[0].LaunchStage = LaunchStageGuestActive;
+    if (scenario == "nmi-after-mark") ObserveNmi();
+}
+extern "C" ULONG_PTR EnablePreparedHvCallback(ULONG_PTR epoch) {
+    ++inner_calls;
+    Check("the inner call receives the published stack guard", g_HvNativeLaunchStackGuard.epoch == epoch);
+    if (scenario == "frame-reject") return 0;
+    if (!PrepareFrozenHvCallback(epoch, reinterpret_cast<void*>(kFrame), reinterpret_cast<void*>(GuestStartThunk))) return 0;
+    if (scenario == "early-abort") { AbortHvLaunch(0); return 0; }
+    cpus[0].State = VcpuLaunched; cpus[0].LaunchStage = LaunchStageHandoff;
+    SetExit();
+    if (scenario == "nmi-before-receipt") ObserveNmi();
+    if (scenario == "nmi-high-before-receipt") {
+        ObserveHighExit(0);
+        ObserveHighExit(VM_EXIT_REASON_CPUID);
+    }
+    if (scenario == "thunk-high-reject") {
+        irql = HIGH_LEVEL;
+        const bool accepted = ObserveFrozenNativeLaunchExit(cpus[0], context, 2);
+        irql = IPI_LEVEL;
+        Check("the designated thunk cannot authorize a receipt at HIGH_LEVEL", !accepted);
+        if (!accepted) throw ExpectedPark{};
+    }
+    if (scenario == "bad-source") context.Rbp += 8;
+    ++observations;
+    if (!ObserveFrozenNativeLaunchExit(cpus[0], context, 2)) throw ExpectedPark{};
+    context.GuestRip += 2; vmcs[GUEST_RIP] = context.GuestRip;
+    if (scenario == "fatal-tail") context.HaltVm = 1;
+    CompleteFrozenNativeLaunchExit(cpus[0], context);
+    if (context.HaltVm != 0) throw ExpectedPark{};
+    Check("the actual receipt consumer sealed resume readiness", cpus[0].NativeLaunch.phase == Phase::ResumeReady);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    scenario = argv[1];
+    const std::array<const char*, 18> scenarios{"happy", "nmi-before-receipt", "nmi-before-publication",
+        "nmi-before-mark", "nmi-after-mark", "bad-source", "fatal-tail", "missing-mark", "retarget-fail",
+        "frame-reject", "early-abort", "stack-budget", "prebarrier-reject", "two-cpu", "released-peer",
+        "nmi-high-before-receipt", "nmi-high-before-publication", "thunk-high-reject"};
+    bool recognized = false;
+    for (const auto* name : scenarios) recognized = recognized || scenario == name;
+    if (!recognized) return 2;
+    Initialize();
+    bool parked = false;
+    try { RunPreparedNativeLaunchFrozen(); } catch (const ExpectedPark&) { parked = true; }
+    const bool expect_park = scenario == "bad-source" || scenario == "fatal-tail" ||
+        scenario == "missing-mark" || scenario == "thunk-high-reject";
+    const bool native_failure = scenario == "retarget-fail" || scenario == "frame-reject" ||
+        scenario == "early-abort" || scenario == "stack-budget" || scenario == "prebarrier-reject";
+    Check("park outcome agrees with the requested fault", parked == expect_park);
+    if (expect_park) {
+        Check("an unresolved operation retains the actual claim", NativeLaunchFreezeHeld());
+        Check("park cannot fabricate API join or cleanup", api_returns == 0 && aborts == 0);
+        Check("park does not publish Joined", cpus[0].NativeLaunch.phase != Phase::Joined);
+    } else {
+        Check("normal completion releases the hold", !NativeLaunchFreezeHeld());
+        Check("the stack guard is revoked", g_HvNativeLaunchStackGuard.epoch == 0);
+        if (native_failure) {
+            Check("native cleanup executes exactly once", aborts == 1 && IsNativeProcessorReleased(cpus[0]));
+            Check("native failure stays distinct from guest success", cpus[0].NativeLaunch.result == knhv::NativeLaunchResult::NativeFailure);
+            Check("only an actual broadcast return produces Joined",
+                scenario == "prebarrier-reject" ? cpus[0].NativeLaunch.phase == Phase::Cancelled && api_calls == 0 :
+                cpus[0].NativeLaunch.phase == Phase::Joined && api_returns == 1);
+        } else {
+            Check("guest success never calls Abort", aborts == 0);
+            Check("actual receipt and API return produce guest Joined", observations == 1 && api_returns == 1 &&
+                callback_returned_before_join && cpus[0].NativeLaunch.phase == Phase::Joined &&
+                cpus[0].NativeLaunch.result == knhv::NativeLaunchResult::Guest);
+            Check("the successful CPU is guest active", cpus[0].LaunchStage == LaunchStageGuestActive);
+            if (scenario.rfind("nmi-", 0) == 0) Check("the NMI injection really ran",
+                nmis == (scenario == "nmi-high-before-receipt" ? 2 : 1));
+        }
+    }
+    std::cout << scenario << ": " << checks - failures << " passed, " << failures << " failed\n";
+    return failures == 0 ? 0 : 1;
+}
