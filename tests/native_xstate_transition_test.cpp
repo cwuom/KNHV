@@ -263,6 +263,21 @@ void CheckXfd(TestState& state) {
     Expect(state, "an unselected guest AMX component still blocks a shrink when it is fixed and XFD eligible",
            caps, request, XsetbvAction::PreservationUnavailable);
 }
+
+void CheckPkePreservation(TestState& state) {
+    constexpr u64 pke = 1ULL << 22;
+    for (const bool supported : {false, true}) {
+        for (const u64 preserved : {7ULL, 0x207ULL}) {
+            for (const bool enabled : {false, true}) {
+                const auto expected = !enabled ? PkeWriteAction::Apply : !supported ?
+                    PkeWriteAction::InjectGeneralProtection : preserved == 7 ?
+                    PkeWriteAction::PreservationUnavailable : PkeWriteAction::Apply;
+                Check(state, "PKE writes distinguish physical support from private PKRU preservation",
+                    EvaluateGuestPkeWrite(supported, preserved, enabled ? pke : 0) == expected);
+            }
+        }
+    }
+}
 }  // namespace
 
 void RunNativeXstateTransitionContract(TestState& state) {
@@ -273,5 +288,6 @@ void RunNativeXstateTransitionContract(TestState& state) {
     CheckFixedLayout(state);
     CheckInvalidState(state);
     CheckXfd(state);
+    CheckPkePreservation(state);
 }
 }  // namespace knhv_tests

@@ -21,6 +21,7 @@
 #include "knhv_native_nmi_kick.h"
 #include "knhv_native_nmi_injection.h"
 #include "knhv_native_nmi_guard.h"
+#include "knhv_xstate_preservation.h"
 
 #ifndef KNHV_BUILD_ID
 #define KNHV_BUILD_ID 0
@@ -140,6 +141,7 @@ extern volatile u8 g_CetVmcsEnabled;
 extern volatile u8 g_XsavesEnabled;
 extern volatile u8 g_XstateMode;
 extern volatile u64 g_XsavesMask;
+extern volatile u64 g_XsaveXcr0Mask;
 extern volatile LONG g_HvVerboseLogging;
 extern volatile u64 g_HvVmxOffFailureFlagsAsm;
 }
@@ -483,6 +485,9 @@ extern u64 g_HostXssMask;
 extern u64 g_HostXcr0Mask;
 extern u64 g_DebugctlMask;
 extern u32 g_XsaveStateSize;
+extern knhv::XstateCapabilities g_XstatePreservationCapabilities;
+extern knhv::XstatePreservationPlan g_XstatePreservationPlan;
+void ResetXstatePreservationContract();
 extern u32 g_VmxCapabilityProfile;
 extern volatile LONG g_VmxGuestOptionalProfile;
 extern volatile LONG g_VmxGuestOptionalProfileCandidate;
@@ -649,8 +654,6 @@ const char* IntelCpuBranchName(IntelCpuBranch branch);
 bool IsIntelCpuBranchCompatible(const IntelCpuIdentity& identity, u32 profile);
 bool ReadNativeXstateCpuid(void*, knhv::u32 leaf, knhv::u32 subleaf,
                           knhv::CpuidResult& result);
-bool ComputeXsaveAreaSize(u64 xcr0_mask, u64 xss_mask,
-                          u64* enumerated_xss, u32* area_size);
 bool VmxControlAllows(u32 msr, u32 mask);
 bool EnsureFeatureControlForVmx();
 bool IsIntelPtMsr(u32 msr);

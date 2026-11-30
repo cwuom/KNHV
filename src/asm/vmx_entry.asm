@@ -324,8 +324,8 @@ vmxDebugStateReady:
     mov ecx, MSR_IA32_DEBUGCTL
     wrmsr
 
-    ; preserve the fixed image before returning to the root selectors
-    NATIVE_SAVE_XSTATE rsp, byte ptr [g_XstateMode], byte ptr [g_XsavesEnabled], qword ptr [g_XsavesMask], xgetbv, xsetbv, rdmsr, wrmsr, xsaves64, xsave64, fxsave64
+    ; preserve the private image before returning to the root selectors
+    NATIVE_SAVE_XSTATE rsp, byte ptr [g_XstateMode], byte ptr [g_XsavesEnabled], qword ptr [g_XsaveXcr0Mask], qword ptr [g_XsavesMask], xgetbv, xsetbv, rdmsr, wrmsr, xsaves64, xsave64, fxsave64
     NATIVE_RESTORE_HOST_XSTATE_SELECTORS rsp, byte ptr [g_XstateMode], byte ptr [g_XsavesEnabled], xsetbv, wrmsr
 
     ; Windows x64 ABI requires DF=0 on entry to C/C++ code.  A guest can
@@ -401,7 +401,7 @@ vmxGuestStateCommit:
     jne vmxStateRestored
     cmp qword ptr [rsp + CTX_ABORT_VM], 0
     jne vmxStateRestored
-    NATIVE_RESTORE_XSTATE rsp, byte ptr [g_XstateMode], byte ptr [g_XsavesEnabled], qword ptr [g_XsavesMask], xsetbv, wrmsr, xrstors64, xrstor64, fxrstor64
+    NATIVE_RESTORE_XSTATE rsp, byte ptr [g_XstateMode], byte ptr [g_XsavesEnabled], qword ptr [g_XsaveXcr0Mask], qword ptr [g_XsavesMask], xsetbv, wrmsr, xrstors64, xrstor64, fxrstor64
 
 vmxStateRestored:
 
@@ -931,7 +931,7 @@ restoreFrameReady:
     wrmsr
 
     ; consume the same fixed image before installing the native guest selectors
-    NATIVE_RESTORE_XSTATE r10, byte ptr [g_XstateMode], byte ptr [g_XsavesEnabled], qword ptr [g_XsavesMask], xsetbv, wrmsr, xrstors64, xrstor64, fxrstor64
+    NATIVE_RESTORE_XSTATE r10, byte ptr [g_XstateMode], byte ptr [g_XsavesEnabled], qword ptr [g_XsaveXcr0Mask], qword ptr [g_XsavesMask], xsetbv, wrmsr, xrstors64, xrstor64, fxrstor64
     ; restore the VMCS-managed CET MSRs before native handoff
     ; live SSP still needs a separate architectural restoration path
     NATIVE_RESTORE_CET_MSRS r10, byte ptr [g_CetVmcsEnabled], wrmsr

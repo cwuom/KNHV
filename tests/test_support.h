@@ -119,6 +119,7 @@ void RunNativeRestoreContract(TestState& state);
 void RunNativeXstateLayoutContract(TestState& state);
 void RunNativeXstateCpuidContract(TestState& state);
 void RunNativeXstateTransitionContract(TestState& state);
+void RunNativeXstatePreservationContract(TestState& state);
 void RunNativeXstateTransferContract(TestState& state);
 void RunLaunchRejectionContract(const fs::path& root, TestState& state);
 void RunProviderV2Contract(TestState& state);

@@ -10,6 +10,7 @@ MODEL_XSS equ 20h
 MODEL_ERRORS equ 28h
 MODEL_EVENT_COUNT equ 30h
 MODEL_NATIVE equ 38h
+MODEL_FIXED_USER equ 40h
 MODEL_LIVE equ 80h
 MODEL_ROOT_XCR0 equ 280h
 MODEL_ROOT_XSS equ 288h
@@ -45,7 +46,7 @@ XSTATE_JOIN_HALVES macro
     or r11, rsi
 endm
 
-XSTATE_TEST_GET_XCR macro
+XS_GET_XCR macro
     local validIndex
     test ecx, ecx
     jz validIndex
@@ -58,7 +59,7 @@ validIndex:
     mov edx, r11d
 endm
 
-XSTATE_TEST_SET_XCR macro
+XS_SET_XCR macro
     local validIndex
     test ecx, ecx
     jz validIndex
@@ -69,7 +70,7 @@ validIndex:
     mov [rbx + MODEL_XCR0], r11
 endm
 
-XSTATE_TEST_READ_MSR macro
+XS_READ_MSR macro
     local validIndex
     cmp ecx, MSR_IA32_XSS
     je validIndex
@@ -82,7 +83,7 @@ validIndex:
     mov edx, r11d
 endm
 
-XSTATE_TEST_WRITE_MSR macro
+XS_WRITE_MSR macro
     local validIndex
     cmp ecx, MSR_IA32_XSS
     je validIndex
@@ -94,7 +95,7 @@ validIndex:
 endm
 
 ; each modeled component has an independent nonzero or initial value
-XSTATE_TEST_SAVE macro address, kind
+XS_SAVE macro address, kind
     local component, next, done
     lea r12, address
     if kind eq 7
@@ -132,7 +133,7 @@ next:
 done:
 endm
 
-XSTATE_TEST_RESTORE macro address, kind
+XS_RESTORE macro address, kind
     local component, next, initialize, writeValue
     lea r12, address
     if kind eq 10
@@ -161,23 +162,23 @@ next:
     jb component
 endm
 
-XSTATE_TEST_SAVE_S macro address
-    XSTATE_TEST_SAVE address, 5
+XS_SAVE_S macro address
+    XS_SAVE address, 5
 endm
-XSTATE_TEST_SAVE_U macro address
-    XSTATE_TEST_SAVE address, 6
+XS_SAVE_U macro address
+    XS_SAVE address, 6
 endm
-XSTATE_TEST_SAVE_FX macro address
-    XSTATE_TEST_SAVE address, 7
+XS_SAVE_FX macro address
+    XS_SAVE address, 7
 endm
-XSTATE_TEST_RESTORE_S macro address
-    XSTATE_TEST_RESTORE address, 8
+XS_RESTORE_S macro address
+    XS_RESTORE address, 8
 endm
-XSTATE_TEST_RESTORE_U macro address
-    XSTATE_TEST_RESTORE address, 9
+XS_RESTORE_U macro address
+    XS_RESTORE address, 9
 endm
-XSTATE_TEST_RESTORE_FX macro address
-    XSTATE_TEST_RESTORE address, 10
+XS_RESTORE_FX macro address
+    XS_RESTORE address, 10
 endm
 
 .code
@@ -205,8 +206,8 @@ HvTestNativeXstateTransfer proc frame
     ; no calls occur while rsp names the caller-owned guest frame
     mov r13, rsp
     mov rsp, rbp
-    NATIVE_SAVE_XSTATE rsp, byte ptr [rbx + MODEL_MODE], byte ptr [rbx + MODEL_XSAVES], qword ptr [rbx + MODEL_FIXED_XSS], XSTATE_TEST_GET_XCR, XSTATE_TEST_SET_XCR, XSTATE_TEST_READ_MSR, XSTATE_TEST_WRITE_MSR, XSTATE_TEST_SAVE_S, XSTATE_TEST_SAVE_U, XSTATE_TEST_SAVE_FX
-    NATIVE_RESTORE_HOST_XSTATE_SELECTORS rsp, byte ptr [rbx + MODEL_MODE], byte ptr [rbx + MODEL_XSAVES], XSTATE_TEST_SET_XCR, XSTATE_TEST_WRITE_MSR
+    NATIVE_SAVE_XSTATE rsp, byte ptr [rbx + MODEL_MODE], byte ptr [rbx + MODEL_XSAVES], qword ptr [rbx + MODEL_FIXED_USER], qword ptr [rbx + MODEL_FIXED_XSS], XS_GET_XCR, XS_SET_XCR, XS_READ_MSR, XS_WRITE_MSR, XS_SAVE_S, XS_SAVE_U, XS_SAVE_FX
+    NATIVE_RESTORE_HOST_XSTATE_SELECTORS rsp, byte ptr [rbx + MODEL_MODE], byte ptr [rbx + MODEL_XSAVES], XS_SET_XCR, XS_WRITE_MSR
     mov rsp, r13
     mov rax, [rbx + MODEL_XCR0]
     mov [rbx + MODEL_ROOT_XCR0], rax
@@ -226,11 +227,11 @@ clobber:
     cmp qword ptr [rbx + MODEL_NATIVE], 0
     jne nativeRestore
     mov rsp, rbp
-    NATIVE_RESTORE_XSTATE rsp, byte ptr [rbx + MODEL_MODE], byte ptr [rbx + MODEL_XSAVES], qword ptr [rbx + MODEL_FIXED_XSS], XSTATE_TEST_SET_XCR, XSTATE_TEST_WRITE_MSR, XSTATE_TEST_RESTORE_S, XSTATE_TEST_RESTORE_U, XSTATE_TEST_RESTORE_FX
+    NATIVE_RESTORE_XSTATE rsp, byte ptr [rbx + MODEL_MODE], byte ptr [rbx + MODEL_XSAVES], qword ptr [rbx + MODEL_FIXED_USER], qword ptr [rbx + MODEL_FIXED_XSS], XS_SET_XCR, XS_WRITE_MSR, XS_RESTORE_S, XS_RESTORE_U, XS_RESTORE_FX
     mov rsp, r13
     jmp restored
 nativeRestore:
-    NATIVE_RESTORE_XSTATE r10, byte ptr [rbx + MODEL_MODE], byte ptr [rbx + MODEL_XSAVES], qword ptr [rbx + MODEL_FIXED_XSS], XSTATE_TEST_SET_XCR, XSTATE_TEST_WRITE_MSR, XSTATE_TEST_RESTORE_S, XSTATE_TEST_RESTORE_U, XSTATE_TEST_RESTORE_FX
+    NATIVE_RESTORE_XSTATE r10, byte ptr [rbx + MODEL_MODE], byte ptr [rbx + MODEL_XSAVES], qword ptr [rbx + MODEL_FIXED_USER], qword ptr [rbx + MODEL_FIXED_XSS], XS_SET_XCR, XS_WRITE_MSR, XS_RESTORE_S, XS_RESTORE_U, XS_RESTORE_FX
 restored:
     mov [rbx + MODEL_R8], r8
     mov [rbx + MODEL_R9], r9

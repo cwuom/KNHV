@@ -667,10 +667,19 @@ bool HandleCrAccess(GuestContext* c) {
                 InjectGuestException(c, 13, true, 0);
                 return false;
             }
-            if ((value & CR4_PKE) != 0 &&
-                (!currentVcpu || (currentVcpu->HostXcr0 & XCR0_PKRU) == 0)) {
-                InjectGuestException(c, 13, true, 0);
-                return 0;
+            auto pkeAction = knhv::PkeWriteAction::Apply;
+            if ((value & CR4_PKE) != 0) {
+                int features[4] = {};
+                __cpuid(features, 0);
+                const bool leaf7 = static_cast<u32>(features[0]) >= 7;
+                if (leaf7) __cpuidex(features, 7, 0);
+                pkeAction = knhv::EvaluateGuestPkeWrite(
+                    leaf7 && (static_cast<u32>(features[2]) & (1U << 3)) != 0,
+                    g_XsaveXcr0Mask, value);
+                if (pkeAction == knhv::PkeWriteAction::InjectGeneralProtection) {
+                    InjectGuestException(c, 13, true, 0);
+                    return false;
+                }
             }
             const u64 requestedCr4 = value | CR4_VMXE;
             if (!IsFixedCrValueValid(requestedCr4, MSR_IA32_VMX_CR4_FIXED0,
@@ -687,6 +696,11 @@ bool HandleCrAccess(GuestContext* c) {
             }
             if (!IsValidArchitecturalCr3(currentCr3, requestedCr4)) {
                 InjectGuestException(c, 13, true, 0);
+                return false;
+            }
+            if (pkeAction != knhv::PkeWriteAction::Apply) {
+                c->AbortVm = 0;
+                c->HaltVm = 1;
                 return false;
             }
             const u64 actualCr4 = requestedCr4;
@@ -774,7 +788,7 @@ bool HandleXsetbv(GuestContext* c, VcpuContext* vcpu) {
     WriteHvTrace(vcpu, CurrentProcessorIndex(), HvTraceEventXsetbv,
                  c->GuestXcr0, requested, vcpu->HostXcr0, c->GuestCr4);
     const knhv::XsetbvRequest request{c->GuestCr4, static_cast<u32>(c->GuestCs & 3U),
-        static_cast<u32>(c->Rcx), requested, vcpu->HostXcr0, g_XsavesMask,
+        static_cast<u32>(c->Rcx), requested, g_XsaveXcr0Mask, g_XsavesMask,
         VMEXIT_XSAVE_MAX, g_XsavesEnabled != 0};
     const auto action = g_XstateMode == XstateSaveFxsave ?
         knhv::XsetbvAction::InjectUndefinedInstruction :
@@ -789,7 +803,7 @@ bool HandleXsetbv(GuestContext* c, VcpuContext* vcpu) {
     }
     if (action != knhv::XsetbvAction::Apply) {
         WriteHvTrace(vcpu, CurrentProcessorIndex(), HvTraceEventXsetbv,
-            c->GuestXcr0, requested, vcpu->HostXcr0, static_cast<u32>(action));
+            c->GuestXcr0, requested, g_XsaveXcr0Mask, static_cast<u32>(action));
         c->AbortVm = 0;
         c->HaltVm = 1;
         return false;

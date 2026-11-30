@@ -1,6 +1,6 @@
 ; save clobbers rax, rcx, rdx, r8, r9, r14, r15 and flags
 ; instruction substitutions preserve the frame and all other live registers
-NATIVE_SAVE_XSTATE macro frame, mode, xsaves, fixed_xss, get_xcr, set_xcr, read_msr, write_msr, save_s, save_u, save_fx
+NATIVE_SAVE_XSTATE macro frame, mode, xsaves, fixed_user, fixed_xss, get_xcr, set_xcr, read_msr, write_msr, save_s, save_u, save_fx
     local saveStandard, saveLegacy, saved
     cmp mode, XSTATE_SAVE_FXSAVE
     je saveLegacy
@@ -12,7 +12,7 @@ NATIVE_SAVE_XSTATE macro frame, mode, xsaves, fixed_xss, get_xcr, set_xcr, read_
     shl rdx, 20h
     or r8, rdx
     mov [frame + CTX_GUEST_XCR0], r8
-    mov rax, [frame + HOST_XCR0_FRAME_SLOT]
+    mov rax, fixed_user
     mov rdx, rax
     shr rdx, 20h
     mov ecx, 0
@@ -35,7 +35,7 @@ NATIVE_SAVE_XSTATE macro frame, mode, xsaves, fixed_xss, get_xcr, set_xcr, read_
     mov edx, r14d
     mov ecx, MSR_IA32_XSS
     write_msr
-    mov rax, [frame + HOST_XCR0_FRAME_SLOT]
+    mov rax, fixed_user
     or rax, r15
     mov rdx, rax
     shr rdx, 20h
@@ -43,7 +43,7 @@ NATIVE_SAVE_XSTATE macro frame, mode, xsaves, fixed_xss, get_xcr, set_xcr, read_
     jmp saved
 saveStandard:
     mov qword ptr [frame + CTX_GUEST_XSS], 0
-    mov rax, [frame + HOST_XCR0_FRAME_SLOT]
+    mov rax, fixed_user
     mov rdx, rax
     shr rdx, 20h
     save_u [frame]
@@ -78,11 +78,11 @@ endm
 
 ; normal and native tails consume the same fixed image before installing G
 ; clobbers rax, rcx, rdx, r14, r15 and flags, preserving r8, r9 and r10
-NATIVE_RESTORE_XSTATE macro frame, mode, xsaves, fixed_xss, set_xcr, write_msr, restore_s, restore_u, restore_fx
+NATIVE_RESTORE_XSTATE macro frame, mode, xsaves, fixed_user, fixed_xss, set_xcr, write_msr, restore_s, restore_u, restore_fx
     local restoreStandard, restoreLegacy, restored
     cmp mode, XSTATE_SAVE_FXSAVE
     je restoreLegacy
-    mov rax, [frame + HOST_XCR0_FRAME_SLOT]
+    mov rax, fixed_user
     mov rdx, rax
     shr rdx, 20h
     mov ecx, 0
@@ -96,7 +96,7 @@ NATIVE_RESTORE_XSTATE macro frame, mode, xsaves, fixed_xss, set_xcr, write_msr, 
     mov edx, r14d
     mov ecx, MSR_IA32_XSS
     write_msr
-    mov rax, [frame + HOST_XCR0_FRAME_SLOT]
+    mov rax, fixed_user
     or rax, r15
     mov rdx, rax
     shr rdx, 20h
@@ -113,7 +113,7 @@ NATIVE_RESTORE_XSTATE macro frame, mode, xsaves, fixed_xss, set_xcr, write_msr, 
     set_xcr
     jmp restored
 restoreStandard:
-    mov rax, [frame + HOST_XCR0_FRAME_SLOT]
+    mov rax, fixed_user
     mov rdx, rax
     shr rdx, 20h
     restore_u [frame]

@@ -523,7 +523,7 @@ bool IsValidGuestState(const GuestContext* c) {
         return false;
     }
     if (g_XstateMode != XstateSaveFxsave &&
-        ((c->GuestXcr0 & ~g_HostXcr0Mask) != 0 ||
+        ((c->GuestXcr0 & ~g_XsaveXcr0Mask) != 0 ||
          (g_XsavesEnabled && (c->GuestXss & ~g_XsavesMask) != 0) ||
          (!g_XsavesEnabled && c->GuestXss != 0))) {
         return false;

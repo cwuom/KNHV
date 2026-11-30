@@ -191,23 +191,6 @@ bool ReadNativeXstateCpuid(void*, knhv::u32 leaf, knhv::u32 subleaf,
     return true;
 }
 
-// physical CPUID sizes depend on live selectors, not the private save mask
-bool ComputeXsaveAreaSize(u64 xcr0Mask, u64 xssMask,
-                                 u64* enumeratedXss, u32* areaSize) {
-    if (!enumeratedXss || !areaSize) return false;
-    *enumeratedXss = 0;
-    *areaSize = 0;
-    knhv::XstateCapabilities caps{};
-    knhv::XstateLayout layout{};
-    if (knhv::CaptureXstateCapabilities(ReadNativeXstateCpuid, nullptr, caps) !=
-            knhv::XstateStatus::Success ||
-        knhv::ComputeXstateLayout(caps, xcr0Mask, xssMask, layout) !=
-            knhv::XstateStatus::Success) return false;
-    *enumeratedXss = caps.supervisor_supported;
-    *areaSize = layout.compacted_bytes;
-    return true;
-}
-
 bool VmxControlAllows(u32 msr, u32 mask) {
     ULARGE_INTEGER value{};
     __try {
@@ -258,6 +241,15 @@ bool IsCETVmcsEnabled() {
 
 bool IsXsavesEnabled() {
     return g_XsavesEnabled;
+}
+
+void ResetXstatePreservationContract() {
+    if (g_VcpuData != nullptr) return;
+    g_VmxFeatureContractValid = false;
+    g_XsaveXcr0Mask = 0;
+    g_XstatePreservationCapabilities = {};
+    g_XstatePreservationPlan = {};
+    g_XsaveStateSize = 0;
 }
 
 u32 GetXsaveStateSize() {
@@ -333,6 +325,7 @@ bool InitializeVmxFeatureContract() {
     // previous run's result after unload could pair a new guest with stale
     // host state if Windows changed CET or tracing configuration meanwhile.
     if (g_VcpuData == nullptr) {
+        ResetXstatePreservationContract();
         g_VmxFeatureContractInitialized = false;
         g_VmxFeatureContractValid = false;
         g_CetVmcsEnabled = 0;
@@ -354,6 +347,7 @@ bool InitializeVmxFeatureContract() {
         return g_VmxFeatureContractValid;
     }
     g_VmxFeatureContractInitialized = true;
+    ResetXstatePreservationContract();
     g_VmxFeatureContractValid = false;
     g_CetVmcsEnabled = 0;
     g_XsavesEnabled = 0;
@@ -406,7 +400,13 @@ bool InitializeVmxFeatureContract() {
         g_GuestXssWriteMask = 0;
         g_HostXssMask = 0;
         g_HostXcr0Mask = 0;
-        g_XsaveStateSize = FXSAVE_AREA_SIZE;
+        const knhv::XstatePreservationRequest request{knhv::XstatePreservationFormat::Fxsave,
+            0, 0, 0, 0, static_cast<u32>(VMEXIT_XSAVE_MAX), false, false};
+        knhv::XstatePreservationPlan legacy{};
+        if (knhv::BuildXstatePreservationPlan({}, request, legacy) !=
+            knhv::XstatePreservationStatus::Success) return false;
+        g_XstatePreservationPlan = legacy;
+        g_XsaveStateSize = legacy.image_bytes;
         g_VmxCapabilityProfile = BuildVmxCapabilityProfile(vmxBasic, false, false);
         g_VmxFeatureContractValid = true;
         return true;
@@ -424,15 +424,12 @@ bool InitializeVmxFeatureContract() {
     __cpuidex(regs, 0xD, 0);
     const u64 supportedXcr0 = static_cast<u32>(regs[0]) |
                               (static_cast<u64>(static_cast<u32>(regs[3])) << 32);
+    const u32 nativeStandardSize = static_cast<u32>(regs[1]);
     if ((supportedXcr0 & 0x3ULL) != 0x3ULL ||
         (hostXcr0 & ~supportedXcr0) != 0 ||
-        (hostXcr0 & 0x3ULL) != 0x3ULL) {
+        !knhv::xstate_transition_detail::ValidDependencies(hostXcr0)) {
         return false;
     }
-    if ((currentCr4 & CR4_PKE) != 0 && (hostXcr0 & XCR0_PKRU) == 0) {
-        return false;
-    }
-
     __cpuidex(regs, 0xD, 1);
     // Intel defines EAX[3] as the paired XSAVES/XRSTORS capability. EAX[4]
     // is XFD and must not be interpreted as an XRSTORS capability bit.
@@ -440,12 +437,8 @@ bool InitializeVmxFeatureContract() {
     const bool xrstorsInstruction = xsavesInstruction;
     const bool xfdInstruction = (regs[0] & CPUID_D1_XFD) != 0;
     const u32 xsavesSize = static_cast<u32>(regs[1]);
-    // XCOMP_BV bit 63 is reserved. Keep it out even if broken firmware reports
-    // it in the XSS enumeration, because XRSTORS treats it as the compacted
-    // format marker rather than a state-component selector.
     const u64 enumeratedXss = (static_cast<u32>(regs[2]) |
-                              (static_cast<u64>(static_cast<u32>(regs[3])) << 32)) &
-                             ~(1ULL << 63);
+                              (static_cast<u64>(static_cast<u32>(regs[3])) << 32));
     g_EnumeratedXssMask = enumeratedXss;
 
     u64 hostXss = 0;
@@ -496,22 +489,6 @@ bool InitializeVmxFeatureContract() {
     if (xsavesInstruction && xssRead && secondaryControlsUsable &&
         VmxControlAllows(MSR_IA32_VMX_PROCBASED_CTLS2,
                           SECONDARY_ENABLE_XSAVES)) {
-        // late launch begins with the live Windows selector, so the fixed frame
-        // must preserve every selected component rather than the guest policy
-        const u64 fixedXssMask = hostXss;
-        if ((fixedXssMask & ~enumeratedXss) != 0 ||
-            (fixedXssMask & ~IA32_XSS_PRESERVABLE_MASK) != 0) {
-            return false;
-        }
-
-        u64 computedXssCapabilities = 0;
-        if (!ComputeXsaveAreaSize(hostXcr0, fixedXssMask,
-                                   &computedXssCapabilities,
-                                   &g_XsaveStateSize) ||
-            (fixedXssMask & ~computedXssCapabilities) != 0 ||
-            g_XsaveStateSize != xsavesSize) {
-            return false;
-        }
         g_XsavesEnabled = 1;
     } else if (hostXss != 0) {
         // Ordinary XSAVE cannot preserve IA32_XSS-selected components.
@@ -519,8 +496,6 @@ bool InitializeVmxFeatureContract() {
     }
 
     if (!g_XsavesEnabled) {
-        __cpuidex(regs, 0xD, 0);
-        g_XsaveStateSize = static_cast<u32>(regs[1]);
         g_XstateMode = XstateSaveXsave;
         g_SupportedXssMask = 0;
     } else {
@@ -540,17 +515,40 @@ bool InitializeVmxFeatureContract() {
             : 0;
     g_GuestXssWriteMask = g_SupportedXssMask;
 
-    if (g_XsaveStateSize == 0 || g_XsaveStateSize > VMEXIT_XSAVE_MAX) {
+    knhv::XstateCapabilities physical{};
+    const auto captured = knhv::CaptureXstateCapabilities(ReadNativeXstateCpuid, nullptr, physical);
+    if (captured != knhv::XstateStatus::Success || physical.user_supported != supportedXcr0 ||
+        physical.supervisor_supported != enumeratedXss) {
+        KNHV_PASSIVE_PRINT("[KNHV] private XSTATE capture rejected: status=%u user=0x%llX xss=0x%llX\n",
+            static_cast<u32>(captured), physical.user_supported, physical.supervisor_supported);
+        return false;
+    }
+    int pku[4]{};
+    __cpuidex(pku, 7, 0);
+    const knhv::XstatePreservationRequest preservation{
+        g_XsavesEnabled ? knhv::XstatePreservationFormat::Xsaves : knhv::XstatePreservationFormat::Xsave,
+        hostXcr0, hostXss, nativeStandardSize, xsavesSize, static_cast<u32>(VMEXIT_XSAVE_MAX),
+        (currentCr4 & CR4_PKE) != 0, (static_cast<u32>(pku[2]) & (1U << 3)) != 0};
+    knhv::XstatePreservationPlan privatePlan{};
+    const auto planned = knhv::BuildXstatePreservationPlan(physical, preservation, privatePlan);
+    if (planned != knhv::XstatePreservationStatus::Success) {
+        knhv::XstateLayout required{};
+        const auto sizeStatus = knhv::ComputeXstateLayout(physical, physical.user_supported, g_XsavesMask, required);
+        KNHV_PASSIVE_PRINT("[KNHV] private XSTATE rejected: reason=%s H=0x%llX P=0x%llX "
+            "Pss=0x%llX native=%u/%u private=%u/%u capacity=%u size_status=%u pku=%u pke=%u\n",
+            knhv::XstatePreservationStatusName(planned), hostXcr0, physical.user_supported, g_XsavesMask,
+            nativeStandardSize, xsavesSize, required.standard_bytes, required.compacted_bytes,
+            preservation.capacity, static_cast<u32>(sizeStatus), preservation.pku_supported ? 1U : 0U,
+            preservation.host_pke ? 1U : 0U);
         return false;
     }
 
-    KNHV_PASSIVE_PRINT("[KNHV] XSTATE preservation: XSAVES=%u HOST_XSS=0x%llX "
-             "PRESERVE_XSS=0x%llX GUEST_INITIAL_XSS=0x%llX "
-             "GUEST_WRITE_XSS=0x%llX frame=%lu D1.EBX=%lu\n",
-             g_XsavesEnabled ? 1U : 0U,
-             g_HostXssMask, g_XsavesMask, g_HostXssMask,
-             g_GuestXssWriteMask, static_cast<ULONG>(g_XsaveStateSize),
-             static_cast<ULONG>(xsavesSize));
+    KNHV_PASSIVE_PRINT("[KNHV] XSTATE preservation: XSAVES=%u H=0x%llX P=0x%llX "
+        "HOST_XSS=0x%llX PRESERVE_XSS=0x%llX GUEST_WRITE_XSS=0x%llX "
+        "native=%u/%u private=%u/%u image=%u\n", g_XsavesEnabled ? 1U : 0U,
+        hostXcr0, privatePlan.user, hostXss, privatePlan.supervisor, g_GuestXssWriteMask,
+        privatePlan.native_layout.standard_bytes, privatePlan.native_layout.compacted_bytes,
+        privatePlan.private_layout.standard_bytes, privatePlan.private_layout.compacted_bytes, privatePlan.image_bytes);
 
     // CR4.CET is set on current Windows 11 builds even when supervisor CET
     // is inactive. In that state VMX still requires the paired CET entry/exit
@@ -576,6 +574,11 @@ bool InitializeVmxFeatureContract() {
              g_VmxCapabilityProfile, g_CetVmcsEnabled ? 1U : 0U,
              g_XsavesEnabled ? 1U : 0U);
 
+    g_XstatePreservationCapabilities = physical;
+    g_XstatePreservationPlan = privatePlan;
+    g_XsaveStateSize = privatePlan.image_bytes;
+    MemoryBarrier();
+    g_XsaveXcr0Mask = privatePlan.user;
     g_VmxFeatureContractValid = true;
     return true;
 }

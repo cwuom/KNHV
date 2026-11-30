@@ -255,9 +255,9 @@ void RunLaunchRejectionContract(const fs::path& root, TestState& state) {
     Check(state, "both XSAVE layouts enter their own diagnostic stage",
           ContainsInOrder(launch, {"InterlockedExchange(&vcpu->LaunchCheckStage, LaunchCheckXsaveLayout);",
               "CaptureXstateCapabilities(", "vcpu->XstateCapabilities)",
-              "ComputeXstateLayout(vcpu->XstateCapabilities,", "VcpuFailed", "return 0;",
-              "if (g_XsavesEnabled) {", "ComputeXstateLayout(vcpu->XstateCapabilities,"}) &&
-          ContainsInOrder(launch, {"CheckLaunchXsaveSize(localXsaveAreaSize,",
+              "VcpuFailed", "return 0;", "XstatePreservationFormat::Xsaves",
+              "XstatePreservationFormat::Xsave", "ValidateXstatePreservationCpu("}) &&
+          ContainsInOrder(launch, {"privateStatus != knhv::XstatePreservationStatus::Success",
               "VcpuFailed", "return 0;", "LaunchCheckVmxProfile"}));
     CheckWaitpkgDiagnostics(state);
     CheckUserCetDiagnostics(state);

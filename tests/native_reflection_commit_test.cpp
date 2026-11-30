@@ -4,6 +4,7 @@
 #include "knhv_native_reflection_context.h"
 #include "knhv_native_perf_control.h"
 
+#include <array>
 #include <map>
 #include <vector>
 
@@ -159,7 +160,7 @@ void CheckTransaction(TestState& state) {
 
 struct TestContext {
     u64 gprs[15]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
-    u64 fxarea[8]{0xAA, 0xBB};
+    std::array<u64, 512> fxarea{0xAA, 0xBB};
     u64 GuestKernelGsBase = 0x1234, GuestXcr0 = 7, GuestXss = 0x100;
     u64 GuestRip = 0, GuestRsp = 0, Rflags = 0, GuestCs = 0, GuestSs = 0;
     u64 GuestCr0 = 0, GuestCr3 = 0, GuestCr4 = 0, GuestFsBase = 0, GuestGsBase = 0;
@@ -182,10 +183,24 @@ void CheckContext(TestState& state) {
         context.gprs[0] == 1 && context.gprs[12] == 13 && context.gprs[14] == 15 &&
         context.fxarea[0] == 0xAA && context.fxarea[1] == 0xBB && context.GuestKernelGsBase == 0x1234 &&
         context.GuestXcr0 == 7 && context.GuestXss == 0x100);
+    for (const u64 selector : {1ULL, 3ULL, 7ULL, 0x207ULL}) {
+        context.GuestXcr0 = selector;
+        context.fxarea.fill(0xA5A5000000000000ULL | selector);
+        const auto live_image = context.fxarea;
+        auto stale_l1 = context;
+        stale_l1.GuestXcr0 = 7;
+        stale_l1.fxarea.fill(0xDEAD000000000009ULL);
+        Check(state, "nested reflection retains the full current XSTATE image and selector independently of a stale L1 snapshot",
+            ApplyNativeReflectionContext(image, context) && context.GuestXcr0 == selector &&
+                context.fxarea == live_image && context.fxarea != stale_l1.fxarea);
+    }
     image.count = 0;
     const u64 previous = context.GuestRip;
+    const auto previous_image = context.fxarea;
+    const auto previous_selector = context.GuestXcr0;
     Check(state, "native missing context fields cannot partially overwrite the captured continuation",
-        !ApplyNativeReflectionContext(image, context) && context.GuestRip == previous);
+        !ApplyNativeReflectionContext(image, context) && context.GuestRip == previous &&
+            context.fxarea == previous_image && context.GuestXcr0 == previous_selector);
 }
 
 struct PerfOps {

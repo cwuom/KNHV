@@ -576,9 +576,8 @@ struct VcpuContext {
     // inspect it without taking a lock at IPI_LEVEL.
     volatile long State;
 
-    // XCR0 is not part of VMCS guest/host state. The guest mask may be a
-    // validated subset of the host mask; the assembly path switches to the
-    // host mask while C++ runs and restores this value before VMRESUME.
+    // root C++ keeps its original selector while the private image covers
+    // guest changes independently of the initial host selection
     u64   HostXcr0;
 
     // Diagnostic counters are kept per logical processor so the VM-exit path

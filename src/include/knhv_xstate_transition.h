@@ -8,6 +8,16 @@ enum class XsetbvAction : u32 {
     Apply, InjectUndefinedInstruction, InjectGeneralProtection, PreservationUnavailable, InvalidState
 };
 
+enum class PkeWriteAction : u32 { Apply, InjectGeneralProtection, PreservationUnavailable };
+
+inline PkeWriteAction EvaluateGuestPkeWrite(bool physical_pku, u64 preservation_user,
+                                           u64 requested_cr4) {
+    if ((requested_cr4 & (1ULL << 22)) == 0) return PkeWriteAction::Apply;
+    if (!physical_pku) return PkeWriteAction::InjectGeneralProtection;
+    if ((preservation_user & (1ULL << 9)) == 0) return PkeWriteAction::PreservationUnavailable;
+    return PkeWriteAction::Apply;
+}
+
 struct XsetbvRequest {
     u64 guest_cr4 = 0;
     u32 cpl = 0;

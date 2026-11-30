@@ -397,9 +397,8 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             }
         }
         if ((localUsesXsave && ((localXcr0 & ~localSupportedXcr0) != 0 ||
-                                 (localXcr0 & 0x3ULL) != 0x3ULL ||
-                                 localXcr0 != g_HostXcr0Mask)) ||
-            localXsaveAreaSize > VMEXIT_XSAVE_MAX) {
+                                 !knhv::xstate_transition_detail::ValidDependencies(localXcr0) ||
+                                 localXcr0 != g_HostXcr0Mask))) {
             KNHV_VERBOSE_PRINT("[KNHV] CPU %u local XCR0/XSAVE contract mismatch: "
                              "xcr0=0x%llX supported=0x%llX frame=%lu\n",
                              id, localXcr0, localSupportedXcr0,
@@ -415,8 +414,7 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             localXsaveFeatures = static_cast<u32>(localCpuid[0]);
             localXsavesSize = static_cast<u32>(localCpuid[1]);
             localXssMask = (static_cast<u32>(localCpuid[2]) |
-                            (static_cast<u64>(static_cast<u32>(localCpuid[3])) << 32)) &
-                           ~(1ULL << 63);
+                            (static_cast<u64>(static_cast<u32>(localCpuid[3])) << 32));
         }
         u64 localXss = 0;
         const bool localXssRead = localUsesXsave &&
@@ -448,6 +446,7 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             }
         }
         bool localPtEnumerated = false;
+        bool localPkuSupported = false;
         u32 localCpuid7Ebx = 0;
         bool localWaitpkgEnumerated = false;
         bool localCetEnumerated = false;
@@ -457,6 +456,7 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             __cpuidex(localCpuid, 7, 0);
             const u32 localCpuid7MaxSubleaf = static_cast<u32>(localCpuid[0]);
             localCpuid7Ebx = static_cast<u32>(localCpuid[1]);
+            localPkuSupported = (static_cast<u32>(localCpuid[2]) & (1U << 3)) != 0;
             localPtEnumerated =
                 (localCpuid7Ebx & CPUID_7_EBX_INTEL_PT) != 0;
             localWaitpkgEnumerated =
@@ -559,14 +559,12 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
         if (localUsesXsave) {
             const auto status = knhv::CaptureXstateCapabilities(
                 ReadNativeXstateCpuid, nullptr, vcpu->XstateCapabilities);
-            knhv::XstateLayout guestLayout{};
             if (status != knhv::XstateStatus::Success ||
-                knhv::ComputeXstateLayout(vcpu->XstateCapabilities,
-                    localXcr0, localXss, guestLayout) != knhv::XstateStatus::Success ||
                 vcpu->XstateCapabilities.user_supported != localSupportedXcr0 ||
                 vcpu->XstateCapabilities.supervisor_supported != localXssMask ||
-                vcpu->XstateCapabilities.instruction_features != localXsaveFeatures ||
-                guestLayout.standard_bytes != localXsaveAreaSize) {
+                vcpu->XstateCapabilities.instruction_features != localXsaveFeatures) {
+                WriteHvTrace(vcpu, id, HvTraceEventContractFail, 0x58535443ULL,
+                    static_cast<u64>(status), localSupportedXcr0, localXssMask);
                 KNHV_VERBOSE_PRINT(
                     "[KNHV] CPU %u XSTATE metadata rejected: status=%u\n",
                     id, static_cast<u32>(status));
@@ -574,33 +572,29 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
                 return 0;
             }
         }
-        if (g_XsavesEnabled) {
-            knhv::XstateLayout localLayout{};
-            const bool localXsaveLayoutValid =
-                knhv::ComputeXstateLayout(vcpu->XstateCapabilities,
-                    localXcr0, g_XsavesMask, localLayout) == knhv::XstateStatus::Success;
-            const u32 localXsaveStateSize = localLayout.compacted_bytes;
-            if ((localXsaveFeatures & CPUID_D1_XSAVES) == 0 ||
-                (g_XsavesMask & ~localXssMask) != 0 ||
-                !localXsaveLayoutValid ||
-                localXsavesSize != localXsaveStateSize ||
-                localXsaveStateSize != g_XsaveStateSize ||
-                localXsaveStateSize > VMEXIT_XSAVE_MAX ||
-                !VmxControlAllows(MSR_IA32_VMX_PROCBASED_CTLS2,
-                                  SECONDARY_ENABLE_XSAVES)) {
-                KNHV_VERBOSE_PRINT("[KNHV] CPU %u local XSAVES layout mismatch: "
-                "features=0x%X xss=0x%llX fixed=0x%llX "
-                "frame=%lu d1_ebx=%lu expected=%lu\n", id,
-                localXsaveFeatures, localXssMask, g_XsavesMask,
-                static_cast<ULONG>(localXsaveStateSize),
-                static_cast<ULONG>(localXsavesSize),
-                static_cast<ULONG>(g_XsaveStateSize));
-                InterlockedExchange(&vcpu->State, VcpuFailed);
-                return 0;
-            }
-        } else if (RecordLaunchRejection(
-                       vcpu, knhv::CheckLaunchXsaveSize(localXsaveAreaSize,
-                                                       g_XsaveStateSize))) {
+        const auto privateFormat = !localUsesXsave ? knhv::XstatePreservationFormat::Fxsave :
+            g_XsavesEnabled ? knhv::XstatePreservationFormat::Xsaves : knhv::XstatePreservationFormat::Xsave;
+        const knhv::XstatePreservationRequest preservation{privateFormat, localXcr0, localXss,
+            localXsaveAreaSize, localXsavesSize, static_cast<u32>(VMEXIT_XSAVE_MAX),
+            (localCr4 & CR4_PKE) != 0, localPkuSupported};
+        auto privateStatus = knhv::ValidateXstatePreservationCpu(g_XstatePreservationCapabilities,
+            g_XstatePreservationPlan, vcpu->XstateCapabilities, preservation);
+        if (privateStatus == knhv::XstatePreservationStatus::Success &&
+            (g_XsaveXcr0Mask != g_XstatePreservationPlan.user ||
+             g_XsaveStateSize != g_XstatePreservationPlan.image_bytes ||
+             g_XsavesMask != g_XstatePreservationPlan.supervisor))
+            privateStatus = knhv::XstatePreservationStatus::InvalidInput;
+        const bool privateVmxControls = !g_XsavesEnabled ||
+            VmxControlAllows(MSR_IA32_VMX_PROCBASED_CTLS2, SECONDARY_ENABLE_XSAVES);
+        if (!privateVmxControls) privateStatus = knhv::XstatePreservationStatus::InvalidCapabilities;
+        if (privateStatus != knhv::XstatePreservationStatus::Success) {
+            WriteHvTrace(vcpu, id, HvTraceEventContractFail, 0x58535450ULL,
+                static_cast<u64>(privateStatus), g_XsaveXcr0Mask, vcpu->XstateCapabilities.user_supported);
+            KNHV_VERBOSE_PRINT("[KNHV] CPU %u private XSTATE rejected: reason=%s H=0x%llX P=0x%llX "
+                "physical=0x%llX native=%u/%u image=%u vmx_xsaves=%u\n", id,
+                knhv::XstatePreservationStatusName(privateStatus), localXcr0, g_XsaveXcr0Mask,
+                vcpu->XstateCapabilities.user_supported, localXsaveAreaSize, localXsavesSize,
+                g_XsaveStateSize, privateVmxControls ? 1U : 0U);
             InterlockedExchange(&vcpu->State, VcpuFailed);
             return 0;
         }
@@ -671,10 +665,10 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             return 0;
         }
         if ((localCr4 & CR4_PKE) != 0 &&
-            (localXcr0 & XCR0_PKRU) == 0) {
-            KNHV_VERBOSE_PRINT("[KNHV] CPU %u has CR4.PKE without PKRU XSTATE: "
-                             "cr4=0x%llX xcr0=0x%llX\n", id, localCr4,
-                             localXcr0);
+            (!localPkuSupported || (g_XsaveXcr0Mask & XCR0_PKRU) == 0)) {
+            KNHV_VERBOSE_PRINT("[KNHV] CPU %u has CR4.PKE without private PKRU preservation: "
+                             "cr4=0x%llX H=0x%llX P=0x%llX pku=%u\n", id, localCr4,
+                             localXcr0, g_XsaveXcr0Mask, localPkuSupported ? 1U : 0U);
             InterlockedExchange(&vcpu->State, VcpuFailed);
             return 0;
         }
@@ -770,8 +764,7 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
         vcpu->HostDebugctl = hostDebugctl;
         vcpu->GuestDr7 = hostDr7;
         vcpu->GuestDebugctl = hostDebugctl;
-        // VMX does not switch XCR0, so the exit stub saves under this fixed
-        // mask before restoring the root selector for C++
+        // image operations select private P while this slot retains root H
         vcpu->HostXcr0 = hostXcr0;
         vcpu->GuestXcr0 = hostXcr0;
         vcpu->HostXss = hostXss;

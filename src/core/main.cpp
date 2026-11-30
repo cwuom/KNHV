@@ -3,10 +3,13 @@
 
 #include "common.h"
 #include "knhv_logging.h"
+#include "knhv_xstate_transition.h"
 #include "vmm.h"
 #include "vmx.h"
 
 extern "C" PDRIVER_OBJECT g_HvDriverObject = nullptr;
+extern VcpuContext* g_VcpuData;
+void ResetXstatePreservationContract();
 
 static constexpr const char* kDriverContractTag =
     "KNHV-ALLCPU-SEQUENTIAL-TEARDOWN-RETRY-DIAG-CET-PL0-PRESERVE-SEGMENT-"
@@ -17,6 +20,7 @@ static constexpr ULONG_PTR kHvFatalUnloadIncomplete = 0x554E4C44ULL;
 static constexpr ULONG_PTR kHvFatalUnloadCallbackState = 0x43425354ULL;
 
 static bool RejectVmx(const char* reason) {
+    if (g_VcpuData == nullptr) ResetXstatePreservationContract();
     KNHV_PASSIVE_PRINT("[KNHV] VMX gate rejected: %s\n", reason);
     return false;
 }
@@ -139,8 +143,8 @@ bool IsVmxSupported() {
         if (xsaveEnumerated && osxsaveEnabled && cr4OsxsaveEnabled) {
             const u64 xcr0 = _xgetbv(0);
             KNHV_PASSIVE_PRINT("[KNHV] XCR0=0x%llX\n", xcr0);
-            if ((xcr0 & 0x3ULL) != 0x3ULL) {
-                return RejectVmx("XCR0 lacks x87/SSE state");
+            if (!knhv::xstate_transition_detail::ValidDependencies(xcr0)) {
+                return RejectVmx("native XCR0 has invalid component dependencies");
             }
             __cpuidex(cpuInfo, 0xD, 0);
             const u64 supportedXcr0 = static_cast<u32>(cpuInfo[0]) |
@@ -156,10 +160,7 @@ bool IsVmxSupported() {
         } else {
             KNHV_PASSIVE_PRINT("[KNHV] XSTATE: using legacy FXSAVE backend\n");
         }
-        // CPUID.0D.0 enumerates every XCR0 component the processor can
-        // support, not only the components enabled by the running OS. The
-        // VM-exit frame is sized from the live XCR0 below, so unsupported
-        // future components must not reject a normal XCR0 such as 0x7.
+        // native H is validated here; the private contract later covers full physical P
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         return RejectVmx("reading XCR0 faulted");
@@ -353,15 +354,13 @@ bool IsVmxSupported() {
         return RejectVmx("reading VMX capability MSRs faulted");
     }
 
-    // InitializeVmxFeatureContract calculated the compacted size from every
-    // component in the immutable XSAVES mask. Leaf D.1:EBX alone only describes
-    // the currently enabled XSS selection and can under-report this frame.
+    // the selected image format is sized from full private P, independently of native H EBX
     const u32 xsaveSize = GetXsaveStateSize();
     // HvVmExitEntryPoint reserves the first 0x1000 bytes of its frame for the
     // ordinary XSAVE area; the GPR/GuestContext fields begin at that exact
     // offset. A larger area would overwrite the saved registers and corrupt
     // the VM-exit continuation.
-    if (xsaveSize > VMEXIT_XSAVE_MAX ||
+    if (xsaveSize == 0 || xsaveSize > VMEXIT_XSAVE_MAX ||
         xsaveSize > sizeof(GuestContext{}.FxArea)) {
         return RejectVmx("XSAVE area exceeds the VM-exit frame");
     }

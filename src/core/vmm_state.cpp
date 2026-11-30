@@ -30,6 +30,8 @@ u64 g_HostXssMask = 0;
 u64 g_HostXcr0Mask = 0;
 u64 g_DebugctlMask = kDebugctlArchitecturalMask;
 u32 g_XsaveStateSize = 0;
+knhv::XstateCapabilities g_XstatePreservationCapabilities{};
+knhv::XstatePreservationPlan g_XstatePreservationPlan{};
 u32 g_VmxCapabilityProfile = 0;
 volatile LONG g_VmxGuestOptionalProfile = 0;
 volatile LONG g_VmxGuestOptionalProfileCandidate = 0;
@@ -46,6 +48,7 @@ volatile u8 g_CetVmcsEnabled = 0;
 volatile u8 g_XsavesEnabled = 0;
 volatile u8 g_XstateMode = XstateSaveFxsave;
 volatile u64 g_XsavesMask = 0;
+volatile u64 g_XsaveXcr0Mask = 0;
 volatile LONG g_HvVerboseLogging = 1;
 
 __declspec(align(64)) volatile LONG g_HvLaunchTelemetrySignature = 0;

@@ -36,6 +36,7 @@ extern g_CetVmcsEnabled:byte
 extern g_XsavesEnabled:byte
 extern g_XstateMode:byte
 extern g_XsavesMask:qword
+extern g_XsaveXcr0Mask:qword
 ENDIF
 
 MSR_FS_BASE     equ 0C0000100h

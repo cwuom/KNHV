@@ -35,17 +35,16 @@ extern "C" NTSTATUS StartHypervisor() {
         KNHV_PASSIVE_PRINT("[KNHV] StartHypervisor rejected by the VMX capability gate\n");
         return rejectStart(STATUS_NOT_SUPPORTED);
     }
-    // a late-launch guest begins with interrupted Windows XSTATE, so each live
-    // supervisor component must fit in the fixed preservation frame
-    if (g_XsavesEnabled &&
-        ((g_HostXssMask & ~g_XsavesMask) != 0 ||
-         g_XsaveStateSize == 0 ||
-         g_XsaveStateSize > VMEXIT_XSAVE_MAX ||
-         g_XsaveStateSize > sizeof(GuestContext{}.FxArea))) {
-        KNHV_PASSIVE_PRINT("[KNHV] StartHypervisor rejected: unsupported live XSS "
-                 "host=0x%llX preserve=0x%llX frame=%lu\n",
-                 g_HostXssMask, g_XsavesMask,
-                 static_cast<ULONG>(g_XsaveStateSize));
+    if (!g_XstatePreservationPlan.ready ||
+        g_XsaveStateSize != g_XstatePreservationPlan.image_bytes ||
+        g_XsaveXcr0Mask != g_XstatePreservationPlan.user ||
+        (g_XsavesEnabled && (g_HostXssMask & ~g_XsavesMask) != 0) ||
+        g_XsaveStateSize == 0 || g_XsaveStateSize > VMEXIT_XSAVE_MAX ||
+        g_XsaveStateSize > sizeof(GuestContext{}.FxArea)) {
+        KNHV_PASSIVE_PRINT("[KNHV] StartHypervisor rejected: private XSTATE contract "
+                 "H=0x%llX P=0x%llX host_xss=0x%llX preserve_xss=0x%llX image=%u ready=%u\n",
+                 g_HostXcr0Mask, g_XsaveXcr0Mask, g_HostXssMask, g_XsavesMask,
+                 g_XsaveStateSize, g_XstatePreservationPlan.ready ? 1U : 0U);
         return rejectStart(STATUS_NOT_SUPPORTED);
     }
     KNHV_PASSIVE_PRINT("[KNHV] StartHypervisor: profile=0x%X CET_VMCS=%u XSAVES=%u\n",
@@ -67,33 +66,17 @@ extern "C" NTSTATUS StartHypervisor() {
         }
     }
 
-    RtlZeroMemory(regs, sizeof(regs));
     if (g_XstateMode == XstateSaveFxsave) {
         if (g_XsaveStateSize != FXSAVE_AREA_SIZE) {
             KNHV_PASSIVE_PRINT("[KNHV] FXSAVE contract has an invalid frame size: %lu\n",
                      static_cast<ULONG>(g_XsaveStateSize));
             return rejectStart(STATUS_NOT_SUPPORTED);
         }
-    } else if (g_XsavesEnabled) {
-        // XSAVES uses the compacted XCR0|IA32_XSS layout.  CPUID.(D,1):EBX,
-        // captured by the capability contract, is the bound that applies to
-        // the VM-exit frame; leaf D.0:EBX only describes XCR0 state.
-        u32 xsaveSize = g_XsaveStateSize;
-        if (xsaveSize > VMEXIT_XSAVE_MAX ||
-            xsaveSize > sizeof(GuestContext{}.FxArea)) {
-            KNHV_PASSIVE_PRINT("[KNHV] XSAVES area too large: need %lu bytes, have %lu\n",
-                     static_cast<ULONG>(xsaveSize),
-                     static_cast<ULONG>(sizeof(GuestContext{}.FxArea)));
-            return rejectStart(STATUS_NOT_SUPPORTED);
-        }
     } else {
-        __cpuidex(regs, 0xD, 0);
-        u32 xsaveSize = static_cast<u32>(regs[1]);
-        if (xsaveSize > VMEXIT_XSAVE_MAX ||
-            xsaveSize > sizeof(GuestContext{}.FxArea)) {
-            KNHV_PASSIVE_PRINT("[KNHV] XSAVE area too large: need %lu bytes, have %lu\n",
-                     static_cast<ULONG>(xsaveSize),
-                     static_cast<ULONG>(sizeof(GuestContext{}.FxArea)));
+        if (!g_XstatePreservationCapabilities.ready ||
+            g_XsaveXcr0Mask != g_XstatePreservationCapabilities.user_supported ||
+            g_HostXcr0Mask != g_XstatePreservationPlan.host_user) {
+            KNHV_PASSIVE_PRINT("[KNHV] full private XSTATE descriptor cache is unavailable\n");
             return rejectStart(STATUS_NOT_SUPPORTED);
         }
     }
@@ -1117,6 +1100,7 @@ static void CompleteNativeStop() {
     g_VmxRequires32BitPhysicalAddress = false;
     ResetNestedCapabilityObservation();
     ReleaseStoppedHvCrashBlob();
+    ResetXstatePreservationContract();
     InterlockedExchange(&g_HvLifecycle, kHvLifecycleIdle);
 }
 
