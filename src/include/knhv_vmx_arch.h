@@ -38,9 +38,9 @@ constexpr u64 kVmcsGuestInterruptShadow = kVmcsGuestBlockBySti | kVmcsGuestBlock
 constexpr u64 kVmcsGuestPendingSingleStep = 1ULL << 14U;
 constexpr u64 kGuestRflagsInterruptEnable = 1ULL << 9U;
 
-constexpr bool IsSyntheticVmcsGuestEventEncodingValid(
+constexpr bool IsVmcsGuestEventEncodingValid(
     u64 rflags, u64 interruptibility, u64 pending_debug) {
-    // the synthetic profile models blocking and debug state without SMM, SGX or RTM
+    // this VMCS profile excludes SMM, SGX and RTM event state
     constexpr u64 blocking_mask = kVmcsGuestInterruptShadow | kVmcsGuestBlockByNmi;
     constexpr u64 debug_mask = 0xFULL | (1ULL << 12U) | kVmcsGuestPendingSingleStep;
     return (interruptibility & ~blocking_mask) == 0 &&

@@ -73,12 +73,14 @@ HvStatus SelectProvider(const HvProviderRequest* request,
         return HvStatus::InvalidParameter;
     }
     *selected = HvProviderKind::None;
+    if (HasFlag(capabilities, kFlagSyntheticSnapshot)) {
+        return HvStatus::NestedUnavailable;
+    }
 
     const bool outer_l0 = HasFlag(capabilities, kFlagOuterL0Active);
     const bool native_ready = HasFlag(capabilities, kFlagNativeVmxReady);
     const bool boot_verified = HasFlag(capabilities, kFlagBootHandoffVerified);
     const bool knhv_l0 = HasFlag(capabilities, kFlagKnhvBootL0Active);
-    const bool synthetic = HasFlag(capabilities, kFlagSyntheticSnapshot);
     const bool nested_vmx = HasFlag(capabilities, kFlagNestedVmx) &&
                             HasFeature(capabilities, kCapNestedVmx);
     const bool whp_partition = HasFlag(capabilities, kFlagWhpPartition) &&
@@ -97,7 +99,7 @@ HvStatus SelectProvider(const HvProviderRequest* request,
             return HvStatus::Success;
 
         case HvMode::CooperativeL1:
-            if ((!knhv_l0 && !synthetic) || !nested_vmx ||
+            if (!knhv_l0 || !nested_vmx ||
                 request->identity_verified == 0) {
                 return HvStatus::NestedUnavailable;
             }

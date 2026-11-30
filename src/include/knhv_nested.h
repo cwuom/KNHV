@@ -390,11 +390,7 @@ bool BindNestedAdmission(NestedVcpu* vcpu,
 void ResetNestedAdmission(NestedVcpu* vcpu);
 bool IsNestedAdmissionActive(const NestedVcpu* vcpu);
 
-NestedResult DispatchNestedInstruction(NestedVcpu* vcpu,
-                                        const VmxInstruction* instruction);
 bool IsVmxInstructionShapeValid(const VmxInstruction* instruction);
-NestedResult ReflectNestedExit(NestedVcpu* vcpu,
-                               const NestedExitRecord* exit_record);
 
 bool ReadNestedVmcsField(const NestedVcpu* vcpu, u32 encoding, u64* value);
 bool WriteNestedVmcsField(NestedVcpu* vcpu, u32 encoding, u64 value);

@@ -213,7 +213,7 @@ bool InitializeNativeNestedVcpu(VcpuContext* vcpu) {
         InterlockedExchange(&vcpu->NestedStateReady, 0);
         return false;
     }
-    // native dispatch uses a private typed interface; the synthetic memory ABI stays unbound
+    // physical dispatch resolves operands through the owned host mappings
     knhv::InitializeNestedVcpu(vcpu->NestedState, &capabilities, nullptr);
     auto& coordinator = vcpu->NativeEntry->coordinator;
     u64 epoch = vcpu->NestedCapabilitySample.generation;

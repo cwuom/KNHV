@@ -173,6 +173,12 @@ bool EvaluateOwnerGate(const OwnerObservation* observation,
     const auto owner = static_cast<HvOwnerKindV2>(input.provider_owner);
     result->owner = input.provider_owner;
     result->generation = input.generation;
+    if (IsSyntheticOwner(input)) {
+        SetResult(result, OwnerGateAction::Block,
+                  OwnerGateReason::ProviderUnavailable,
+                  HvStatus::NestedUnavailable, owner, 0, input.generation);
+        return true;
+    }
     if (HasContradictoryEvidence(input)) {
         SetResult(result, OwnerGateAction::Block,
                   OwnerGateReason::ContradictoryEvidence,
@@ -256,19 +262,6 @@ bool EvaluateOwnerGate(const OwnerObservation* observation,
         return true;
     }
 
-    if (IsSyntheticOwner(input)) {
-        if (input.generation == 0 || !IsAvailableOrActive(input)) {
-            SetResult(result, OwnerGateAction::Block,
-                      OwnerGateReason::ProviderStateInvalid,
-                      HvStatus::NestedUnavailable, owner, 0, input.generation);
-        } else {
-            SetResult(result, OwnerGateAction::UseSynthetic,
-                      OwnerGateReason::SyntheticFallback, HvStatus::Success,
-                      owner, kOwnerGateFlagFallback, input.generation);
-        }
-        return true;
-    }
-
     if (IsPresent(input, &OwnerObservation::vbs)) {
         SetResult(result, OwnerGateAction::Block, OwnerGateReason::VbsActive,
                   HvStatus::HardwareOwnerConflict,
@@ -334,11 +327,7 @@ bool IsOwnerGateResultValid(const OwnerGateResult* result) {
                result->flags == kOwnerGateFlagFallback;
     }
     if (action == OwnerGateAction::UseSynthetic) {
-        return result->status == HvStatus::Success &&
-               result->reason ==
-                   static_cast<u32>(OwnerGateReason::SyntheticFallback) &&
-               owner == HvOwnerKindV2::SyntheticLab && result->generation != 0 &&
-               result->flags == kOwnerGateFlagFallback;
+        return false;
     }
     return IsBlockedResultConsistent(*result);
 }

@@ -113,8 +113,6 @@ endif()
 
 option(KNHV_SIGN "Sign the driver as a post-build step" OFF)
 option(KNHV_BUILD_TESTS "Build the user-mode C++ contract/smoke test" ON)
-option(KNHV_BUILD_NESTED_DRIVERS
-       "Build the provider control and nested contract-test drivers" ON)
 option(KNHV_BUILD_BENCHMARKS
        "Build host-only benchmark executables with explicit hardware gates" ON)
 option(KNHV_BUILD_PREFLIGHT
@@ -411,141 +409,6 @@ if(KNHV_SIGN)
     )
 endif()
 
-set(KNHV_NESTED_MODEL_SOURCES
-        src/provider/provider_selection.cpp
-        src/provider/provider_v2.cpp
-        src/provider/owner_observation.cpp
-        src/validation/target_evidence.cpp
-        src/ept/ept_model.cpp
-        src/ept/ept_cpu_ack.cpp
-        src/ept/ept12_walk.cpp
-        src/time/time_contract.cpp
-        src/time/nested_tsc.cpp
-        src/nested/vmcs02_model.cpp
-        src/nested/vmcs_shadow_model.cpp
-        src/iommu/iommu_model.cpp
-        src/exit/exit_model.cpp
-        src/vmx/cpu_policy_model.cpp
-        src/vmx/cpu_matrix_model.cpp
-        src/vmx/vmx_capability_model.cpp
-        src/vmx/vmx_decode_model.cpp
-        src/nested/nested_runtime.cpp
-        src/nested/nested_admission.cpp
-        src/vmx/vpid_model.cpp
-        src/whp/whp_model.cpp
-        src/interrupt/interrupt_model.cpp
-        src/nested/nested_vmcs.cpp
-        src/nested/vmx_arch_rules.cpp
-        src/nested/nested_memory.cpp
-        src/nested/guest_memory_walk.cpp
-        src/nested/nested_instructions.cpp
-        src/nested/nested_execution.cpp
-        src/nested/nested_execution_vpid.cpp
-        src/nested/nested_exit.cpp
-        src/nested/synthetic_exit.cpp
-        src/boot/boot_contract.cpp
-        src/include/knhv_boot_contract.h
-        src/include/knhv_abi.h
-        src/include/knhv_provider.h
-        src/include/knhv_owner_observation.h
-        src/include/knhv_target_evidence.h
-        src/include/knhv_nested.h
-        src/include/knhv_vmcs_shadow.h
-        src/include/knhv_ept.h
-        src/include/knhv_time.h
-        src/include/knhv_vmcs02.h
-        src/include/knhv_iommu.h
-        src/include/knhv_exit.h
-        src/include/knhv_cpu_policy.h
-        src/include/knhv_cpu_matrix.h
-        src/include/knhv_vmx_capability.h
-        src/include/knhv_nested_runtime.h
-        src/include/knhv_nested_admission.h
-        src/include/knhv_vpid.h
-        src/include/knhv_whp.h
-        src/include/knhv_interrupt.h
-        src/include/knhv_nested_execution.h
-        src/include/knhv_nested_exit.h
-        src/include/knhv_control_ioctl.h
-)
-
-# The control and contract-test images are independent WDM services. They
-# share only the versioned ABI and pure nested model; neither image owns the
-# physical VMX root state used by the existing research baseline.
-if(KNHV_BUILD_NESTED_DRIVERS)
-    set(KNHV_CONTROL_SOURCES
-            src/control/control_driver.cpp
-            src/control/control_device.cpp
-            src/control/synthetic_guest_backing.cpp
-            ${KNHV_NESTED_MODEL_SOURCES}
-            src/control/knhv_control_device.h
-    )
-    set(KNHV_NESTED_TEST_SOURCES
-            src/test_driver/nested_test_driver.cpp
-            src/vmx/vmx_probe_preflight.cpp
-            src/vmx/vmx_probe_address_capture.cpp
-            src/time/vmx_probe_timer.cpp
-            src/ept/vmx_probe_ept.cpp
-            src/nested/vmx_probe_guest.cpp
-            src/nested/vmx_probe_payload.cpp
-            src/control/control_device.cpp
-            src/control/synthetic_guest_backing.cpp
-            ${KNHV_NESTED_MODEL_SOURCES}
-            src/control/knhv_control_device.h
-    )
-
-    wdk_add_driver(KNHV_Control ${KNHV_CONTROL_SOURCES})
-    wdk_add_driver(KNHV_NestedTest ${KNHV_NESTED_TEST_SOURCES})
-    set_target_properties(KNHV_Control PROPERTIES OUTPUT_NAME "KNHV-Control")
-    set_target_properties(KNHV_NestedTest PROPERTIES OUTPUT_NAME "KNHV-NestedTest")
-    foreach(_knhv_aux_target IN ITEMS KNHV_Control KNHV_NestedTest)
-        knhv_set_artifact_layout(${_knhv_aux_target} driver)
-        target_include_directories(${_knhv_aux_target} PRIVATE
-                                   "${CMAKE_CURRENT_SOURCE_DIR}/src/include"
-                                   "${CMAKE_CURRENT_SOURCE_DIR}/src/control"
-                                   "${CMAKE_CURRENT_SOURCE_DIR}/src/nested")
-        target_compile_options(${_knhv_aux_target} PRIVATE
-                "$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>"
-                "$<$<COMPILE_LANGUAGE:C,CXX>:/W4>"
-                "$<$<COMPILE_LANGUAGE:C,CXX>:/WX>"
-                "$<$<COMPILE_LANGUAGE:C,CXX>:/EHs-c->"
-                "$<$<COMPILE_LANGUAGE:C,CXX>:/GS->"
-                "$<$<COMPILE_LANGUAGE:C,CXX>:/Zc:wchar_t->"
-                "$<$<COMPILE_LANGUAGE:C,CXX>:/std:c++17>")
-        target_compile_definitions(${_knhv_aux_target} PRIVATE
-                KNHV_KERNEL_BUILD=1)
-        if(MSVC)
-            set_property(TARGET ${_knhv_aux_target}
-                         PROPERTY MSVC_RUNTIME_LIBRARY "")
-        endif()
-        set_property(TARGET ${_knhv_aux_target} APPEND_STRING PROPERTY
-                     LINK_FLAGS " /INTEGRITYCHECK /DEBUG")
-        if(TARGET WDK::WDMSEC)
-            target_link_libraries(${_knhv_aux_target} WDK::WDMSEC)
-        endif()
-    endforeach()
-    if(KNHV_SIGN)
-        set(_knhv_aux_sign_args sign /v /fd SHA256 /f "${KNHV_SIGN_CERT}")
-        if(KNHV_SIGN_PASSWORD)
-            list(APPEND _knhv_aux_sign_args /p "${KNHV_SIGN_PASSWORD}")
-        endif()
-        if(KNHV_SIGN_TIMESTAMP_URL)
-            list(APPEND _knhv_aux_sign_args /tr "${KNHV_SIGN_TIMESTAMP_URL}"
-                 /td SHA256)
-        endif()
-        foreach(_knhv_aux_target IN ITEMS KNHV_Control KNHV_NestedTest)
-            add_custom_command(
-                    TARGET ${_knhv_aux_target}
-                    POST_BUILD
-                    COMMAND "${KNHV_SIGNTOOL}" ${_knhv_aux_sign_args}
-                            "$<TARGET_FILE:${_knhv_aux_target}>"
-                    COMMENT "Signing $<TARGET_FILE_NAME:${_knhv_aux_target}>"
-                    VERBATIM
-            )
-        endforeach()
-    endif()
-endif()
-
 # The contract test is a normal user-mode executable.  It intentionally does
 # not include WDK headers or execute VMX instructions; it validates the
 # kernel/assembly ABI and can optionally exercise the installed service on an
@@ -561,9 +424,9 @@ if(KNHV_BUILD_TESTS)
             tests/source_contract_test.cpp
             tests/runtime_contract_test.cpp
             tests/nested_model_test.cpp
+            tests/nested_model_support.cpp
             tests/vmx_decode_model_test.cpp
             tests/guest_memory_walk_test.cpp
-            tests/synthetic_guest_backing_test.cpp
             tests/vmx_arch_semantics_test.cpp
             tests/native_selector_snapshot_test.cpp
             tests/native_vmcs_switch_test.cpp
@@ -663,10 +526,7 @@ if(KNHV_BUILD_TESTS)
             tests/vpid_model_test.cpp
             tests/whp_model_test.cpp
             tests/interrupt_model_test.cpp
-            tests/nested_execution_test.cpp
             tests/nested_entry_test.cpp
-            tests/nested_reflection_test.cpp
-            tests/nested_exit_test.cpp
             src/provider/provider_selection.cpp
             src/provider/provider_v2.cpp
             src/provider/owner_observation.cpp
@@ -732,13 +592,8 @@ if(KNHV_BUILD_TESTS)
             src/nested/native_host_capabilities.cpp
             src/nested/vmx_probe_guest.cpp
             src/nested/vmx_probe_payload.cpp
-            src/control/synthetic_guest_backing.cpp
             src/nested/nested_instructions.cpp
             src/nested/nested_entry.cpp
-            src/nested/nested_execution.cpp
-            src/nested/nested_execution_vpid.cpp
-            src/nested/nested_exit.cpp
-            src/nested/synthetic_exit.cpp
             src/boot/boot_contract.cpp)
     knhv_set_artifact_layout(KNHV_ContractTests program)
     if(_knhv_toolchain_includes)
@@ -747,7 +602,6 @@ if(KNHV_BUILD_TESTS)
     endif()
     target_include_directories(KNHV_ContractTests PRIVATE
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/include"
-                               "${CMAKE_CURRENT_SOURCE_DIR}/src/control"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/nested"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/asm"
                                "${CMAKE_CURRENT_SOURCE_DIR}/HV_PROBE_TESTER"
@@ -787,16 +641,6 @@ if(KNHV_BUILD_TESTS)
                 -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/nested_performance_gate_test.ps1"
                 -FixtureDirectory "${CMAKE_CURRENT_BINARY_DIR}/performance-gate-fixtures")
         set_tests_properties(KNHV_NestedPerformanceGateTests PROPERTIES TIMEOUT 60)
-        add_test(NAME KNHV_NestedProbeEvidenceTests
-            COMMAND "${KNHV_WINDOWS_POWERSHELL}" -NoProfile -NonInteractive
-                -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/nested_probe_evidence_test.ps1"
-                -FixtureDirectory "${CMAKE_CURRENT_BINARY_DIR}/probe-evidence-fixtures")
-        set_tests_properties(KNHV_NestedProbeEvidenceTests PROPERTIES TIMEOUT 60)
-        add_test(NAME KNHV_NestedProbeCaptureTests
-            COMMAND "${KNHV_WINDOWS_POWERSHELL}" -NoProfile -NonInteractive
-                -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/nested_probe_capture_test.ps1"
-                -FixtureDirectory "${CMAKE_CURRENT_BINARY_DIR}/probe-capture-fixtures")
-        set_tests_properties(KNHV_NestedProbeCaptureTests PROPERTIES TIMEOUT 60)
         add_test(NAME KNHV_NativeVmxSmokeEvidenceTests
             COMMAND "${KNHV_WINDOWS_POWERSHELL}" -NoProfile -NonInteractive
                 -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_vmx_smoke_evidence_test.ps1"
@@ -807,38 +651,6 @@ if(KNHV_BUILD_TESTS)
                 -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_vmx_smoke_capture_test.ps1"
                 -FixtureDirectory "${CMAKE_CURRENT_BINARY_DIR}/native-smoke-capture-fixtures")
         set_tests_properties(KNHV_NativeVmxSmokeCaptureTests PROPERTIES TIMEOUT 60)
-    endif()
-
-    add_executable(KNHV_NestedProbe
-            HV_PROBE_TESTER/nested_probe.cpp)
-    knhv_set_artifact_layout(KNHV_NestedProbe program)
-    if(_knhv_toolchain_includes)
-        target_include_directories(KNHV_NestedProbe SYSTEM BEFORE PRIVATE
-                                   ${_knhv_toolchain_includes})
-    endif()
-    target_include_directories(KNHV_NestedProbe PRIVATE
-                               "${CMAKE_CURRENT_SOURCE_DIR}/src/include")
-    if(_knhv_user_toolchain_libdirs)
-        target_link_directories(KNHV_NestedProbe PRIVATE
-                                ${_knhv_user_toolchain_libdirs})
-    endif()
-    target_compile_options(KNHV_NestedProbe PRIVATE
-            /W4 /WX /EHsc /GR /GS /permissive- /std:c++17)
-    if(MSVC)
-        # keep the probe independent of machine-installed CRT DLLs
-        set_property(TARGET KNHV_NestedProbe PROPERTY
-                     MSVC_RUNTIME_LIBRARY
-                     "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-        set_property(TARGET KNHV_NestedProbe APPEND_STRING PROPERTY
-                     LINK_FLAGS " /DEBUG /INCREMENTAL:NO")
-    endif()
-    if(_knhv_saved_cxx_standard_libraries)
-        set(_knhv_nested_probe_standard_libraries
-            "${_knhv_saved_cxx_standard_libraries}")
-        separate_arguments(_knhv_nested_probe_standard_libraries WINDOWS_COMMAND
-                           "${_knhv_nested_probe_standard_libraries}")
-        target_link_libraries(KNHV_NestedProbe PRIVATE
-                              ${_knhv_nested_probe_standard_libraries})
     endif()
 
     add_executable(KNHV_NativeVmxProbe
@@ -978,9 +790,8 @@ if(KNHV_BUILD_WHP_BROKER)
     endif()
 endif()
 
-# Benchmarks are user-mode programs. They measure host or synthetic work and
-# query the versioned control device before a candidate run; they never issue
-# VMX instructions or touch a physical device directly.
+# benchmarks collect host baselines; candidate runs require native readiness
+# they never issue VMX instructions or touch a physical device directly
 if(KNHV_BUILD_BENCHMARKS)
     find_package(Git QUIET)
     set(_knhv_bench_generated "${CMAKE_CURRENT_BINARY_DIR}/benchmark-generated")

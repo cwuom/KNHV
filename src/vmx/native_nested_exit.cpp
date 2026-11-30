@@ -152,7 +152,7 @@ bool ReflectOwnedExit(VcpuContext& vcpu, GuestContext& context) {
 
 bool ContinueOwnedExit(VcpuContext& vcpu, GuestContext& context, const knhv::NativePrivateStopView& private_stop = {}) {
     auto& entry = *vcpu.NativeEntry;
-    const bool private_call = entry.exit_capture.raw_reason == 18;
+    const bool private_call = (entry.exit_capture.raw_reason & 0xFFFFU) == 18;
     if (private_call && !knhv::IsNativePrivateStopSource(private_stop, entry.exit_capture)) return false;
     if (!knhv_native::PrepareNativeNmiInjection02(vcpu, context)) return false;
     if (private_call && !knhv::IsNativePrivateStopSource(private_stop, entry.exit_capture)) return false;
@@ -179,7 +179,7 @@ bool ContinueOwnedExit(VcpuContext& vcpu, GuestContext& context, const knhv::Nat
 }
 
 bool DispatchOwnedExit(VcpuContext& vcpu, GuestContext& context) {
-    if (vcpu.NativeEntry->exit_capture.raw_reason == 18) {
+    if ((vcpu.NativeEntry->exit_capture.raw_reason & 0xFFFFU) == 18) {
         const auto source = knhv_native::NativePrivateStopSource02(vcpu, context);
         const auto private_stop = knhv::ClassifyNativePrivateStop(source, vcpu.NativeEntry->exit_capture);
         if (private_stop == knhv::NativePrivateStopDisposition::Authorized) return ContinueOwnedExit(vcpu, context, source);

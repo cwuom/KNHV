@@ -1,6 +1,7 @@
 #pragma once
 
 #include "knhv_nested.h"
+#include "nested_model_support.h"
 
 #include <array>
 #include <cstdint>

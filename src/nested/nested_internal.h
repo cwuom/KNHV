@@ -11,7 +11,7 @@ namespace nested_internal {
 enum class NativeEntryDecision : u32 { Ready, InvalidControl, InvalidHost, Unsupported, Failure };
 
 struct NativeOperandContext {
-    // one fresh context keeps operand faults separate from the synthetic completion ABI
+    // each physical dispatch keeps operand faults separate from VMX completion
     void* context = nullptr;
     bool (*read_linear)(void*, u64, void*, u32) = nullptr;
     bool (*write_linear_u64)(void*, u64, u64) = nullptr;
@@ -97,7 +97,6 @@ NestedVmcs12* FindVmcs(NestedVcpu* vcpu, u64 region_gpa);
 const NestedVmcs12* FindVmcs(const NestedVcpu* vcpu, u64 region_gpa);
 NestedVmcs12* CurrentVmcs(NestedVcpu* vcpu);
 const NestedVmcs12* CurrentVmcs(const NestedVcpu* vcpu);
-NestedVmcs12* CurrentSyntheticReflectionTarget(NestedVcpu& vcpu);
 
 bool ValidateVmxRegion(NestedVcpu* vcpu, u64 operand_linear,
                        u64* region_gpa);
@@ -111,28 +110,11 @@ EntryValidationStatus EvaluateEntryState(const NestedVcpu* vcpu,
                                           const NestedVmcs12& vmcs);
 void SetVmcsReadOnly(NestedVmcs12* vmcs, u32 encoding, u64 value);
 
-struct Vmcs12ExitFields {
-    u32 reason;
-    u32 instruction_length;
-    u64 qualification;
-    u64 guest_linear;
-    u64 guest_physical;
-    u32 instruction_info;
-    u32 interruption_info;
-    u32 interruption_error_code;
-    u32 idt_vectoring_info;
-    u32 idt_vectoring_error_code;
-};
-
-void StoreVmcs12ExitFields(NestedVmcs12& vmcs, const Vmcs12ExitFields& fields);
-
 struct Vmcs12GuestEventFields {
     u64 interruptibility;
     u64 pending_debug;
 };
 
-bool StoreVmcs12GuestExecutionState(NestedVmcs12& vmcs, u64 rip, u64 rsp, u64 rflags,
-                                    const Vmcs12GuestEventFields* events);
 bool WriteNestedVmcsFieldRaw(NestedVcpu* vcpu, u32 encoding, u64 value);
 
 }  // namespace nested_internal

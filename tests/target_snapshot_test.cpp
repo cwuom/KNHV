@@ -1,6 +1,7 @@
 #include "test_support.h"
 
 #include "knhv_target_snapshot.h"
+#include "knhv_target_snapshot_codec.h"
 
 #include <array>
 #include <cstdint>
@@ -269,6 +270,14 @@ void CheckAbiAndText(TestState& state) {
 void CheckSyntheticPath(TestState& state) {
     auto snapshot = MakeSyntheticRelease();
     knhv::TargetEvidenceSnapshotResult result{};
+    Check(state, "offline software fixture retains a blocked owner gate",
+          snapshot.owner_gate.action == static_cast<std::uint32_t>(
+              knhv::OwnerGateAction::Block) &&
+              snapshot.owner_gate.status == knhv::HvStatus::NestedUnavailable &&
+              snapshot.owner_gate.reason == static_cast<std::uint32_t>(
+                  knhv::OwnerGateReason::ProviderUnavailable) &&
+              snapshot.owner_gate.flags == 0 &&
+              snapshot.owner_gate.generation == snapshot.generation);
     Check(state, "synthetic snapshot reaches the manifest writer",
           knhv::IsTargetEvidenceSnapshotValid(&snapshot, nullptr, 0U, nullptr,
                                               0U) &&
@@ -279,13 +288,74 @@ void CheckSyntheticPath(TestState& state) {
               result.writer_status == static_cast<std::uint32_t>(
                                           knhv::TargetEvidenceWriterStatus::
                                               Success) &&
-              knhv::IsTargetEvidenceSnapshotResultValid(&result));
+              knhv::IsTargetEvidenceSnapshotResultValid(&result) &&
+              result.manifest.profile == snapshot.profile &&
+              (result.manifest.flags &
+               knhv::kTargetEvidenceFlagHardwareTarget) == 0);
 
     auto hardware = snapshot;
     hardware.flags |= knhv::kTargetEvidenceSnapshotFlagHardwareEvidence;
     Check(state, "synthetic snapshot rejects a hardware claim",
           knhv::ValidateTargetEvidenceSnapshot(&hardware, nullptr, 0U, nullptr,
                                                0U) ==
+              knhv::TargetEvidenceSnapshotStatus::ProfileMismatch);
+}
+
+void CheckSyntheticFixtureRoundTrip(TestState& state) {
+    const auto source = MakeSyntheticRelease();
+    constexpr auto capacity = knhv::kTargetEvidenceSnapshotWireHeaderSize +
+        sizeof(knhv::TargetEvidenceSnapshot) +
+        knhv::kTargetEvidenceSnapshotWireDigestSize;
+    std::array<knhv::u8, capacity> encoded{};
+    knhv::u32 written = 0;
+    const auto encoded_status = knhv::EncodeTargetEvidenceSnapshotPackage(
+        &source, nullptr, 0, nullptr, 0, encoded.data(),
+        static_cast<knhv::u32>(encoded.size()), &written);
+    knhv::TargetEvidenceSnapshot decoded{};
+    knhv::u32 cpu_count = 0, vmx_count = 0;
+    const auto decoded_status = knhv::DecodeTargetEvidenceSnapshotPackage(
+        encoded.data(), written, &decoded, nullptr, 0, &cpu_count,
+        nullptr, 0, &vmx_count);
+    Check(state, "labeled offline fixture round-trips with a blocked owner gate",
+          encoded_status == knhv::TargetEvidenceSnapshotCodecStatus::Success &&
+              decoded_status == knhv::TargetEvidenceSnapshotCodecStatus::Success &&
+              written == encoded.size() && cpu_count == 0 && vmx_count == 0 &&
+              decoded.profile == source.profile &&
+              (decoded.flags & knhv::kTargetEvidenceSnapshotFlagSynthetic) != 0 &&
+              (decoded.flags &
+               knhv::kTargetEvidenceSnapshotFlagHardwareEvidence) == 0 &&
+              decoded.owner_gate.action == static_cast<std::uint32_t>(
+                  knhv::OwnerGateAction::Block) &&
+              decoded.owner_gate.status == knhv::HvStatus::NestedUnavailable &&
+              decoded.owner_gate.reason == static_cast<std::uint32_t>(
+                  knhv::OwnerGateReason::ProviderUnavailable) &&
+              decoded.owner_gate.flags == 0 &&
+              decoded.owner_gate.generation == source.generation);
+}
+
+void CheckSyntheticFixtureRejection(TestState& state) {
+    const auto source = MakeSyntheticRelease();
+    auto forged = source;
+    forged.owner_gate.action = static_cast<std::uint32_t>(
+        knhv::OwnerGateAction::UseSynthetic);
+    forged.owner_gate.status = knhv::HvStatus::Success;
+    forged.owner_gate.reason = static_cast<std::uint32_t>(
+        knhv::OwnerGateReason::SyntheticFallback);
+    forged.owner_gate.flags = knhv::kOwnerGateFlagFallback;
+    Check(state, "offline fixture rejects the old successful software gate",
+          knhv::ValidateTargetEvidenceSnapshot(
+              &forged, nullptr, 0, nullptr, 0) ==
+              knhv::TargetEvidenceSnapshotStatus::OwnerEvidenceInvalid);
+
+    auto relabeled = source;
+    relabeled.profile = static_cast<std::uint32_t>(
+        knhv::TargetEvidenceProfile::NativeIntelL0);
+    relabeled.flags &= ~(knhv::kTargetEvidenceSnapshotFlagSynthetic |
+                         knhv::kTargetEvidenceSnapshotFlagAllowPrivateTestRoot);
+    relabeled.flags |= knhv::kTargetEvidenceSnapshotFlagHardwareEvidence;
+    Check(state, "native profile rejects a relabeled offline software fixture",
+          knhv::ValidateTargetEvidenceSnapshot(
+              &relabeled, nullptr, 0, nullptr, 0) ==
               knhv::TargetEvidenceSnapshotStatus::ProfileMismatch);
 }
 
@@ -806,6 +876,8 @@ void CheckInventoryPath(TestState& state) {
 void RunTargetEvidenceSnapshotContract(TestState& state) {
     CheckAbiAndText(state);
     CheckSyntheticPath(state);
+    CheckSyntheticFixtureRoundTrip(state);
+    CheckSyntheticFixtureRejection(state);
     CheckMatrixPath(state);
     CheckCrossMatrixCoverage(state);
     CheckNativeFirmwareCapability(state);

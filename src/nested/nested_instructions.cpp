@@ -495,7 +495,7 @@ NestedResult CheckNativeEntry(NestedVcpu* vcpu, const NestedVmcs12& vmcs,
 
 NestedResult EmulateVmEntry(NestedVcpu* vcpu,
                             const VmxInstruction& instruction,
-                            bool launch, bool commit, nested_internal::NativeOperandContext* operands) {
+                            bool launch, nested_internal::NativeOperandContext* operands) {
     const u32 length = InstructionLength(instruction);
     NestedVmcs12* vmcs = nested_internal::CurrentVmcs(vcpu);
     if (vmcs == nullptr) {
@@ -527,7 +527,7 @@ NestedResult EmulateVmEntry(NestedVcpu* vcpu,
             HvStatus::NestedUnavailable, NestedAction::VirtualUnsupported,
             0U, length, kRflagsCarry, 0);
     }
-    if (!commit && operands != nullptr && operands->validate_entry != nullptr)
+    if (operands != nullptr && operands->validate_entry != nullptr)
         return CheckNativeEntry(vcpu, *vmcs, length, *operands);
     if (RequiresMsrTransfer(vcpu)) {
         // list transfers need a separate virtual MSR bank before entry is safe
@@ -553,10 +553,6 @@ NestedResult EmulateVmEntry(NestedVcpu* vcpu,
         ReadNestedVmcsField(vcpu, kVmcsFieldHostRip, &host_rip);
         return nested_internal::MakeSuccess(NestedAction::ReflectVmexit, 0,
                                             host_rip);
-    }
-    if (commit) {
-        vmcs->state = Vmcs12State::Launched;
-        vcpu->l2_running = 1;
     }
     return nested_internal::MakeSuccess(NestedAction::EnterL2, length);
 }
@@ -653,29 +649,6 @@ NestedResult EmulateVmfunc(NestedVcpu* vcpu,
     return nested_internal::MakeSuccess(NestedAction::ResumeL1, length);
 }
 
-struct ReflectedExitAddresses {
-    u64 linear;
-    u64 physical;
-};
-
-bool NormalizeReflectedEptAddresses(const NestedVcpu& vcpu,
-                                    const NestedExitRecord& record,
-                                    ReflectedExitAddresses& addresses) {
-    constexpr u32 basic_reason_and_entry_failure = 0x8000FFFFU;
-    constexpr u64 gla_valid = 1ULL << 7U;
-    const auto reason = static_cast<ExitReason>(
-        record.reason & basic_reason_and_entry_failure);
-    const bool ept_violation = reason == ExitReason::EptViolation;
-    const bool has_gpa = ept_violation || reason == ExitReason::EptMisconfiguration;
-    const bool has_gla = ept_violation && (record.qualification & gla_valid) != 0;
-    addresses = {has_gla ? record.guest_linear : 0,
-                 has_gpa ? record.guest_physical : 0};
-    return nested_internal::IsCanonicalAddress(
-               addresses.linear, vcpu.capabilities.linear_address_bits) &&
-           nested_internal::IsPhysicalAddress(
-               addresses.physical, vcpu.capabilities.max_physical_address_bits);
-}
-
 }  // namespace
 
 bool IsVmxInstructionShapeValid(const VmxInstruction* instruction) {
@@ -687,7 +660,7 @@ bool IsVmxInstructionShapeValid(const VmxInstruction* instruction) {
 }
 
 static NestedResult DispatchNestedInstructionImpl(NestedVcpu* vcpu,
-    const VmxInstruction* instruction, bool commit_entry, nested_internal::NativeOperandContext* operands) {
+    const VmxInstruction* instruction, nested_internal::NativeOperandContext* operands) {
     if (vcpu == nullptr || instruction == nullptr ||
         !InstructionIsValid(*instruction)) {
         if (instruction == nullptr) {
@@ -733,9 +706,9 @@ static NestedResult DispatchNestedInstructionImpl(NestedVcpu* vcpu,
         case VmxOpcode::Vmwrite:
             return EmulateVmwrite(vcpu, *instruction, operands);
         case VmxOpcode::Vmlaunch:
-            return EmulateVmEntry(vcpu, *instruction, true, commit_entry, operands);
+            return EmulateVmEntry(vcpu, *instruction, true, operands);
         case VmxOpcode::Vmresume:
-            return EmulateVmEntry(vcpu, *instruction, false, commit_entry, operands);
+            return EmulateVmEntry(vcpu, *instruction, false, operands);
         case VmxOpcode::Invept:
             return EmulateInvept(vcpu, *instruction, operands);
         case VmxOpcode::Invvpid:
@@ -750,61 +723,9 @@ static NestedResult DispatchNestedInstructionImpl(NestedVcpu* vcpu,
     }
 }
 
-NestedResult DispatchNestedInstruction(NestedVcpu* vcpu,
-                                       const VmxInstruction* instruction) {
-    // synthetic callers explicitly model an accepted entry without a physical backend
-    return DispatchNestedInstructionImpl(vcpu, instruction, true, nullptr);
-}
-
 NestedResult nested_internal::DispatchNestedInstructionWithoutEntryCommit(
     NestedVcpu* vcpu, const VmxInstruction* instruction, NativeOperandContext* operands) {
-    return DispatchNestedInstructionImpl(vcpu, instruction, false, operands);
-}
-
-NestedResult ReflectNestedExit(NestedVcpu* vcpu,
-                               const NestedExitRecord* exit_record) {
-    if (vcpu == nullptr || exit_record == nullptr ||
-        exit_record->version != kNestedModelVersion ||
-        exit_record->size < sizeof(NestedExitRecord) ||
-        exit_record->size > sizeof(NestedExitRecord) + 64U ||
-        exit_record->instruction_length > 15U ||
-        vcpu->l2_running == 0) {
-        return nested_internal::MakeResult(
-            HvStatus::InvalidParameter, NestedAction::QuarantineSession, 0U,
-            0U, 0, 0);
-    }
-    if (!IsNestedAdmissionActive(vcpu)) {
-        return nested_internal::MakeResult(
-            HvStatus::NestedUnavailable, NestedAction::VirtualUnsupported,
-            0U, exit_record->instruction_length, 0, 0);
-    }
-    NestedVmcs12* vmcs = nested_internal::CurrentVmcs(vcpu);
-    if (vmcs == nullptr) {
-        return nested_internal::MakeResult(
-            HvStatus::RecoveryRequired, NestedAction::QuarantineSession, 0U,
-            exit_record->instruction_length, 0, 0);
-    }
-    if (vcpu->generation == ~static_cast<u32>(0)) {
-        return nested_internal::GenerationExhausted(
-            vcpu, exit_record->instruction_length);
-    }
-    ReflectedExitAddresses addresses = {};
-    if (!NormalizeReflectedEptAddresses(*vcpu, *exit_record, addresses)) {
-        return nested_internal::MakeResult(
-            HvStatus::InvalidParameter, NestedAction::QuarantineSession, 0U,
-            0U, 0, 0);
-    }
-    nested_internal::StoreVmcs12ExitFields(*vmcs, {
-        exit_record->reason, exit_record->instruction_length, exit_record->qualification,
-        addresses.linear, addresses.physical, 0, 0, 0, 0, 0,
-    });
-    vcpu->l2_running = 0;
-    if (!nested_internal::AdvanceNestedGeneration(vcpu)) {
-        return nested_internal::GenerationExhausted(
-            vcpu, exit_record->instruction_length);
-    }
-    return nested_internal::MakeSuccess(NestedAction::ReflectVmexit,
-                                        exit_record->instruction_length);
+    return DispatchNestedInstructionImpl(vcpu, instruction, operands);
 }
 
 }  // namespace knhv

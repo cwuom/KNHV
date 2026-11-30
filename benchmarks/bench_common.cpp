@@ -24,7 +24,7 @@
 #include <string_view>
 #include <vector>
 
-#include "knhv_control_ioctl.h"
+#include "knhv_abi.h"
 #include "knhv_benchmark_provenance.h"
 
 namespace knhv_bench {
@@ -42,6 +42,7 @@ constexpr int kExitUsage = 2;
 constexpr int kExitBlocked = 10;
 constexpr int kExitUnsupported = 11;
 constexpr int kExitNotComparable = 12;
+constexpr int kWhvCapabilityHypervisorPresent = 0;
 constexpr std::uint64_t kDefaultSeed = 0x4B4E4856ULL;
 constexpr std::uint64_t kMaxDurationMs = 3'600'000ULL;
 constexpr std::uint32_t kMaxRepeats = 1000U;
@@ -370,63 +371,40 @@ std::string Sha256File(const std::string& path) {
     return result;
 }
 
+bool HypervisorObserved() {
+    int registers[4] = {};
+    __cpuidex(registers, 0, 0);
+    if (registers[0] >= 1) {
+        __cpuidex(registers, 1, 0);
+        if ((static_cast<std::uint32_t>(registers[2]) & (1U << 31)) != 0) {
+            return true;
+        }
+    }
+    HMODULE library = LoadLibraryW(L"WinHvPlatform.dll");
+    if (library == nullptr) return false;
+    using WhvGetCapabilityFn = HRESULT(WINAPI*)(int, void*, UINT32, UINT32*);
+    const auto query = reinterpret_cast<WhvGetCapabilityFn>(
+        GetProcAddress(library, "WHvGetCapability"));
+    BOOL present = FALSE;
+    UINT32 written = 0U;
+    const bool observed = query != nullptr &&
+        SUCCEEDED(query(kWhvCapabilityHypervisorPresent, &present,
+                        sizeof(present), &written)) &&
+        written >= sizeof(present) && present != FALSE;
+    FreeLibrary(library);
+    return observed;
+}
+
 ProviderState QueryProvider() {
     ProviderState result;
     result.queried = true;
-    HANDLE device = CreateFileW(L"\\\\.\\KNHVControl", GENERIC_READ,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (device == INVALID_HANDLE_VALUE) {
-        const DWORD error = GetLastError();
-        result.reason = "KNHVControl unavailable win32=" +
-                        std::to_string(error);
-        return result;
-    }
-    knhv::HvQueryCapsIn request{};
-    request.version = knhv::kAbiVersion;
-    request.size = static_cast<knhv::u32>(sizeof(request));
-    request.request_id = 1U;
-    knhv::HvQueryCapsOut response{};
-    DWORD returned = 0U;
-    const BOOL okay = DeviceIoControl(
-        device, IOCTL_KNHV_QUERY_CAPS, &request, sizeof(request), &response,
-        sizeof(response), &returned, nullptr);
-    const DWORD error = okay ? ERROR_SUCCESS : GetLastError();
-    CloseHandle(device);
-    if (!okay || returned != sizeof(response) ||
-        response.version != knhv::kAbiVersion ||
-        response.size != sizeof(response)) {
-        result.reason = "capability IOCTL failed win32=" +
-                        std::to_string(error);
-        return result;
-    }
-    result.status = static_cast<std::uint32_t>(response.status);
-    result.flags = response.snapshot.status_flags;
-    result.features = response.snapshot.feature_bits;
-    if (result.status != static_cast<std::uint32_t>(knhv::HvStatus::Success)) {
-        result.reason = "provider returned status=" +
-                        std::to_string(result.status);
-        return result;
-    }
-    result.available = true;
-    const bool knhv_owner =
-        (result.flags & knhv::kFlagKnhvBootL0Active) != 0U;
-    const bool external_owner =
-        (result.flags & knhv::kFlagOuterL0Active) != 0U;
-    if (knhv_owner && external_owner) {
-        result.owner = "conflict";
-        result.reason = "provider reported multiple active VMX owners";
-    } else if (knhv_owner) {
-        result.owner = "knhv";
-    } else if (external_owner) {
-        result.owner = "external";
-    } else {
-        result.owner = "none";
-        result.reason = "capability snapshot has no active owner";
-    }
-    if (result.reason == "capability snapshot received" ||
-        result.reason == "not queried") {
-        result.reason = "capability snapshot received";
+    result.status =
+        static_cast<std::uint32_t>(knhv::HvStatus::NestedUnavailable);
+    result.reason = "native provider capability transport is unavailable";
+    if (HypervisorObserved()) {
+        result.status =
+            static_cast<std::uint32_t>(knhv::HvStatus::HardwareOwnerConflict);
+        result.reason = "hypervisor present; native ownership is unverified";
     }
     return result;
 }

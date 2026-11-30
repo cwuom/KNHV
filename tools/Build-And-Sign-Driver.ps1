@@ -50,7 +50,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "Driver build failed with exit code $LASTEXITCODE."
 }
 
-$driverNames = @("KNHV.sys", "KNHV-Control.sys", "KNHV-NestedTest.sys")
+$driverNames = @("KNHV.sys")
 $artifactRoot = Join-Path $repoRoot (Join-Path "build\vscode" $Configuration)
 $driverOutputDirectory = Join-Path $artifactRoot "sys"
 foreach ($driverName in $driverNames) {

@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include "nested_model_support.h"
+
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -50,7 +52,6 @@ void RunSourceContract(const fs::path& root, TestState& state);
 void RunNestedModelContract(const fs::path& root, TestState& state);
 void RunNestedAdmissionContract(TestState& state);
 void RunGuestMemoryWalkContract(TestState& state);
-void RunSyntheticGuestBackingContract(TestState& state);
 void RunVmxArchSemanticsContract(TestState& state);
 void RunNativeSelectorSnapshotContract(TestState& state);
 void RunNativeVmcsSwitchContract(TestState& state);
@@ -143,10 +144,7 @@ void RunVmxDecodeModelContract(TestState& state);
 void RunVpidModelContract(TestState& state);
 void RunWhpModelContract(TestState& state);
 void RunInterruptModelContract(TestState& state);
-void RunNestedExecutionContract(TestState& state);
 void RunNestedEntryContract(TestState& state);
-void RunSyntheticReflectionContract(TestState& state);
-void RunNestedExitPacketContract(TestState& state);
 void RunArtifactContract(const fs::path& root, const fs::path& driver,
                          TestState& state);
 void RunSignatureContract(const fs::path& driver, bool allow_test_root,

@@ -9,8 +9,6 @@ namespace {
 constexpr u64 kMask16 = ~0xFFFFULL;
 constexpr u64 kMask32 = ~0xFFFFFFFFULL;
 constexpr u32 kPrimaryActivateSecondary = 1U << 31;
-constexpr u32 kExitReasonEntryFailure = 1U << 31U;
-constexpr u64 kEntryEventValid = 1ULL << 31U;
 
 constexpr FieldRule kFieldRules[] = {
     // keep the original positions stable for the existing VMCS12 ABI
@@ -320,21 +318,6 @@ const NestedVmcs12* CurrentVmcs(const NestedVcpu* vcpu) {
     return CurrentVmcs(const_cast<NestedVcpu*>(vcpu));
 }
 
-NestedVmcs12* CurrentSyntheticReflectionTarget(NestedVcpu& vcpu) {
-    constexpr u32 profile_mask = kNestedAdmissionDecisionSynthetic |
-                                 kNestedAdmissionDecisionManagementOnly;
-    if (vcpu.version != kNestedModelVersion || vcpu.size < sizeof(NestedVcpu) ||
-        vcpu.vmxon_active == 0 || vcpu.l2_running == 0 || vcpu.generation == 0 ||
-        (vcpu.admission.flags & profile_mask) != kNestedAdmissionDecisionSynthetic ||
-        !IsNestedAdmissionActive(&vcpu)) {
-        return nullptr;
-    }
-    auto* vmcs = CurrentVmcs(&vcpu);
-    return vmcs != nullptr && vmcs->active != 0 && vmcs->state == Vmcs12State::Launched &&
-           vmcs->revision == (vcpu.capabilities.vmx_revision & kNestedVmxRevisionMask)
-               ? vmcs : nullptr;
-}
-
 void SetVmcsReadOnly(NestedVmcs12* vmcs, u32 encoding, u64 value) {
     if (vmcs == nullptr) return;
     const FieldRule* rule = FindFieldRule(encoding);
@@ -343,55 +326,6 @@ void SetVmcsReadOnly(NestedVmcs12* vmcs, u32 encoding, u64 value) {
     vmcs->fields[index] = (encoding & 1U) != 0
         ? (vmcs->fields[index] & 0xFFFFFFFFULL) | (value << 32)
         : value & FieldMask(rule->width);
-}
-
-void StoreVmcs12ExitFields(NestedVmcs12& vmcs, const Vmcs12ExitFields& fields) {
-    SetVmcsReadOnly(&vmcs, kVmcsFieldExitReason, fields.reason);
-    SetVmcsReadOnly(&vmcs, kVmcsFieldExitQualification, fields.qualification);
-    SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitInstructionLength, fields.instruction_length);
-    SetVmcsReadOnly(&vmcs, kVmcsFieldGuestLinearAddress, fields.guest_linear);
-    SetVmcsReadOnly(&vmcs, kVmcsFieldGuestPhysicalAddress, fields.guest_physical);
-    SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitInstructionInfo, fields.instruction_info);
-    SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitIntrInfo, fields.interruption_info);
-    SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitIntrErrorCode, fields.interruption_error_code);
-    SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitIdtVectoringInfo, fields.idt_vectoring_info);
-    SetVmcsReadOnly(&vmcs, kVmcsFieldVmExitIdtVectoringErrorCode, fields.idt_vectoring_error_code);
-
-    // a failed entry leaves the injection armed for a retry
-    if ((fields.reason & kExitReasonEntryFailure) != 0) return;
-    const auto* rule = FindFieldRule(kVmcsFieldVmentryIntrInfo);
-    if (rule == nullptr) return;
-    const u64 info = vmcs.fields[FieldIndex(rule)];
-    if ((info & kEntryEventValid) != 0) {
-        WriteStoredField(vmcs, *rule, info & ~kEntryEventValid);
-    }
-}
-
-bool StoreVmcs12GuestExecutionState(NestedVmcs12& vmcs, u64 rip, u64 rsp, u64 rflags,
-                                    const Vmcs12GuestEventFields* events) {
-    const auto* rip_rule = FindFieldRule(kVmcsFieldGuestRip);
-    const auto* rsp_rule = FindFieldRule(kVmcsFieldGuestRsp);
-    const auto* rflags_rule = FindFieldRule(kVmcsFieldGuestRflags);
-    if (rip_rule == nullptr || rsp_rule == nullptr || rflags_rule == nullptr) return false;
-    const auto* blocking_rule = FindFieldRule(kVmcsFieldGuestInterruptibilityInfo);
-    const auto* debug_rule = FindFieldRule(kVmcsFieldGuestPendingDebugExceptions);
-    if (blocking_rule == nullptr || debug_rule == nullptr) return false;
-
-    // a partial exit snapshot still has to agree with the event state it preserves
-    const Vmcs12GuestEventFields merged = events != nullptr ? *events : Vmcs12GuestEventFields{
-        vmcs.fields[FieldIndex(blocking_rule)], vmcs.fields[FieldIndex(debug_rule)]};
-    if (!IsSyntheticVmcsGuestEventEncodingValid(rflags, merged.interruptibility,
-                                                merged.pending_debug)) {
-        return false;
-    }
-    WriteStoredField(vmcs, *rip_rule, rip);
-    WriteStoredField(vmcs, *rsp_rule, rsp);
-    WriteStoredField(vmcs, *rflags_rule, rflags);
-    if (events != nullptr) {
-        WriteStoredField(vmcs, *blocking_rule, events->interruptibility);
-        WriteStoredField(vmcs, *debug_rule, events->pending_debug);
-    }
-    return true;
 }
 
 bool ValidateControlValue(const NestedVcpu* vcpu, const FieldRule& rule,

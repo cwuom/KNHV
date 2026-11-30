@@ -94,16 +94,51 @@ void CheckFallbackOwnerGates(TestState& state) {
                                    knhv::OwnerGateAction::UseWhp) &&
               result.status == knhv::HvStatus::Success &&
               knhv::IsOwnerGateResultValid(&result));
+}
 
-    const auto synthetic = MakeObservation(
-        knhv::HvOwnerKindV2::SyntheticLab,
-        knhv::HvProviderStateV2::Available);
-    Check(state, "owner gate keeps synthetic laboratory mode distinct",
+void CheckSoftwareOwnerRejected(TestState& state) {
+    for (const auto provider_state : {
+             knhv::HvProviderStateV2::Unknown,
+             knhv::HvProviderStateV2::Available,
+             knhv::HvProviderStateV2::Active,
+             knhv::HvProviderStateV2::Conflict,
+             knhv::HvProviderStateV2::Blocked,
+             knhv::HvProviderStateV2::Quarantined}) {
+        const auto synthetic = MakeObservation(
+            knhv::HvOwnerKindV2::SyntheticLab, provider_state);
+        knhv::OwnerGateResult result{};
+        Check(state, "owner gate blocks software owners in every provider state",
+              knhv::EvaluateOwnerGate(&synthetic, &result) &&
+                  result.action == static_cast<std::uint32_t>(
+                      knhv::OwnerGateAction::Block) &&
+                  result.reason == static_cast<std::uint32_t>(
+                      knhv::OwnerGateReason::ProviderUnavailable) &&
+                  result.status == knhv::HvStatus::NestedUnavailable &&
+                  result.flags == 0 &&
+                  result.owner == synthetic.provider_owner &&
+                  result.generation == synthetic.generation &&
+                  knhv::IsOwnerGateResultValid(&result));
+    }
+    auto synthetic = MakeObservation(knhv::HvOwnerKindV2::SyntheticLab,
+                                     knhv::HvProviderStateV2::Available);
+    synthetic.generation = 0;
+    knhv::OwnerGateResult result{};
+    Check(state, "software owner without a generation remains blocked",
           knhv::EvaluateOwnerGate(&synthetic, &result) &&
               result.action == static_cast<std::uint32_t>(
-                                   knhv::OwnerGateAction::UseSynthetic) &&
-              result.status == knhv::HvStatus::Success &&
+                  knhv::OwnerGateAction::Block) &&
+              result.status == knhv::HvStatus::NestedUnavailable &&
               knhv::IsOwnerGateResultValid(&result));
+
+    result.action = static_cast<std::uint32_t>(
+        knhv::OwnerGateAction::UseSynthetic);
+    result.reason = static_cast<std::uint32_t>(
+        knhv::OwnerGateReason::SyntheticFallback);
+    result.status = knhv::HvStatus::Success;
+    result.flags = knhv::kOwnerGateFlagFallback;
+    result.generation = 19;
+    Check(state, "owner gate rejects a stale successful software fallback result",
+          !knhv::IsOwnerGateResultValid(&result));
 }
 
 void CheckOwnerGateFailures(TestState& state) {
@@ -167,6 +202,7 @@ void CheckOwnerGateFailures(TestState& state) {
 void RunOwnerObservationModelContract(TestState& state) {
     CheckNativeOwnerGate(state);
     CheckFallbackOwnerGates(state);
+    CheckSoftwareOwnerRejected(state);
     CheckOwnerGateFailures(state);
 }
 

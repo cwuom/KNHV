@@ -1,7 +1,6 @@
 #include "test_support.h"
 
 #include "knhv_provider.h"
-#include "resident_probe_session.h"
 
 namespace knhv_tests {
 namespace {
@@ -30,34 +29,46 @@ knhv::HvCapabilitySnapshot BootCapabilities() {
     return capabilities;
 }
 
-void CheckSyntheticLeaseIdentities(TestState& state, const knhv::HvOwnerLeaseV2& legacy) {
-    auto first = legacy;
-    auto current = legacy;
-    auto last_identity = legacy.owner_id;
-    const bool issued = knhv::IssueSyntheticLeaseIdentity(last_identity, first) &&
-                        knhv::IssueSyntheticLeaseIdentity(last_identity, current);
-    Check(state, "synthetic lease identities change at each successful issuance",
-          issued && first.owner_id > legacy.owner_id && current.owner_id > first.owner_id &&
-              first.generation == legacy.generation && current.generation == legacy.generation &&
-              current.flags == legacy.flags && knhv::IsOwnerLeaseV2Valid(&current));
-    Check(state, "legacy and previous lease identities cannot release the current lease",
-          !knhv::MatchesIssuedLease(current, legacy) &&
-              !knhv::MatchesIssuedLease(current, first) && knhv::MatchesIssuedLease(current, current));
+void CheckHardwareLeaseIntegrity(
+    TestState& state, const knhv::HvOwnerLeaseV2& lease,
+    const knhv::HvCapabilitySnapshotV2& capabilities) {
+    auto invalid = lease;
+    invalid.owner_id = 0;
+    Check(state, "hardware lease requires a nonzero owner identity",
+          !knhv::IsOwnerLeaseV2Valid(&invalid));
+    invalid = lease;
+    invalid.generation = 0;
+    Check(state, "hardware lease requires a nonzero generation",
+          !knhv::IsOwnerLeaseV2Valid(&invalid));
+    invalid = lease;
+    invalid.flags &= ~knhv::kLeaseFlagExclusive;
+    Check(state, "hardware lease requires exclusive ownership",
+          !knhv::IsOwnerLeaseV2Valid(&invalid));
+    invalid = lease;
+    invalid.flags |= knhv::kLeaseFlagSynthetic;
+    Check(state, "hardware lease cannot acquire a synthetic flag",
+          !knhv::IsOwnerLeaseV2Valid(&invalid));
+    invalid = lease;
+    invalid.flags |= 1U << 31;
+    Check(state, "hardware lease rejects unknown flags",
+          !knhv::IsOwnerLeaseV2Valid(&invalid));
+    invalid = lease;
+    invalid.flags |= knhv::kLeaseFlagReadOnly;
+    Check(state, "hardware lease preserves read-only access",
+          knhv::LeaseMatchesCapabilityV2(&invalid, &capabilities));
 
-    auto hardware = legacy;
-    hardware.mode = static_cast<knhv::u32>(knhv::HvLeaseModeV2::HardwareL0);
-    const auto before = last_identity;
-    Check(state, "unique synthetic lease issuance cannot alter another provider mode",
-          !knhv::IssueSyntheticLeaseIdentity(last_identity, hardware) &&
-              hardware.owner_id == legacy.owner_id && last_identity == before);
-
-    auto last = legacy;
-    auto next = legacy;
-    last_identity = ~knhv::u64{0} - 1U;
-    Check(state, "synthetic lease identity exhaustion cannot wrap or alter the old lease",
-          knhv::IssueSyntheticLeaseIdentity(last_identity, last) && last.owner_id == ~knhv::u64{0} &&
-              !knhv::IssueSyntheticLeaseIdentity(last_identity, next) &&
-              last_identity == last.owner_id && knhv::MatchesIssuedLease(next, legacy));
+    auto unavailable = capabilities;
+    unavailable.state = static_cast<knhv::u32>(
+        knhv::HvProviderStateV2::Blocked);
+    Check(state, "hardware lease no longer matches a blocked owner",
+          !knhv::LeaseMatchesCapabilityV2(&lease, &unavailable));
+    unavailable = capabilities;
+    unavailable.owner_kind =
+        static_cast<knhv::u32>(knhv::HvOwnerKindV2::ExternalL0);
+    unavailable.state = static_cast<knhv::u32>(
+        knhv::HvProviderStateV2::Conflict);
+    Check(state, "hardware lease cannot match an external owner",
+          !knhv::LeaseMatchesCapabilityV2(&lease, &unavailable));
 }
 
 void CheckV2Shape(TestState& state) {
@@ -83,6 +94,11 @@ void CheckV2Shape(TestState& state) {
     unknown.policy_features |= 1ULL << 63;
     Check(state, "v2 rejects unknown policy bits",
           !knhv::IsCapabilitySnapshotV2Valid(&unknown));
+
+    auto synthetic_policy = snapshot;
+    synthetic_policy.policy_features |= knhv::kPolicySyntheticOnly;
+    Check(state, "hardware owner cannot carry a software-only policy",
+          !knhv::IsCapabilitySnapshotV2Valid(&synthetic_policy));
 }
 
 void CheckReleaseRequestBounds(TestState& state) {
@@ -91,11 +107,17 @@ void CheckReleaseRequestBounds(TestState& state) {
     request.version = knhv::kAbiV2Version;
     request.session = {41U, 7U, 0U};
     request.lease = {sizeof(request.lease), knhv::kAbiV2Version, 42U, 7U,
-                     static_cast<knhv::u32>(knhv::HvLeaseModeV2::SyntheticLab),
-                     knhv::kLeaseFlagSynthetic};
+                     static_cast<knhv::u32>(knhv::HvLeaseModeV2::HardwareL0),
+                     knhv::kLeaseFlagExclusive};
 
     Check(state, "release request accepts the current ABI envelope",
           knhv::IsReleaseLeaseV2RequestValid(request, sizeof(request)));
+    auto removed = request;
+    removed.lease.mode =
+        static_cast<knhv::u32>(knhv::HvLeaseModeV2::SyntheticLab);
+    removed.lease.flags = knhv::kLeaseFlagSynthetic;
+    Check(state, "release request rejects a removed software lease",
+          !knhv::IsReleaseLeaseV2RequestValid(removed, sizeof(removed)));
     Check(state, "release request rejects an incomplete fixed header",
           !knhv::IsReleaseLeaseV2RequestValid(request, sizeof(request) - 1U));
 
@@ -131,7 +153,9 @@ void CheckProviderModes(TestState& state) {
               response.provider == knhv::HvProviderKind::BootL0Interposer &&
               response.lease.mode ==
                   static_cast<knhv::u32>(knhv::HvLeaseModeV2::HardwareL0) &&
+              response.lease.owner_id == hardware.session.client_id &&
               knhv::LeaseMatchesCapabilityV2(&response.lease, &boot_v2));
+    CheckHardwareLeaseIntegrity(state, response.lease, boot_v2);
 
     knhv::HvCapabilitySnapshot external = boot;
     external.status_flags &= ~(knhv::kFlagKnhvBootL0Active |
@@ -164,13 +188,66 @@ void CheckProviderModes(TestState& state) {
     knhv::HvProviderRequestV2 lab = Request(knhv::HvLeaseModeV2::SyntheticLab);
     lab.required_provider_features = knhv::kCapNestedVmx;
     lab.flags = knhv::kRequestFlagReadOnly;
-    Check(state, "v2 marks the software lease as synthetic",
+    Check(state, "v2 keeps software snapshots blocked for diagnostics",
+          knhv::IsCapabilitySnapshotV2Valid(&synthetic_v2) &&
+              synthetic_v2.owner_kind == static_cast<knhv::u32>(
+                  knhv::HvOwnerKindV2::SyntheticLab) &&
+              synthetic_v2.state == static_cast<knhv::u32>(
+                  knhv::HvProviderStateV2::Blocked));
+    Check(state, "v2 rejects the removed software provider mode",
           knhv::SelectProviderV2(&lab, &synthetic_v2, &response) ==
+              knhv::HvStatus::UnsupportedMode &&
+              response.provider == knhv::HvProviderKind::None &&
+              response.lease.owner_id == 0 && response.lease.generation == 0);
+    Check(state, "software snapshots cannot authorize hardware leases",
+          knhv::SelectProviderV2(&hardware, &synthetic_v2, &response) ==
+              knhv::HvStatus::NestedUnavailable &&
+              response.provider == knhv::HvProviderKind::None &&
+              response.lease.owner_id == 0);
+    for (const auto state_value : {knhv::HvProviderStateV2::Available,
+                                   knhv::HvProviderStateV2::Active}) {
+        auto forged = synthetic_v2;
+        forged.state = static_cast<knhv::u32>(state_value);
+        Check(state, "software snapshots cannot claim an executable state",
+              !knhv::IsCapabilitySnapshotV2Valid(&forged));
+    }
+    const knhv::HvOwnerLeaseV2 removed{
+        sizeof(removed), knhv::kAbiV2Version, 41U, 7U,
+        static_cast<knhv::u32>(knhv::HvLeaseModeV2::SyntheticLab),
+        knhv::kLeaseFlagSynthetic};
+    Check(state, "removed software leases cannot validate or match an owner",
+          !knhv::IsOwnerLeaseV2Valid(&removed) &&
+              !knhv::LeaseMatchesCapabilityV2(&removed, &synthetic_v2));
+}
+
+void CheckLegacySoftwareSnapshots(TestState& state) {
+    auto capabilities = BootCapabilities();
+    capabilities.status_flags |= knhv::kFlagNestedVmx;
+    knhv::HvProviderRequest request{};
+    request.version = knhv::kAbiVersion;
+    request.size = sizeof(request);
+    request.mode = knhv::HvMode::CooperativeL1;
+    request.identity_verified = 1;
+    knhv::HvProviderKind selected = knhv::HvProviderKind::None;
+    Check(state, "legacy cooperative selection still requires a KNHV owner",
+          knhv::SelectProvider(&request, &capabilities, &selected) ==
               knhv::HvStatus::Success &&
-              response.lease.owner_id == lab.session.client_id &&
-              (response.lease.flags & knhv::kLeaseFlagSynthetic) != 0 &&
-              !knhv::LeaseMatchesCapabilityV2(&response.lease, &boot_v2));
-    CheckSyntheticLeaseIdentities(state, response.lease);
+              selected == knhv::HvProviderKind::CooperativeL1);
+    request.identity_verified = 0;
+    Check(state, "legacy cooperative selection rejects an unverified identity",
+          knhv::SelectProvider(&request, &capabilities, &selected) ==
+              knhv::HvStatus::NestedUnavailable);
+    request.identity_verified = 1;
+    capabilities.status_flags |= knhv::kFlagSyntheticSnapshot;
+    for (const auto mode : {knhv::HvMode::CooperativeL1,
+                            knhv::HvMode::NativeExclusiveBaseline,
+                            knhv::HvMode::BootL0Interposer}) {
+        request.mode = mode;
+        Check(state, "legacy selection rejects synthetic capability snapshots",
+              knhv::SelectProvider(&request, &capabilities, &selected) ==
+                  knhv::HvStatus::NestedUnavailable &&
+                  selected == knhv::HvProviderKind::None);
+    }
 }
 
 void CheckProviderFuzzEdges(TestState& state) {
@@ -199,6 +276,18 @@ void CheckProviderFuzzEdges(TestState& state) {
     Check(state, "v2 rejects unknown request flags",
           knhv::SelectProviderV2(&request, &capabilities, &response) ==
               knhv::HvStatus::InvalidParameter);
+    request = Request(knhv::HvLeaseModeV2::HardwareL0);
+    request.session.client_id = 0;
+    Check(state, "v2 cannot grant a lease to an empty client identity",
+          knhv::SelectProviderV2(&request, &capabilities, &response) ==
+              knhv::HvStatus::InvalidParameter &&
+              response.lease.owner_id == 0);
+    request = Request(knhv::HvLeaseModeV2::HardwareL0);
+    request.session.generation = 0;
+    Check(state, "v2 cannot grant a lease to an unbound client generation",
+          knhv::SelectProviderV2(&request, &capabilities, &response) ==
+              knhv::HvStatus::InvalidParameter &&
+              response.lease.owner_id == 0);
 
     knhv::HvOwnerLeaseV2 lease = {};
     lease.size = sizeof(lease);
@@ -217,6 +306,7 @@ void RunProviderV2Contract(TestState& state) {
     CheckV2Shape(state);
     CheckReleaseRequestBounds(state);
     CheckProviderModes(state);
+    CheckLegacySoftwareSnapshots(state);
     CheckProviderFuzzEdges(state);
 }
 

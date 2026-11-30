@@ -98,7 +98,6 @@ public:
 
 private:
     friend class EptInvalidationUpdate;
-    friend class NestedExecutionTracker;
     enum class State { Empty, Open, Draining, ReplacementDraining, Frozen, Published, Retired };
     bool IsAdmissionOpen() const;
     bool CanRelease(const EptGenerationReference& reference) const;

@@ -216,40 +216,6 @@ bool BuildNestedLayerOfferFromProfile(const NestedRuntimeProfile* profile,
     return IsNestedLayerOfferValid(offer);
 }
 
-bool BuildSyntheticNestedAdmission(u64 generation,
-                                   NestedAdmissionDecision* decision) {
-    if (decision == nullptr) return false;
-    InitializeDecision(decision);
-    if (generation == 0) return false;
-
-    NestedLayerOffer offer = {};
-    offer.size = sizeof(offer);
-    offer.version = kNestedLayerContractVersion;
-    offer.layer = 0;
-    offer.flags = kNestedLayerEngineReady | kNestedLayerSynthetic;
-    offer.generation = generation;
-    offer.exposed_features = kNestedRuntimeRequiredFeatures;
-    offer.exposed_ept_vpid_caps = kNestedRuntimeRequiredEptVpidCaps;
-    if (!IsNestedLayerOfferValid(&offer)) return false;
-
-    NestedAdmissionRequest request = {};
-    request.size = sizeof(request);
-    request.version = kNestedLayerContractVersion;
-    request.child_layer = 1;
-    request.flags = kNestedAdmissionAllowSynthetic;
-    request.expected_generation = generation;
-    request.required_features = kNestedRuntimeRequiredFeatures;
-    request.required_ept_vpid_caps = kNestedRuntimeRequiredEptVpidCaps;
-    if (EvaluateNestedAdmission(&offer, &request, decision) !=
-            NestedAdmissionState::Admitted ||
-        !IsNestedAdmissionDecisionValid(decision) ||
-        (decision->flags & kNestedAdmissionDecisionSynthetic) == 0) {
-        InitializeDecision(decision);
-        return false;
-    }
-    return true;
-}
-
 NestedAdmissionState EvaluateNestedAdmission(
     const NestedLayerOffer* offer, const NestedAdmissionRequest* request,
     NestedAdmissionDecision* decision) {
@@ -270,8 +236,7 @@ NestedAdmissionState EvaluateNestedAdmission(
         return Block(decision, NestedAdmissionReason::DepthInvalid,
                      request->child_layer, offer->generation);
     }
-    if ((offer->flags & kNestedLayerSynthetic) != 0 &&
-        (request->flags & kNestedAdmissionAllowSynthetic) == 0) {
+    if ((offer->flags & kNestedLayerSynthetic) != 0) {
         return Block(decision, NestedAdmissionReason::SyntheticNotAllowed,
                      request->child_layer, offer->generation);
     }
@@ -303,9 +268,7 @@ NestedAdmissionState EvaluateNestedAdmission(
 
     decision->state = static_cast<u32>(NestedAdmissionState::Admitted);
     decision->reason = static_cast<u32>(NestedAdmissionReason::None);
-    decision->flags = (offer->flags & kNestedLayerSynthetic) != 0
-                          ? kNestedAdmissionDecisionSynthetic
-                          : 0U;
+    decision->flags = 0U;
     decision->effective_features = available_features;
     decision->effective_ept_vpid_caps = available_ept_vpid_caps;
     return NestedAdmissionState::Admitted;

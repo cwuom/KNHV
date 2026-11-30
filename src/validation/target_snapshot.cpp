@@ -89,9 +89,13 @@ bool IsOwnerActionForProfile(TargetEvidenceProfile profile,
                    gate.status == HvStatus::IncompatibleProvider &&
                    owner == HvOwnerKindV2::ExternalL0;
         case TargetEvidenceProfile::SyntheticLab:
-            return action == OwnerGateAction::UseSynthetic &&
-                   gate.status == HvStatus::Success &&
-                   owner == HvOwnerKindV2::SyntheticLab;
+            // offline fixture identity does not grant runtime ownership
+            return action == OwnerGateAction::Block &&
+                   gate.status == HvStatus::NestedUnavailable &&
+                   gate.reason == static_cast<u32>(
+                       OwnerGateReason::ProviderUnavailable) &&
+                   owner == HvOwnerKindV2::SyntheticLab &&
+                   gate.flags == 0 && gate.generation != 0;
         default:
             return false;
     }

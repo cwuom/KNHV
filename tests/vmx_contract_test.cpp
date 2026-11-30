@@ -44,7 +44,6 @@ int wmain(int argc, wchar_t** argv) {
     RunInterruptModelContract(state);
     RunNestedAdmissionContract(state);
     RunGuestMemoryWalkContract(state);
-    RunSyntheticGuestBackingContract(state);
     RunVmxArchSemanticsContract(state);
     RunNativeSelectorSnapshotContract(state);
     RunNativeVmcsSwitchContract(state);
@@ -108,10 +107,7 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeNestedReleaseContract(options.root, state);
     RunNativeRestoreContract(state);
     RunLaunchRejectionContract(options.root, state);
-    RunNestedExecutionContract(state);
     RunNestedEntryContract(state);
-    RunSyntheticReflectionContract(state);
-    RunNestedExitPacketContract(state);
     if (options.hardware) RunHardwareContract(state);
     if (options.signature || options.runtime || options.driver_explicit) {
         RunArtifactContract(options.root, options.driver, state);

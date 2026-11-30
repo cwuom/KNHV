@@ -1,5 +1,4 @@
 #include "test_support.h"
-#include "resident_probe_session.h"
 
 #include <algorithm>
 #include <array>
@@ -11,85 +10,6 @@ namespace {
 std::string Source(const fs::path& root, std::string_view relative,
                    TestState& state) {
     return ReadText(root / relative, state);
-}
-
-void CheckResidentProbeCompletion(TestState& state) {
-    using knhv::DecideResidentProbeCompletion;
-    using State = knhv::KnHvClientSessionState;
-    using Action = knhv::ResidentProbeCompletion;
-    Check(state, "resident preparation publishes on the original open reservation",
-          DecideResidentProbeCompletion(State::Preparing, true, true) == Action::Publish);
-    Check(state, "a closed file or changed binding cannot publish a resident preparation",
-          DecideResidentProbeCompletion(State::Preparing, false, true) == Action::Discard &&
-              DecideResidentProbeCompletion(State::Preparing, true, false) == Action::Discard);
-    Check(state, "only the original preparation can return its cancelled slot",
-          DecideResidentProbeCompletion(State::Cancelled, false, true) == Action::Cancel &&
-              DecideResidentProbeCompletion(State::Cancelled, false, false) == Action::Discard);
-    Check(state, "an old preparation cannot modify an empty or published slot",
-          DecideResidentProbeCompletion(State::Empty, true, true) == Action::Discard &&
-              DecideResidentProbeCompletion(State::Published, true, true) == Action::Discard);
-}
-
-void CheckResidentProbeReleaseLog(TestState& state) {
-    using namespace knhv;
-    ResidentProbeReleaseLog evidence = {};
-    evidence.Record({{1, 9, 0}, ResidentProbeReleasePath::Explicit, true});
-    for (u32 index = 1; index < kResidentProbeReleaseCapacity; ++index) {
-        evidence.Record({{index + 1U, 9, 0}, ResidentProbeReleasePath::Cleanup, false});
-    }
-    const auto& first = evidence.records[0];
-    const auto& last = evidence.records[kResidentProbeReleaseCapacity - 1U];
-    Check(state, "resident release log preserves actual results through its full capacity",
-          evidence.count == kResidentProbeReleaseCapacity && !evidence.overflow &&
-              first.key.client_id == 1 && first.released &&
-              last.key.client_id == kResidentProbeReleaseCapacity &&
-              last.path == ResidentProbeReleasePath::Cleanup && !last.released);
-    evidence.Record({{99, 9, 0}, ResidentProbeReleasePath::Unload, true});
-    Check(state, "resident release log marks overflow without overwriting evidence",
-          evidence.count == kResidentProbeReleaseCapacity && evidence.overflow &&
-              first.key.client_id == 1 && last.key.client_id == kResidentProbeReleaseCapacity);
-}
-
-void CheckResidentProbeAllocationRelease(TestState& state) {
-    using namespace knhv;
-    struct Allocation {
-        const ResidentProbeReleaseLog* log;
-        u32 releases;
-        u32 records_at_release;
-    };
-    const auto release = +[](Allocation* probe) {
-        probe->records_at_release = probe->log->count;
-        ++probe->releases;
-    };
-    ResidentProbeReleaseLog evidence = {};
-    const HvSessionKey key{11, 4, 0};
-    constexpr ResidentProbeReleasePath paths[] = {
-        ResidentProbeReleasePath::Explicit, ResidentProbeReleasePath::Cleanup,
-        ResidentProbeReleasePath::Unload, ResidentProbeReleasePath::Discarded};
-    for (auto path : paths) {
-        Allocation probe{&evidence, 0, 0};
-        Allocation* owned = &probe;
-        const u32 before = evidence.count;
-        ReleaseResidentProbeAllocation(owned, release, key, path, evidence);
-        const auto& receipt = evidence.records[before];
-        Check(state, "software pool release precedes the receipt for this session and path",
-              probe.releases == 1 && probe.records_at_release == before && owned == nullptr &&
-                  evidence.count == before + 1 && !evidence.overflow && receipt.released &&
-                  receipt.path == path && receipt.key.client_id == key.client_id &&
-                  receipt.key.generation == key.generation);
-        ReleaseResidentProbeAllocation(owned, release, key, path, evidence);
-        Check(state, "an already cleared owner cannot return the allocation again",
-              probe.releases == 1 && evidence.count == before + 1);
-    }
-    while (evidence.count < kResidentProbeReleaseCapacity) {
-        evidence.Record({key, ResidentProbeReleasePath::Cleanup, true});
-    }
-    Allocation probe{&evidence, 0, 0};
-    Allocation* owned = &probe;
-    ReleaseResidentProbeAllocation(owned, release, key, ResidentProbeReleasePath::Unload, evidence);
-    Check(state, "release evidence overflow cannot prevent a software allocation from being freed",
-          probe.releases == 1 && owned == nullptr && evidence.overflow &&
-              evidence.count == kResidentProbeReleaseCapacity);
 }
 
 void CheckLineLimits(const fs::path& root, TestState& state) {
@@ -168,20 +88,17 @@ void CheckProjectIdentity(const fs::path& root, TestState& state) {
     Check(state, "README documents the current project name and layout",
           Contains(readme, "# KNHV") && Contains(readme, "src/core") &&
               Contains(readme, "src/vmx") && Contains(readme, "KNHV.sys"));
-    Check(state, "nested driver targets remain independently buildable",
-          Contains(cmake, "KNHV_BUILD_NESTED_DRIVERS") &&
-              Contains(cmake, "KNHV_Control") &&
-              Contains(cmake, "KNHV_NestedTest") &&
-              Contains(cmake, "KNHV-Control") &&
-              Contains(cmake, "KNHV-NestedTest"));
-    const std::string nested_probe =
-        Source(root, "HV_PROBE_TESTER/nested_probe.cpp", state);
-    Check(state, "nested probe uses the public device ABI",
-          Contains(cmake, "KNHV_NestedProbe") &&
-              Contains(presets, "KNHV_NestedProbe") &&
-              Contains(nested_probe, "CreateFileW") &&
-              Contains(nested_probe, "IOCTL_KNHV_NESTED_INSTRUCTION") &&
-              Contains(nested_probe, "IOCTL_KNHV_REFLECT_EXIT"));
+    Check(state, "retired software nested products are absent from the build",
+          !Contains(cmake, "KNHV_BUILD_NESTED_DRIVERS") &&
+              !Contains(cmake, "wdk_add_driver(KNHV_Control") &&
+              !Contains(cmake, "wdk_add_driver(KNHV_NestedTest") &&
+              !Contains(cmake, "add_executable(KNHV_NestedProbe") &&
+              !Contains(presets, "KNHV_Control") &&
+              !Contains(presets, "KNHV_NestedTest") &&
+              !Contains(presets, "KNHV_NestedProbe") &&
+              !fs::exists(root / "src/control/control_device.cpp") &&
+              !fs::exists(root / "src/test_driver/nested_test_driver.cpp") &&
+              !fs::exists(root / "HV_PROBE_TESTER/nested_probe.cpp"));
     const std::string native_probe =
         Source(root, "HV_PROBE_TESTER/native_vmx_probe.cpp", state);
     Check(state, "native probe is named and classified by the build",
@@ -228,155 +145,37 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
     const std::string native_bridge =
         Source(root, "src/vmx/nested_vmx_bridge.cpp", state);
     const std::string boot = Source(root, "src/boot/boot_contract.cpp", state);
-    const std::string control =
-        Source(root, "src/control/control_device.cpp", state);
-    const std::string ioctl =
-        Source(root, "src/include/knhv_control_ioctl.h", state);
-    const std::string readme = Source(root, "README.md", state);
-    Check(state, "isolated nested session binds its own paging backing",
-          Contains(control, "BindSyntheticGuestBacking(") &&
-              !Contains(control, "*guest_physical = linear;"));
-    Check(state, "isolated backing is allocated in complete pages before device publication",
-          ContainsInOrder(control,
-              {"NTSTATUS InitializeControlDriver", "if (nested_test_driver != FALSE)",
-               "ExAllocatePool2(", "POOL_FLAG_NON_PAGED",
-               "sizeof(SyntheticGuestPagePool)", "STATUS_INSUFFICIENT_RESOURCES",
-               "SyntheticGuestPagePool)->slots",
-               "IoCreateSymbolicLink", "FreeSyntheticGuestPages(*extension)",
-               "IoDeleteDevice(device)", "~DO_DEVICE_INITIALIZING"}) &&
-          ContainsInOrder(control,
-              {"bool InitializeNestedSession", "session - extension.sessions",
-               "InitializeSyntheticGuestBacking(session->guest_memory",
-               "extension.synthetic_guest_pages[slot]", "BindSyntheticGuestBacking"}));
-    Check(state, "isolated backing is reset at session retirement before freeing its pool",
-          ContainsInOrder(control,
-              {"void ResetClientSession", "ResetSyntheticGuestBacking(session->guest_memory)",
-               "RtlZeroMemory(session, sizeof(*session))"}) &&
-          ContainsInOrder(control,
-              {"void KnHvUnloadControlDriver", "IoReleaseRemoveLockAndWait",
-               "ReleaseAllSessions(extension)", "FreeSyntheticGuestPages(*extension)",
-               "IoDeleteDevice(device)"}));
-    const std::string test_driver =
-        Source(root, "src/test_driver/nested_test_driver.cpp", state);
-    Check(state, "isolated EPT self-test reads back from the owned table destinations",
-          ContainsInOrder(test_driver,
-              {"bool ReadResidentProbeEntry", "index = kVmxProbePayloadPageCount",
-               "storage.inventory.pages[index].backing_physical",
-               "physical - base >= PAGE_SIZE", "ResidentPage(storage, index)",
-               "RtlCopyMemory(destination, page + (physical - base), length)",
-               "NTSTATUS VerifyResidentProbeTables", "auto& inventory = storage.inventory",
-               "inventory.identity = identity", "auto& frames = storage.frames",
-               "MmGetPhysicalAddress(ResidentPage(storage, index))",
-               "BuildVmxProbeEptImage", "address.physical_bits, frames, storage.image)",
-               "RtlCopyMemory(storage.ept_tables[level]",
-               "storage.image.entries[level], PAGE_SIZE",
-               "const Ept12Memory readback{&storage, ReadResidentProbeEntry}",
-               "storage.space.max_physical_address_bits = address.physical_bits",
-               "storage.nx_supported = address.nx == VmxProbeNxState::Supported",
-               "const VmxProbeResidentBacking backing{inventory, storage.image, frames, storage.space",
-               "storage.guest_tables, readback, FindResidentProbePayload",
-               "storage.nx_supported",
-               "VerifyVmxProbePreparedBacking(backing, identity, storage.image.ept_pointer,",
-               "kSelfCheckTicket, storage.payload[kCodePageIndex], storage.payload[kResultPageIndex]"}) &&
-              !Contains(test_driver, "MmMapIoSpace") && !Contains(test_driver, "__vmx"));
-    Check(state, "isolated EPT self-test releases its temporary pages before device publication",
-          ContainsInOrder(test_driver,
-              {"ResidentProbeSelftestResult PrepareResidentProbe(",
-               "PrepareVmxProbePayload(kSelfCheckTicket, storage.payload[kCodePageIndex]",
-               "storage.payload[kResultPageIndex]",
-               "PrepareVmxProbeGuestTables(storage.guest_tables)",
-               "VerifyVmxProbeGuestTranslations(space, storage.guest_tables)",
-               "VerifyResidentProbeTables(storage, space, identity, result)",
-               "ExAllocatePool2(POOL_FLAG_NON_PAGED", "void FreeResidentProbe",
-               "ExFreePoolWithTag(pool, kProbeReadbackTag)",
-               "ResidentProbeSelftestResult RunResidentProbeSelftest(const VmxProbeCapabilityObservation&",
-               "identity{kSelfCheckSession, address.generation, address.logical_index}",
-               "AllocateResidentProbe()", "PrepareResidentProbe(*storage, identity, observation)",
-               "FreeResidentProbe(*storage)",
-               "NTSTATUS DriverEntry", "CaptureVmxProbeCapabilityObservation(kSelfCheckGeneration)",
-               "RunResidentProbeSelftest(observation)",
-               "return knhv::KnHvInitializeControlDriver"}));
-    Check(state, "isolated VMCS preparation uses a separately owned page and the same CPU sample",
-          ContainsInOrder(test_driver,
-              {"UCHAR ept_tables", "VmxProbeVmcsPage vmcs", "VmxProbeEptImage image",
-               "offsetof(KnHvSoftwareResidentProbe, vmcs) == kResidentPageCount * PAGE_SIZE",
-               "NTSTATUS PrepareResidentVmcsPage", "MmGetPhysicalAddress(&storage.vmcs)",
-               "VmxProbeVmcsBacking vmcs{storage.vmcs_frame, observation, storage.vmcs}",
-               "PrepareVmxProbeVmcsPage(observation, storage.inventory",
-               "VerifyUnexposedVmxProbeVmcs(vmcs, storage.inventory)",
-               "KnHvSoftwareResidentProbe* PrepareSessionResidentProbe",
-               "CaptureVmxProbeCapabilityObservation(key.client_id)",
-               "PrepareResidentProbe(*storage, identity, observation)",
-               "probe session VMCS page:"}) && !Contains(test_driver, "__vmx"));
-    Check(state, "failed isolated registration returns the slot without publishing its key",
-          ContainsInOrder(control,
-              {"NTSTATUS HandleRegisterClient", "HvRegisterClientOut response = {}",
-               "!InitializeNestedSession(*extension, session)", "ReleaseClientSession(",
-               "response.status = HvStatus::NestedUnavailable", "} else {",
-               "response.client_id = client_id", "response.generation = generation"}));
-    Check(state, "isolated resident preparation runs between reservation and publication",
-          ContainsInOrder(control,
-              {"bool CompleteResidentProbeRegistration", "prepare(key)", "const bool prepared = staged != nullptr",
-               "KeAcquireSpinLock(&extension.state_lock", "DecideResidentProbeCompletion(session.state",
-               "IsControlFileOpen(owner_file)", "SessionMatchesKey",
-               "session.resident_probe = staged", "KnHvClientSessionState::Published",
-               "ReleaseResidentProbeAllocation(staged", "ResidentProbeReleasePath::Discarded",
-               "ResidentProbeCompletion::Cancel", "ReleaseClientSession(extension, &session)",
-               "KeReleaseSpinLock(&extension.state_lock", "probe session cancelled:"}) &&
-          ContainsInOrder(control,
-              {"NTSTATUS HandleRegisterClient", "AllocateSession(extension, owner_file)",
-               "KeReleaseSpinLock(&extension->state_lock, old_irql);\n    if (",
-               "CompleteResidentProbeRegistration(", "*output = response;"}));
-    Check(state, "file cleanup cancels an in-flight preparation without reusing its slot",
-          ContainsInOrder(control,
-              {"void ReleaseSessionsForFile", "KnHvClientSessionState::Preparing",
-               "KnHvClientSessionState::Cancelled", "ReleaseClientSession"}) &&
-          ContainsInOrder(control,
-              {"KnHvClientSession* FindSession", "KnHvClientSessionState::Published",
-               "session->owner_file == owner_file", "SessionMatchesKey"}));
-    Check(state, "only the isolated driver supplies a resident preparation and release pair",
-          ContainsInOrder(test_driver,
-              {"PrepareSessionResidentProbe", "PrepareResidentProbe", "ReleaseSessionResidentProbe",
-               "KnHvResidentProbeLifecycle", "PrepareSessionResidentProbe, ReleaseSessionResidentProbe",
-               "KnHvInitializeControlDriverWithProbe"}) &&
-          ContainsInOrder(control,
-              {"void ResetClientSession", "session->resident_probe", "resident_lifecycle.release",
-               "RtlZeroMemory(session, sizeof(*session))"}));
-    const auto control_header = Source(root, "src/control/knhv_control_device.h", state);
-    Check(state, "the unloadable control device releases software-owned allocations synchronously",
-          Contains(control_header, "void (*release)(KnHvSoftwareResidentProbe* backing)") &&
-          Contains(control_header, "KnHvSoftwareResidentProbe* resident_probe") &&
-          ContainsInOrder(control,
-              {"void ResetClientSession", "ReleaseResidentProbeAllocation(session->resident_probe",
-               "RtlZeroMemory(session, sizeof(*session))"}) &&
-          ContainsInOrder(test_driver,
-              {"void FreeResidentProbe", "ExFreePoolWithTag(pool, kProbeReadbackTag)",
-               "void ReleaseSessionResidentProbe", "FreeResidentProbe(*backing)"}) &&
-          !Contains(test_driver, "VmxProbeRoundTrip") &&
-          !Contains(test_driver, "TryReleasePages(") &&
-          !Contains(test_driver, "RetainForHardware(") &&
-          !Contains(test_driver, "AuthorizeEntry("));
-    Check(state, "explicit release returns success only after returning the software allocation",
-          ContainsInOrder(control,
-              {"NTSTATUS HandleReleaseSession",
-               "ReleaseClientSession(*extension, session, ResidentProbeReleasePath::Explicit)",
-               "KeReleaseSpinLock(&extension->state_lock, old_irql)",
-               "return SetIrpResult(irp, STATUS_SUCCESS, 0);"}) &&
-          ContainsInOrder(control,
-              {"void ReleaseClientSession", "ResetClientSession(extension, session, path)",
-               "--extension.active_sessions"}));
-    Check(state, "isolated release evidence is emitted only after the device is drained",
-          ContainsInOrder(control,
-              {"void KnHvUnloadControlDriver", "IoReleaseRemoveLockAndWait",
-               "ReleaseAllSessions(extension)", "FreeSyntheticGuestPages(*extension)",
-               "PrintResidentProbeReleases(*extension)", "IoDeleteDevice(device)"}));
-    Check(state, "isolated IOCTL observes operand failures inside its session lock",
-          ContainsInOrder(control,
-              {"const VmxInstruction instruction = input->instruction;",
-               "KeAcquireSpinLock(&extension->state_lock",
-               "DispatchSyntheticInstruction(session->guest_memory",
-               "session->nested_vcpu, session_key, instruction, request_id",
-               "KeReleaseSpinLock(&extension->state_lock"}));
+    const std::string cmake = Source(root, "CMakeLists.txt", state);
+    const std::string support = Source(root, "tests/nested_model_support.cpp", state);
+    const auto driver_begin = cmake.find("set(SOURCES");
+    const auto driver_end = cmake.find("\n)", driver_begin);
+    const bool driver_list_valid = driver_begin != std::string::npos &&
+                                   driver_end != std::string::npos && driver_end > driver_begin;
+    const std::string driver_sources = driver_list_valid
+        ? cmake.substr(driver_begin, driver_end - driver_begin) : std::string{};
+    const auto tests_begin = cmake.find("add_executable(KNHV_ContractTests");
+    const auto tests_end = cmake.find("knhv_set_artifact_layout(KNHV_ContractTests", tests_begin);
+    const bool test_list_valid = tests_begin != std::string::npos &&
+                                 tests_end != std::string::npos && tests_end > tests_begin;
+    const std::string test_sources = test_list_valid
+        ? cmake.substr(tests_begin, tests_end - tests_begin) : std::string{};
+    Check(state, "the hardware driver excludes retired software backends and test support",
+          driver_list_valid && !Contains(driver_sources, "src/control/") &&
+              !Contains(driver_sources, "src/test_driver/") &&
+              !Contains(driver_sources, "nested_execution") &&
+              !Contains(driver_sources, "src/nested/nested_exit.cpp") &&
+              !Contains(driver_sources, "synthetic_exit") &&
+              !Contains(driver_sources, "nested_model_support"));
+    Check(state, "software instruction and reflection helpers exist only in host tests",
+          test_list_valid && Contains(test_sources, "tests/nested_model_support.cpp") &&
+              Contains(support, "DispatchNestedInstruction(") &&
+              Contains(support, "ReflectNestedExit(") &&
+              Contains(support, "BuildSyntheticNestedAdmission(") &&
+              !Contains(instructions, "DispatchNestedInstruction(") &&
+              !Contains(instructions, "ReflectNestedExit(") &&
+              !Contains(instructions, "commit_entry") &&
+              !Contains(admission_source, "BuildSyntheticNestedAdmission(") &&
+              !Contains(vmcs, "CurrentSyntheticReflectionTarget("));
     Check(state, "nested ABI is versioned and size checked",
           Contains(abi, "kAbiVersion") &&
               Contains(abi, "IsVersionedBufferValid") &&
@@ -392,7 +191,7 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
     Check(state, "nested instruction dispatch separates VMfail and #UD",
           Contains(instructions, "Vmxon") &&
               Contains(instructions, "InjectUndefinedInstruction") &&
-              Contains(instructions, "ReflectNestedExit"));
+              Contains(instructions, "DispatchNestedInstructionWithoutEntryCommit"));
     Check(state, "nested instruction ABI validates opcode operand shapes",
           Contains(nested, "kInstructionSourceIsMemory") &&
               Contains(instructions, "IsVmxInstructionShapeValid") &&
@@ -402,7 +201,8 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
           Contains(nested, "BindNestedAdmission") &&
               Contains(nested, "IsNestedAdmissionActive") &&
               Contains(instructions, "HvStatus::NestedUnavailable") &&
-              Contains(control, "BuildSyntheticNestedAdmission"));
+              Contains(native_bridge, "BuildManagementNestedAdmission") &&
+              Contains(native_bridge, "BindNestedAdmission"));
     Check(state, "nested instructions honor per-feature admission masks",
           Contains(admission_header, "IsNestedAdmissionFeatureGranted") &&
               Contains(admission_source, "required_ept_vpid_caps") &&
@@ -439,91 +239,9 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
     Check(state, "BootL0 contract records owner uniqueness and recovery",
           Contains(boot, "owner_count") && Contains(boot, "Recovery") &&
               Contains(boot, "HandoffWindows"));
-    Check(state, "control device uses buffered IO and a restricted ACL",
-          Contains(ioctl, "METHOD_BUFFERED") &&
-              Contains(control, "SDDL_DEVOBJ_SYS_ALL_ADM_ALL") &&
-              Contains(control, "IoAcquireRemoveLock") &&
-              Contains(control, "VersionedInputFits") &&
-              Contains(ioctl, "IOCTL_KNHV_RELEASE_SESSION") &&
-              Contains(control, "KnHvDispatchUnsupported") &&
-              Contains(control, "owner_file") &&
-              Contains(control, "ReleaseSessionsForFile") &&
-              Contains(control, "ReadPointerAcquire(&file->FsContext) == file") &&
-              ContainsInOrder(control,
-                  {"NTSTATUS KnHvDispatchDeviceControl", "!IsControlFileOpen(owner_file)",
-                   "switch (stack->Parameters.DeviceIoControl.IoControlCode)"}));
-    Check(state, "control cleanup retires the file before returning its sessions",
-          Contains(control, "MajorFunction[IRP_MJ_CLEANUP] = KnHvDispatchCleanupOrClose") &&
-              Contains(control, "MajorFunction[IRP_MJ_CLOSE] = KnHvDispatchCleanupOrClose") &&
-              ContainsInOrder(control,
-                  {"NTSTATUS KnHvDispatchCleanupOrClose", "IoAcquireRemoveLock(",
-                   "KeAcquireSpinLock(&extension->state_lock", "IsControlFileOpen(owner_file)",
-                   "InterlockedExchangePointer(&owner_file->FsContext, nullptr)",
-                   "ReleaseSessionsForFile(extension, owner_file)",
-                   "KeReleaseSpinLock(&extension->state_lock", "IoReleaseRemoveLock(",
-                   "return CompleteIrp(irp, result, 0);"}));
-    Check(state, "client registration revalidates its file while owning the session lock",
-          ContainsInOrder(control,
-              {"NTSTATUS HandleRegisterClient", "KeAcquireSpinLock(&extension->state_lock",
-               "!IsControlFileOpen(owner_file)", "KeReleaseSpinLock(&extension->state_lock",
-               "return SetIrpResult(irp, STATUS_INVALID_HANDLE", "AllocateSession(extension, owner_file)"}));
-    Check(state, "nested runtime status is exposed as a read-only contract",
-          Contains(ioctl, "IOCTL_KNHV_QUERY_NESTED_RUNTIME") &&
-              Contains(ioctl, "HvQueryNestedRuntimeOut") &&
-              Contains(control, "HandleQueryNestedRuntime") &&
-              Contains(control, "ClassifyNestedRuntimeProfile") &&
-              Contains(control, "InitializeNestedRuntimeProfile"));
-    Check(state, "large session cleanup avoids stack temporaries",
-          Contains(control, "RtlZeroMemory(session, sizeof(*session));") &&
-              !Contains(control, "extension->sessions[index] = {};") &&
-              !Contains(control, "*session = {};"));
     Check(state, "nested vcpu initialization avoids stack temporaries",
           Contains(vmcs, "bytes[index] = 0;") &&
               !Contains(vmcs, "*vcpu = {};"));
-    const std::size_t handler_begin = control.find("NTSTATUS HandleQueryCaps");
-    const std::size_t dispatch_begin =
-        control.find("extern \"C\" NTSTATUS KnHvDispatchCreate");
-    const bool handlers_defer_completion =
-        handler_begin != std::string::npos &&
-        dispatch_begin != std::string::npos && dispatch_begin > handler_begin &&
-        control.substr(handler_begin, dispatch_begin - handler_begin)
-                .find("CompleteIrp") == std::string::npos;
-    Check(state, "remove lock is released before IRP completion",
-          handlers_defer_completion &&
-              ContainsInOrder(control,
-                              {"const ULONG_PTR information = irp->IoStatus.Information;",
-                               "IoReleaseRemoveLock(&extension->remove_lock, irp);",
-                               "return CompleteIrp(irp, result, information);"}));
-
-    const std::string control_inf =
-        Source(root, "drivers/control/KNHV-Control.inf", state);
-    const std::string nested_inf =
-        Source(root, "drivers/nested_test/KNHV-NestedTest.inf", state);
-    Check(state, "the two driver packages have separate services",
-          Contains(control_inf, "AddService=KNHV-Control") &&
-              Contains(nested_inf, "AddService=KNHV-NestedTest") &&
-              Contains(control_inf, "KNHV-Control.cat") &&
-              Contains(nested_inf, "KNHV-NestedTest.cat"));
-    Check(state, "auxiliary driver packages run from the Driver Store",
-          Contains(control_inf, "PnpLockdown=1") &&
-              Contains(control_inf, "DriverCopyFiles=13") &&
-              Contains(control_inf, "ServiceBinary=%13%\\KNHV-Control.sys") &&
-              Contains(nested_inf, "PnpLockdown=1") &&
-              Contains(nested_inf, "DriverCopyFiles=13") &&
-              Contains(nested_inf,
-                       "ServiceBinary=%13%\\KNHV-NestedTest.sys"));
-    Check(state, "auxiliary drivers do not execute physical VMXON",
-          Contains(control, "MakeFallbackCapabilitySnapshot") &&
-              !Contains(control, "__vmx_on") &&
-              !Contains(control, "__writemsr"));
-    Check(state, "synthetic nested capability is laboratory-only",
-          Contains(readme, "kFlagSyntheticSnapshot") &&
-              Contains(readme, "laboratory-only") &&
-              Contains(readme, "file-object binding") &&
-              Contains(readme, "does not verify") &&
-              Contains(control, "synthetic_model") &&
-              Contains(control, "virtualization_ready") &&
-              Contains(control, "!synthetic_model"));
 }
 
 void CheckModuleBoundaries(const fs::path& root, TestState& state) {
@@ -892,7 +610,7 @@ void CheckBenchmarkContract(const fs::path& root, TestState& state) {
         Source(root, "tools/Build-Driver.ps1", state);
     const std::string run_script =
         Source(root, "tools/Run-Benchmarks.ps1", state);
-    const std::string readme = Source(root, "README.md", state);
+    const std::string documentation = Source(root, "docs/validation.md", state);
     const std::string common = Source(root, "benchmarks/bench_common.cpp", state);
     const std::string provenance =
         Source(root, "cmake/WriteBenchmarkProvenance.cmake", state);
@@ -907,7 +625,7 @@ void CheckBenchmarkContract(const fs::path& root, TestState& state) {
         targets_present = targets_present && Contains(cmake, name);
         artifacts_documented =
             artifacts_documented && Contains(build_script, std::string(name) + ".exe") &&
-            Contains(readme, std::string(name) + ".exe");
+            Contains(documentation, std::string(name) + ".exe");
     }
     Check(state, "benchmark targets and artifact layout are explicit",
           targets_present && artifacts_documented);
@@ -923,7 +641,10 @@ void CheckBenchmarkContract(const fs::path& root, TestState& state) {
               !Contains(common, "__vmx") && !Contains(common, "__writemsr") &&
               Contains(common, "knhv-bench-1"));
     Check(state, "benchmark candidate mode fails closed",
-          Contains(common, "KNHVControl") &&
+          !Contains(common, "IOCTL_KNHV_QUERY_CAPS") &&
+              !Contains(common, "DeviceIoControl") &&
+              Contains(common, "native provider capability transport is unavailable") &&
+              Contains(common, "HvStatus::NestedUnavailable") &&
               Contains(common, "KNHV_BOOT_L0") &&
               Contains(common, "not-comparable") &&
               Contains(common, "kExitBlocked"));
@@ -938,7 +659,7 @@ void CheckPreflightContract(const fs::path& root, TestState& state) {
     const std::string cmake = Source(root, "CMakeLists.txt", state);
     const std::string build_script =
         Source(root, "tools/Build-Driver.ps1", state);
-    const std::string readme = Source(root, "README.md", state);
+    const std::string documentation = Source(root, "docs/validation.md", state);
     const std::string common =
         Source(root, "preflight/preflight_common.cpp", state);
     const std::string header = Source(root, "preflight/preflight.h", state);
@@ -947,7 +668,7 @@ void CheckPreflightContract(const fs::path& root, TestState& state) {
               Contains(cmake, "KNHV_Preflight") &&
               Contains(cmake, "preflight/preflight_common.cpp") &&
               Contains(build_script, "KNHV_Preflight.exe") &&
-              Contains(readme, "KNHV_Preflight.exe"));
+              Contains(documentation, "KNHV_Preflight.exe"));
     Check(state, "preflight is read-only and fail-closed",
           Contains(header, "GateState") &&
               Contains(common, "knhv-preflight-1") &&
@@ -955,7 +676,11 @@ void CheckPreflightContract(const fs::path& root, TestState& state) {
               Contains(common, "owner_gate") &&
               Contains(common, "EnumSystemFirmwareTables") &&
               Contains(common, "0x52414D44U") &&
-              Contains(common, "DeviceIoControl") &&
+              !Contains(common, "DeviceIoControl") &&
+              !Contains(common, "IOCTL_KNHV_QUERY_CAPS") &&
+              Contains(common, "native provider capability transport is unavailable") &&
+              Contains(common, "snapshot.device = TriState::No") &&
+              Contains(common, "HvStatus::NestedUnavailable") &&
               Contains(common, "IA32_FEATURE_CONTROL") &&
               Contains(common, "kExitBlocked") &&
               !Contains(common, "__vmx") && !Contains(common, "__writemsr"));
@@ -966,14 +691,14 @@ void CheckCpuMatrixProbeContract(const fs::path& root, TestState& state) {
     const std::string presets = Source(root, "CMakePresets.json", state);
     const std::string build_script =
         Source(root, "tools/Build-Driver.ps1", state);
-    const std::string readme = Source(root, "README.md", state);
+    const std::string documentation = Source(root, "docs/validation.md", state);
     const std::string probe = Source(root, "preflight/cpu_matrix_probe.cpp", state);
     Check(state, "CPU matrix probe has a reproducible executable artifact",
           Contains(cmake, "KNHV_BUILD_CPU_MATRIX") &&
               Contains(cmake, "KNHV_CpuMatrix") &&
               Contains(presets, "KNHV_CpuMatrix") &&
               Contains(build_script, "KNHV_CpuMatrix.exe") &&
-              Contains(readme, "KNHV_CpuMatrix.exe"));
+              Contains(documentation, "KNHV_CpuMatrix.exe"));
     Check(state, "CPU matrix verifies topology as well as per-processor CPUID",
           ContainsInOrder(probe, {"GetCurrentProcessorNumberEx", "SetThreadGroupAffinity",
               "__cpuidex", "GetThreadGroupAffinity", "knhv-cpu-matrix-1", "affinity_restored"}) &&
@@ -1088,76 +813,7 @@ void CheckVmcs02Contract(const fs::path& root, TestState& state) {
               Contains(test, "pointer outside the vCPU table"));
 }
 
-void CheckNestedExecutionContract(const fs::path& root, TestState& state) {
-    const std::string header =
-        Source(root, "src/include/knhv_nested_execution.h", state);
-    const std::string source =
-        Source(root, "src/nested/nested_execution.cpp", state);
-    const std::string test =
-        Source(root, "tests/nested_execution_test.cpp", state);
-    const std::string cmake = Source(root, "CMakeLists.txt", state);
-    Check(state, "nested execution exposes an explicit lifecycle context",
-          Contains(header, "NestedExecutionContext") &&
-              Contains(header, "NestedExecutionState") &&
-              Contains(source, "PrepareNestedExecution") &&
-              Contains(source, "RecordNestedExecutionExit") &&
-              Contains(test, "binds all generations"));
-    Check(state, "nested execution binds EPT, VPID, time, and interrupt state",
-          Contains(header, "kNestedExecutionFlagEptBound") &&
-              Contains(header, "kNestedExecutionFlagVpidBound") &&
-              Contains(header, "kNestedExecutionFlagTimeBound") &&
-              Contains(header, "kNestedExecutionFlagInterruptBound") &&
-              Contains(source, "IsVmcs02EptBindingCompatible") &&
-              Contains(source, "IsVmcs02VpidBindingCompatible") &&
-              Contains(source, "IsNestedTimeStateValid") &&
-              Contains(source, "IsInterruptStateValid"));
-    Check(state, "nested execution rejects stale and quarantined transitions",
-          Contains(source, "GenerationMismatch") &&
-              Contains(source, "QuarantineRequired") &&
-              Contains(test, "stale lifecycle generations") &&
-              Contains(test, "quarantines a live context"));
-    Check(state, "nested execution model is included in every pure target",
-          Contains(cmake, "src/nested/nested_execution.cpp") &&
-              Contains(cmake, "src/include/knhv_nested_execution.h") &&
-              Contains(cmake, "tests/nested_execution_test.cpp"));
-    Check(state, "nested execution model cannot execute physical VMX",
-          !Contains(source, "__vmx") && !Contains(source, "__writemsr") &&
-              !Contains(source, "VMWRITE") && !Contains(source, "VMLAUNCH"));
-}
 
-void CheckNestedExitPacketContract(const fs::path& root, TestState& state) {
-    const std::string header =
-        Source(root, "src/include/knhv_nested_exit.h", state);
-    const std::string source =
-        Source(root, "src/nested/nested_exit.cpp", state);
-    const std::string test =
-        Source(root, "tests/nested_exit_test.cpp", state);
-    const std::string cmake = Source(root, "CMakeLists.txt", state);
-    Check(state, "nested exit packet carries VMCS and generation identity",
-          Contains(header, "NestedExitPacketV2") &&
-              Contains(header, "l0_generation") &&
-              Contains(header, "vmcs02_id") &&
-              Contains(source, "IsNestedExitPacketV2Valid") &&
-              Contains(test, "copies bounded VM-exit metadata"));
-    Check(state, "nested exit packet validates optional architectural fields",
-          Contains(header, "kNestedExitPacketFlagHasInterruption") &&
-              Contains(header, "kNestedExitPacketFlagHasGuestPhysical") &&
-              Contains(source, "IsInterruptionInfoValid") &&
-              Contains(source, "reserved_tail") &&
-              Contains(test, "interruption reserved bits"));
-    Check(state, "nested exit packet reuses the exit policy gate",
-          Contains(header, "EvaluateNestedExitPacketV2") &&
-              Contains(source, "EvaluateExit") &&
-              Contains(source, "GenerationMismatch") &&
-              Contains(test, "quarantined before reflection"));
-    Check(state, "nested exit packet is wired into pure build targets",
-          Contains(cmake, "src/nested/nested_exit.cpp") &&
-              Contains(cmake, "src/include/knhv_nested_exit.h") &&
-              Contains(cmake, "tests/nested_exit_test.cpp"));
-    Check(state, "nested exit packet performs no physical VMX operation",
-          !Contains(source, "__vmx") && !Contains(source, "__writemsr") &&
-              !Contains(source, "VMWRITE") && !Contains(source, "VMLAUNCH"));
-}
 
 void CheckVmcsShadowContract(const fs::path& root, TestState& state) {
     const std::string header =
@@ -1375,13 +1031,8 @@ void CheckVmxCapabilityContract(const fs::path& root, TestState& state) {
           Contains(cmake, "src/vmx/nested_capability_probe.cpp") &&
               Contains(cmake, "src/nested/nested_runtime.cpp") &&
               Contains(cmake, "src/include/knhv_nested_runtime.h"));
-    const std::string isolated_driver =
-        Source(root, "src/test_driver/nested_test_driver.cpp", state);
-    Check(state, "native and isolated paths use the same read-only capability sampler",
+    Check(state, "native sampling preserves CPU binding and restores the original IRQL",
           Contains(probe, "CaptureVmxProbeCapabilityObservation(") &&
-              ContainsInOrder(isolated_driver,
-                  {"CaptureVmxProbeCapabilityObservation(kSelfCheckGeneration)",
-                   "ClassifyVmxProbeCapabilityGaps(observation.sample", "probe control observation:"}) &&
               ContainsInOrder(capture,
                   {"CaptureVmxProbeCapabilityObservation", "KeGetCurrentIrql()",
                    "current > DISPATCH_LEVEL", "KeRaiseIrqlToDpcLevel()",
@@ -1491,13 +1142,13 @@ void CheckWhpBrokerContract(const fs::path& root, TestState& state) {
     const std::string presets = Source(root, "CMakePresets.json", state);
     const std::string build_script =
         Source(root, "tools/Build-Driver.ps1", state);
-    const std::string readme = Source(root, "README.md", state);
+    const std::string documentation = Source(root, "docs/validation.md", state);
     Check(state, "WHP broker target and artifact are explicit",
           Contains(cmake, "KNHV_BUILD_WHP_BROKER") &&
               Contains(cmake, "KNHV_WHPBroker") &&
               Contains(presets, "KNHV_WHPBroker") &&
               Contains(build_script, "KNHV_WHPBroker.exe") &&
-              Contains(readme, "KNHV_WHPBroker.exe"));
+              Contains(documentation, "KNHV_WHPBroker.exe"));
     Check(state, "WHP broker records a bounded capability snapshot",
           Contains(broker, "WHvGetCapability") &&
               Contains(broker, "LoadLibraryExW") &&
@@ -1517,53 +1168,32 @@ void CheckWhpBrokerContract(const fs::path& root, TestState& state) {
 
 void CheckAbiV2Contract(const fs::path& root, TestState& state) {
     const std::string abi = Source(root, "src/include/knhv_abi.h", state);
-    const std::string ioctl =
-        Source(root, "src/include/knhv_control_ioctl.h", state);
     const std::string provider = Source(root, "src/include/knhv_provider.h", state);
     const std::string implementation =
         Source(root, "src/provider/provider_v2.cpp", state);
-    const std::string control =
-        Source(root, "src/control/control_device.cpp", state);
-    const std::string cmake = Source(root, "CMakeLists.txt", state);
-    const std::string probe =
-        Source(root, "HV_PROBE_TESTER/nested_probe.cpp", state);
     Check(state, "ABI v2 exposes bounded capability and lease structures",
           Contains(abi, "kAbiV2Version") &&
               Contains(abi, "HvCapabilitySnapshotV2") &&
               Contains(abi, "HvOwnerLeaseV2") &&
               Contains(abi, "IsAbiV2BufferValid") &&
               Contains(abi, "kAbiV2MaxStructSize"));
-    Check(state, "ABI v2 IOCTLs are explicitly versioned",
-          Contains(ioctl, "IOCTL_KNHV_QUERY_CAPS_V2") &&
-              Contains(ioctl, "IOCTL_KNHV_ACQUIRE_LEASE_V2") &&
-              Contains(ioctl, "IOCTL_KNHV_RELEASE_LEASE_V2"));
     Check(state, "provider v2 selection is shared and fail-closed",
           Contains(provider, "SelectProviderV2") &&
               Contains(provider, "LeaseMatchesCapabilityV2") &&
               Contains(implementation, "RequiredFeaturesKnown") &&
               Contains(implementation, "HardwareOwnerConflict") &&
-              Contains(implementation, "kLeaseFlagSynthetic") &&
               !Contains(implementation, "__vmx") &&
               !Contains(implementation, "__writemsr"));
-    Check(state, "control validates V2 leases and reports current synthetic admission",
-          Contains(cmake, "src/provider/provider_v2.cpp") &&
-              ContainsInOrder(control, {"HandleAcquireLeaseV2", "VersionedV2InputFits",
-                  "if (use_unique_lease) request.flags &= ~kAcquireFlagUniqueSyntheticLease;",
-                  "FindSession(extension, request.session,", "SelectProviderV2(",
-                  "SyntheticSessionAdmissionStatus(", "IssueSyntheticLeaseIdentity(",
-                  "session->lease = output->response.lease;", "HandleReleaseLeaseV2", "MatchesIssuedLease(",
-                  "HandleQuerySession", "SyntheticSessionAdmissionStatus(", "IOCTL_KNHV_QUERY_CAPS_V2"}));
-    Check(state, "release v2 validates the buffered input before touching the session",
-          ContainsInOrder(control, {"NTSTATUS HandleReleaseLeaseV2", "const HvReleaseLeaseV2In request = *input;",
-              "IsReleaseLeaseV2RequestValid(request, input_length)", "MatchesIssuedLease(",
-              "session->lease_active = 0;", "output->request_id = request.request_id;"}) &&
-              !Contains(control, "output->request_id = input->request_id;"));
-    Check(state, "nested probe exercises the v2 lease lifecycle",
-          Contains(probe, "QueryCapsV2") && Contains(probe, "QueryNestedRuntime") &&
-              ContainsInOrder(probe, {"bool CheckQuarantinedSlot", "CheckLeaseRenewal(",
-                  "QuerySession(", "ReleaseLeaseV2(", "AcquireSyntheticLease(",
-                  "knhv::HvStatus::Quarantined", "probe quarantine:"}) &&
-              Contains(probe, "IOCTL_KNHV_ACQUIRE_LEASE_V2"));
+    Check(state, "retired synthetic owners remain blocked and cannot issue a lease",
+          ContainsInOrder(implementation,
+              {"else if ((flags & kFlagSyntheticSnapshot) != 0)",
+               "HvOwnerKindV2::SyntheticLab", "HvProviderStateV2::Blocked"}) &&
+              Matches(implementation,
+                  R"(case HvLeaseModeV2::SyntheticLab:\s*return false;)") &&
+              Matches(implementation,
+                  R"(case HvLeaseModeV2::SyntheticLab:\s*)"
+                  R"(response->status = HvStatus::UnsupportedMode;\s*)"
+                  R"(return response->status;)"));
 }
 
 void CheckOwnerObservationContract(const fs::path& root, TestState& state) {
@@ -1574,7 +1204,7 @@ void CheckOwnerObservationContract(const fs::path& root, TestState& state) {
     const std::string cmake = Source(root, "CMakeLists.txt", state);
     const std::string preflight =
         Source(root, "preflight/preflight_common.cpp", state);
-    const std::string readme = Source(root, "README.md", state);
+    const std::string documentation = Source(root, "docs/validation.md", state);
     Check(state, "owner observation contract is versioned and bounded",
           Contains(header, "OwnerObservation") &&
               Contains(header, "OwnerGateResult") &&
@@ -1589,7 +1219,7 @@ void CheckOwnerObservationContract(const fs::path& root, TestState& state) {
     Check(state, "owner observation remains a pure fail-closed model",
           !Contains(implementation, "__vmx") &&
               !Contains(implementation, "__writemsr") &&
-              Contains(readme, "owner observation") &&
+              Contains(documentation, "owner observation") &&
               Contains(preflight, "no VMXON"));
 }
 
@@ -1601,7 +1231,7 @@ void CheckTargetEvidenceContract(const fs::path& root, TestState& state) {
     const std::string test =
         Source(root, "tests/target_evidence_model_test.cpp", state);
     const std::string cmake = Source(root, "CMakeLists.txt", state);
-    const std::string readme = Source(root, "README.md", state);
+    const std::string documentation = Source(root, "docs/validation.md", state);
     Check(state, "target evidence exposes a bounded versioned manifest",
           Contains(header, "TargetEvidenceManifest") &&
               Contains(header, "TargetEvidenceGateRequest") &&
@@ -1618,7 +1248,7 @@ void CheckTargetEvidenceContract(const fs::path& root, TestState& state) {
           Contains(cmake, "src/validation/target_evidence.cpp") &&
               Contains(cmake, "tests/target_evidence_model_test.cpp") &&
               Contains(cmake, "knhv_target_evidence.h") &&
-              Contains(readme, "target evidence manifest"));
+              Contains(documentation, "target evidence manifest"));
     Check(state, "target evidence model performs no privileged operation",
           !Contains(implementation, "__vmx") &&
               !Contains(implementation, "__readmsr") &&
@@ -1640,7 +1270,7 @@ void CheckTargetEvidenceCodecContract(const fs::path& root,
     const std::string presets = Source(root, "CMakePresets.json", state);
     const std::string build_script =
         Source(root, "tools/Build-Driver.ps1", state);
-    const std::string readme = Source(root, "README.md", state);
+    const std::string documentation = Source(root, "docs/validation.md", state);
     Check(state, "target evidence wire format is fixed and bounded",
           Contains(header, "TargetEvidenceWireHeader") &&
               Contains(header, "kTargetEvidenceWireMaxSize") &&
@@ -1658,7 +1288,7 @@ void CheckTargetEvidenceCodecContract(const fs::path& root,
               Contains(cmake, "KNHV_EvidenceTool") &&
               Contains(presets, "KNHV_EvidenceTool") &&
               Contains(build_script, "KNHV_EvidenceTool.exe") &&
-              Contains(readme, "KNHV_EvidenceTool.exe"));
+              Contains(documentation, "KNHV_EvidenceTool.exe"));
     Check(state, "evidence codec and tool remain host-only",
           !Contains(implementation, "__vmx") &&
               !Contains(implementation, "__readmsr") &&
@@ -1679,7 +1309,7 @@ void CheckTargetEvidenceSignatureContract(const fs::path& root,
     const std::string tool = Source(
         root, "tools/target_evidence_tool.cpp", state);
     const std::string cmake = Source(root, "CMakeLists.txt", state);
-    const std::string readme = Source(root, "README.md", state);
+    const std::string documentation = Source(root, "docs/validation.md", state);
     Check(state, "signature verifier exposes bounded versioned records",
           Contains(header, "TargetEvidenceSignatureRequest") &&
               Contains(header, "TargetEvidenceSignatureResult") &&
@@ -1703,7 +1333,7 @@ void CheckTargetEvidenceSignatureContract(const fs::path& root,
               Contains(cmake, "src/validation/target_evidence_signature.cpp") &&
               Contains(cmake, "knhv_target_evidence_signature.h") &&
               Contains(cmake, "bcrypt wintrust") &&
-              Contains(readme, "--verify-signature"));
+              Contains(documentation, "--verify-signature"));
     Check(state, "signature verifier performs no privileged operation",
           !Contains(implementation, "__vmx") &&
               !Contains(implementation, "__readmsr") &&
@@ -1723,7 +1353,7 @@ void CheckTargetEvidenceWriterContract(const fs::path& root,
     const std::string tool = Source(
         root, "tools/target_evidence_tool.cpp", state);
     const std::string cmake = Source(root, "CMakeLists.txt", state);
-    const std::string readme = Source(root, "README.md", state);
+    const std::string documentation = Source(root, "docs/validation.md", state);
     Check(state, "manifest writer exposes bounded versioned records",
           Contains(header, "TargetEvidenceManifestWriteRequest") &&
               Contains(header, "TargetEvidenceManifestWriteResult") &&
@@ -1743,7 +1373,7 @@ void CheckTargetEvidenceWriterContract(const fs::path& root,
               Contains(cmake, "src/validation/target_evidence_writer.cpp") &&
               Contains(cmake, "tests/target_evidence_writer_test.cpp") &&
               Contains(cmake, "knhv_target_evidence_writer.h") &&
-              Contains(readme, "manifest writer"));
+              Contains(documentation, "manifest writer"));
     Check(state, "manifest writer remains a host-only boundary",
           !Contains(implementation, "__vmx") &&
               !Contains(implementation, "__readmsr") &&
@@ -1763,7 +1393,7 @@ void CheckTargetEvidenceSnapshotContract(const fs::path& root,
     const std::string tool =
         Source(root, "tools/target_evidence_tool.cpp", state);
     const std::string cmake = Source(root, "CMakeLists.txt", state);
-    const std::string readme = Source(root, "README.md", state);
+    const std::string documentation = Source(root, "docs/validation.md", state);
     Check(state, "target snapshot exposes bounded versioned records",
           Contains(header, "TargetEvidenceSnapshot") &&
               Contains(header, "TargetEvidenceSnapshotResult") &&
@@ -1782,7 +1412,7 @@ void CheckTargetEvidenceSnapshotContract(const fs::path& root,
               Contains(cmake, "tests/target_snapshot_test.cpp") &&
               Contains(cmake, "knhv_target_snapshot.h") &&
               Contains(tool, "MakeSyntheticSnapshot") &&
-              Contains(readme, "snapshot adapter"));
+              Contains(documentation, "snapshot adapter"));
     Check(state, "target snapshot remains a host-only boundary",
           !Contains(implementation, "__vmx") &&
               !Contains(implementation, "__readmsr") &&
@@ -1803,7 +1433,7 @@ void CheckTargetEvidenceSnapshotCodecContract(const fs::path& root,
     const std::string tool =
         Source(root, "tools/target_evidence_tool.cpp", state);
     const std::string cmake = Source(root, "CMakeLists.txt", state);
-    const std::string readme = Source(root, "README.md", state);
+    const std::string documentation = Source(root, "docs/validation.md", state);
     const std::string gate_header = Source(
         root, "src/include/knhv_target_snapshot_gate.h", state);
     const std::string gate_implementation = Source(
@@ -1833,8 +1463,8 @@ void CheckTargetEvidenceSnapshotCodecContract(const fs::path& root,
               Contains(tool, "--emit-synthetic-snapshot") &&
               Contains(tool, "--validate-snapshot") &&
               Contains(tool, "--gate-snapshot") &&
-              Contains(readme, "validate-snapshot") &&
-              Contains(readme, "gate-snapshot"));
+              Contains(documentation, "validate-snapshot") &&
+              Contains(documentation, "gate-snapshot"));
     Check(state, "target snapshot codec remains a host-only boundary",
           !Contains(implementation, "__vmx") &&
               !Contains(implementation, "__readmsr") &&
@@ -1866,7 +1496,7 @@ void CheckTargetEvidenceCollectorContract(const fs::path& root,
     const std::string test =
         Source(root, "tests/target_collector_test.cpp", state);
     const std::string cmake = Source(root, "CMakeLists.txt", state);
-    const std::string readme = Source(root, "README.md", state);
+    const std::string documentation = Source(root, "docs/validation.md", state);
     Check(state, "collector binding exposes versioned provenance records",
           Contains(header, "TargetEvidenceCollectorBinding") &&
               Contains(header, "TargetEvidenceCollectorBindingResult") &&
@@ -1884,7 +1514,7 @@ void CheckTargetEvidenceCollectorContract(const fs::path& root,
           Contains(cmake, "src/validation/target_collector.cpp") &&
               Contains(cmake, "tests/target_collector_test.cpp") &&
               Contains(cmake, "knhv_target_collector.h") &&
-              Contains(readme, "collector binding"));
+              Contains(documentation, "collector binding"));
     Check(state, "collector binding remains a host-only boundary",
           !Contains(implementation, "__vmx") &&
               !Contains(implementation, "__readmsr") &&
@@ -1953,9 +1583,6 @@ void CheckPureModels(TestState& state) {
 }  // namespace
 
 void RunSourceContract(const fs::path& root, TestState& state) {
-    CheckResidentProbeCompletion(state);
-    CheckResidentProbeReleaseLog(state);
-    CheckResidentProbeAllocationRelease(state);
     CheckLineLimits(root, state);
     CheckNoStaleReferenceNames(root, state);
     CheckProjectIdentity(root, state);
@@ -1980,8 +1607,6 @@ void RunSourceContract(const fs::path& root, TestState& state) {
     CheckTargetEvidenceCollectorContract(root, state);
     CheckEptTimeContract(root, state);
     CheckVmcs02Contract(root, state);
-    CheckNestedExecutionContract(root, state);
-    CheckNestedExitPacketContract(root, state);
     CheckVmcsShadowContract(root, state);
     CheckIommuContract(root, state);
     CheckExitContract(root, state);

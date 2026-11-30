@@ -235,7 +235,6 @@ $configureArgs += @(
     "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
     "-DKNHV_SIGN=OFF",
     "-DKNHV_BUILD_TESTS=ON",
-    "-DKNHV_BUILD_NESTED_DRIVERS=ON",
     "-DKNHV_BUILD_BENCHMARKS=ON",
     "-DKNHV_BUILD_PREFLIGHT=ON",
     "-DKNHV_BUILD_CPU_MATRIX=ON",
@@ -280,7 +279,7 @@ if ($generator -eq "Ninja") {
 # the configure option above, so category paths stay stable across generators.
 $driverOutputDirectory = Join-Path $BuildDirectory "sys"
 $programOutputDirectory = Join-Path $BuildDirectory "bin"
-$expectedDrivers = @("KNHV.sys", "KNHV-Control.sys", "KNHV-NestedTest.sys")
+$expectedDrivers = @("KNHV.sys")
 foreach ($expectedDriver in $expectedDrivers) {
     $sysPath = Join-Path $driverOutputDirectory $expectedDriver
     if (-not (Test-Path -LiteralPath $sysPath -PathType Leaf)) {
@@ -300,7 +299,6 @@ foreach ($expectedDriver in $expectedDrivers) {
 
 $expectedPrograms = @(
     "KNHV_ContractTests.exe",
-    "KNHV_NestedProbe.exe",
     "KNHV_NativeVmxProbe.exe",
     "KNHV_NativeLikeBench.exe",
     "KNHV_VmxExitBench.exe",

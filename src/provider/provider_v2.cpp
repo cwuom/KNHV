@@ -131,7 +131,7 @@ HvCapabilitySnapshotV2 MakeCapabilitySnapshotV2(
         snapshot.policy_features = kPolicyNoPhysicalDma;
     } else if ((flags & kFlagSyntheticSnapshot) != 0) {
         snapshot.owner_kind = static_cast<u32>(HvOwnerKindV2::SyntheticLab);
-        snapshot.state = static_cast<u32>(HvProviderStateV2::Available);
+        snapshot.state = static_cast<u32>(HvProviderStateV2::Blocked);
         snapshot.policy_features = kPolicySyntheticOnly |
                                    kPolicyNoPhysicalDma;
     } else if ((flags & kFlagKnhvBootL0Active) != 0) {
@@ -175,8 +175,13 @@ bool IsCapabilitySnapshotV2Valid(
         return false;
     }
     if (owner == HvOwnerKindV2::SyntheticLab &&
-        ((capabilities->policy_features & kPolicySyntheticOnly) == 0 ||
+        (state != HvProviderStateV2::Blocked ||
+         (capabilities->policy_features & kPolicySyntheticOnly) == 0 ||
          (capabilities->provider_features & kCapNestedVmx) == 0)) {
+        return false;
+    }
+    if (owner != HvOwnerKindV2::SyntheticLab &&
+        (capabilities->policy_features & kPolicySyntheticOnly) != 0) {
         return false;
     }
     if (owner == HvOwnerKindV2::KnhvBootL0 &&
@@ -209,11 +214,7 @@ bool IsOwnerLeaseV2Valid(const HvOwnerLeaseV2* lease) {
         (lease->flags & kLeaseFlagExclusive) == 0) {
         return false;
     }
-    if (lease->mode == static_cast<u32>(HvLeaseModeV2::SyntheticLab) &&
-        (lease->flags & kLeaseFlagSynthetic) == 0) {
-        return false;
-    }
-    if (lease->mode != static_cast<u32>(HvLeaseModeV2::SyntheticLab) &&
+    if (lease->mode == static_cast<u32>(HvLeaseModeV2::SyntheticLab) ||
         (lease->flags & kLeaseFlagSynthetic) != 0) {
         return false;
     }
@@ -256,9 +257,7 @@ bool LeaseMatchesCapabilityV2(const HvOwnerLeaseV2* lease,
                    capabilities->state !=
                        static_cast<u32>(HvProviderStateV2::Blocked);
         case HvLeaseModeV2::SyntheticLab:
-            return capabilities->owner_kind ==
-                       static_cast<u32>(HvOwnerKindV2::SyntheticLab) &&
-                   (capabilities->policy_features & kPolicySyntheticOnly) != 0;
+            return false;
         default:
             return false;
     }
@@ -340,19 +339,7 @@ HvStatus SelectProviderV2(const HvProviderRequestV2* request,
             return response->status;
 
         case HvLeaseModeV2::SyntheticLab:
-            if (owner != HvOwnerKindV2::SyntheticLab ||
-                (capabilities->provider_features & kCapNestedVmx) == 0 ||
-                (capabilities->policy_features & kPolicySyntheticOnly) == 0 ||
-                (state != HvProviderStateV2::Available &&
-                 state != HvProviderStateV2::Active)) {
-                response->status = HvStatus::NestedUnavailable;
-                return response->status;
-            }
-            response->provider = HvProviderKind::CooperativeL1;
-            SetLease(&response->lease, request->session.client_id,
-                     capabilities->generation, mode,
-                     kLeaseFlagSynthetic | read_only);
-            response->status = HvStatus::Success;
+            response->status = HvStatus::UnsupportedMode;
             return response->status;
 
         default:

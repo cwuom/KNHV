@@ -19,7 +19,6 @@
 #include <utility>
 #include <vector>
 
-#include "knhv_control_ioctl.h"
 #include "knhv_owner_observation.h"
 
 namespace knhv_preflight {
@@ -426,56 +425,11 @@ void QueryWhp(PlatformSnapshot& snapshot) {
 }
 
 void QueryProvider(ProviderSnapshot& snapshot) {
-    HANDLE device = CreateFileW(L"\\\\.\\KNHVControl", GENERIC_READ,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (device == INVALID_HANDLE_VALUE) {
-        snapshot.device = TriState::No;
-        std::ostringstream reason;
-        reason << "KNHVControl unavailable win32=" << GetLastError();
-        snapshot.reason = reason.str();
-        return;
-    }
-    snapshot.device = TriState::Yes;
-    knhv::HvQueryCapsIn request{};
-    request.version = knhv::kAbiVersion;
-    request.size = static_cast<knhv::u32>(sizeof(request));
-    request.request_id = 0x5052464C49474854ULL;
-    knhv::HvQueryCapsOut response{};
-    DWORD returned = 0U;
-    const BOOL ok = DeviceIoControl(
-        device, IOCTL_KNHV_QUERY_CAPS, &request, sizeof(request), &response,
-        sizeof(response), &returned, nullptr);
-    if (ok == FALSE || returned != sizeof(response) ||
-        response.version != knhv::kAbiVersion ||
-        response.size != sizeof(response)) {
-        const DWORD error = GetLastError();
-        std::ostringstream reason;
-        reason << "capability query failed win32=" << error;
-        snapshot.reason = reason.str();
-        CloseHandle(device);
-        return;
-    }
-    snapshot.status = static_cast<std::uint32_t>(response.status);
-    snapshot.flags = response.snapshot.status_flags;
-    snapshot.features = response.snapshot.feature_bits;
-    snapshot.generation = response.snapshot.owner_generation != 0U
-                              ? response.snapshot.owner_generation
-                              : response.snapshot.boot_generation;
-    snapshot.reason = "capability snapshot received";
-    const bool boot_l0 =
-        (snapshot.flags & knhv::kFlagKnhvBootL0Active) != 0U;
-    const bool outer_l0 = (snapshot.flags & knhv::kFlagOuterL0Active) != 0U;
-    const bool nested =
-        (snapshot.flags & knhv::kFlagNestedVmx) != 0U &&
-        (snapshot.features & knhv::kCapNestedVmx) != 0U;
-    snapshot.knhv_boot_l0 = boot_l0 ? TriState::Yes : TriState::No;
-    snapshot.nested_vmx = nested ? TriState::Yes : TriState::No;
-    snapshot.unique_owner = (boot_l0 == outer_l0)
-                                ? TriState::Unknown
-                                : TriState::Yes;
-    if (outer_l0) snapshot.unique_owner = TriState::No;
-    CloseHandle(device);
+    snapshot = {};
+    snapshot.device = TriState::No;
+    snapshot.status =
+        static_cast<std::uint32_t>(knhv::HvStatus::NestedUnavailable);
+    snapshot.reason = "native provider capability transport is unavailable";
 }
 
 knhv::OwnerEvidenceState ToOwnerEvidence(TriState state) {
@@ -543,8 +497,10 @@ knhv::HvProviderStateV2 ProviderState(const ProviderSnapshot& provider) {
                    ? knhv::HvProviderStateV2::Active
                    : knhv::HvProviderStateV2::Blocked;
     }
-    if ((provider.flags & (knhv::kFlagWhpPartition |
-                           knhv::kFlagSyntheticSnapshot)) != 0U) {
+    if ((provider.flags & knhv::kFlagSyntheticSnapshot) != 0U) {
+        return knhv::HvProviderStateV2::Blocked;
+    }
+    if ((provider.flags & knhv::kFlagWhpPartition) != 0U) {
         return knhv::HvProviderStateV2::Available;
     }
     return knhv::HvProviderStateV2::Unknown;

@@ -180,7 +180,7 @@ bool CheckGuestEventStateForEntry(const NestedVcpu* vcpu, u64 rflags) {
     u64 activity_value = 0;
     if (!Field(vcpu, kVmcsFieldGuestInterruptibilityInfo, &fields.interruptibility) ||
         !Field(vcpu, kVmcsFieldGuestPendingDebugExceptions, &fields.pending_debug) ||
-        !IsSyntheticVmcsGuestEventEncodingValid(rflags, fields.interruptibility,
+        !IsVmcsGuestEventEncodingValid(rflags, fields.interruptibility,
                                                 fields.pending_debug) ||
         !Field(vcpu, kVmcsFieldGuestActivityState, &activity_value) ||
         activity_value > static_cast<u64>(GuestActivity::WaitForSipi)) {

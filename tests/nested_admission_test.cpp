@@ -159,17 +159,19 @@ void CheckAdmissionFailures(TestState& state) {
 
     knhv::BuildNestedLayerOfferFromProfile(&candidate, 0, true, true, &offer);
     request = MakeRequest(1, candidate.generation);
-    Check(state, "synthetic offers require an explicit lab opt-in",
+    Check(state, "synthetic offers cannot grant hardware nested admission",
           knhv::EvaluateNestedAdmission(&offer, &request, &decision) ==
               knhv::NestedAdmissionState::Blocked &&
               decision.reason == static_cast<std::uint32_t>(
                                      knhv::NestedAdmissionReason::
                                          SyntheticNotAllowed));
     request.flags = knhv::kNestedAdmissionAllowSynthetic;
-    Check(state, "explicit lab opt-in admits the synthetic model",
+    Check(state, "the retired lab opt-in cannot enable a software nested engine",
           knhv::EvaluateNestedAdmission(&offer, &request, &decision) ==
-              knhv::NestedAdmissionState::Admitted &&
-              (decision.flags & knhv::kNestedAdmissionDecisionSynthetic) != 0);
+              knhv::NestedAdmissionState::Blocked &&
+              decision.reason == static_cast<std::uint32_t>(
+                  knhv::NestedAdmissionReason::SyntheticNotAllowed) &&
+              decision.effective_features == 0);
 
     Check(state, "synthetic admission builder preserves the laboratory flag",
           knhv::BuildSyntheticNestedAdmission(candidate.generation, &decision) &&

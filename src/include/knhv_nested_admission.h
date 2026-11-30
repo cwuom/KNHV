@@ -96,10 +96,6 @@ bool BuildNestedLayerOfferFromProfile(const NestedRuntimeProfile* profile,
                                       bool synthetic,
                                       NestedLayerOffer* offer);
 
-// this marks a software-only laboratory path and cannot grant hardware VMX
-bool BuildSyntheticNestedAdmission(u64 generation,
-                                   NestedAdmissionDecision* decision);
-
 // this grants only the VMX management subset; VMLAUNCH and VMRESUME remain
 // blocked until a physical VMCS02 engine is bound to the vCPU
 bool BuildManagementNestedAdmission(u64 generation, u64 effective_features,

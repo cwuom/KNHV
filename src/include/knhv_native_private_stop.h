@@ -45,7 +45,8 @@ inline bool IsNativePrivateStopSource(const NativePrivateStopView& source, const
         source.ticket->epoch != source.epoch || source.ticket->sequence != source.sequence || source.ticket->logical_index != source.stop.cpu ||
         !IsNativeVmEntryControlValid(*source.control, source.stop.owner, source.vmcs02) ||
         source.control->phase != NativeVmEntryPhase::Pending02 || source.control->original_vmcs != source.stop.vmcs01 ||
-        source.control->sequence != source.sequence || !capture.Succeeded() || capture.entry_failure || capture.raw_reason != 18 ||
+        source.control->sequence != source.sequence || !capture.Succeeded() || capture.entry_failure ||
+        (capture.raw_reason & 0x8000FFFFU) != 18 ||
         !capture.physical_entry_known || (capture.physical_entry_controls & (1U << 9)) == 0 ||
         capture.guest.count == 0 || capture.guest.count > kNativeVmcsImageCapacity ||
         capture.metadata.count == 0 || capture.metadata.count > kNativeVmcsImageCapacity ||
@@ -53,7 +54,7 @@ inline bool IsNativePrivateStopSource(const NativePrivateStopView& source, const
         return false;
     u64 reason = 0, rip = 0, rsp = 0, length = 0, cs = 0, access = 0, efer = 0, activity = 0, event = 0, vectoring = 0;
     NativeCallLayout call{};
-    if (!capture.metadata.Get(kVmcsFieldExitReason, reason) || reason != 18 ||
+    if (!capture.metadata.Get(kVmcsFieldExitReason, reason) || reason != capture.raw_reason ||
         !capture.metadata.Get(kVmcsFieldVmExitInstructionLength, length) || length != 3 ||
         !capture.metadata.Get(kVmcsFieldVmExitIntrInfo, event) || event > 0xFFFFFFFFULL || (event & (1U << 31)) != 0 ||
         !capture.metadata.Get(kVmcsFieldVmExitIdtVectoringInfo, vectoring) || vectoring > 0xFFFFFFFFULL || (vectoring & (1U << 31)) != 0 ||
@@ -71,8 +72,9 @@ inline bool IsNativePrivateStopSource(const NativePrivateStopView& source, const
 inline NativePrivateStopDisposition ClassifyNativePrivateStop(const NativePrivateStopView& source,
     const NativeVmexitCapture& capture) {
     u64 rip = 0;
-    if (capture.raw_reason != 18 || !source.claimed) return NativePrivateStopDisposition::NotPrivate;
-    if (!capture.Succeeded() || !capture.guest.Get(kVmcsFieldGuestRip, rip)) return NativePrivateStopDisposition::Invalid;
+    if ((capture.raw_reason & 0xFFFFU) != 18 || !source.claimed) return NativePrivateStopDisposition::NotPrivate;
+    if (!capture.Succeeded() || capture.entry_failure || (capture.raw_reason & 0x80000000U) != 0 ||
+        !capture.guest.Get(kVmcsFieldGuestRip, rip)) return NativePrivateStopDisposition::Invalid;
     if (rip != source.instruction) return NativePrivateStopDisposition::NotPrivate;
     return IsNativePrivateStopSource(source, capture) ? NativePrivateStopDisposition::Authorized : NativePrivateStopDisposition::Invalid;
 }
