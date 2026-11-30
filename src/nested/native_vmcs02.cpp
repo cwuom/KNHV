@@ -63,6 +63,7 @@ constexpr u32 kNmiWindow = 1U << 22;
 constexpr u32 kRootPinProfile = 0x16U;
 constexpr u32 kEpt = 1U << 1;
 constexpr u32 kVpid = 1U << 5;
+constexpr u32 kUnrestrictedGuest = 1U << 7;
 constexpr u32 kXsaves = 1U << 20;
 constexpr u32 kScale = 1U << 25;
 constexpr u32 kLoadCet = 1U << 20;
@@ -74,7 +75,7 @@ constexpr u32 kForcedEntry = kLoadDebug | kLoadPat | kLoadEfer;
 constexpr u32 kForcedExit = (1U << 2) | (1U << 9) | (0xFU << 18);
 constexpr u32 kRootPrimaryProfile = 0x0401E172U | kMsrBitmap | kSecondary | kOffset | kNmiWindow;
 constexpr u32 kPrimaryProfile = 0x0401E172U | 0xFB999E84U | kOffset | kNmiWindow;
-constexpr u32 kSecondaryProfile = 0x0410102AU | kScale;
+constexpr u32 kSecondaryProfile = 0x0410102AU | kUnrestrictedGuest | kScale;
 constexpr u32 kEntryProfile = 0x11FFU | (1U << 9) | (1U << 13) | kForcedEntry | kLoadCet;
 constexpr u32 kExitProfile = 0x36DFFU | (1U << 9) | (1U << 12) | (1U << 15) | (0xFU << 18) | kHostCet;
 
@@ -239,8 +240,10 @@ struct Builder {
             return Fail(NativeVmcs02Status::InvalidControl, kVmcsFieldPrimaryControls);
         if ((primary & kSecondary) != 0 &&
             !Control(kVmcsFieldSecondaryControls, caps.secondary_controls, kSecondaryProfile, secondary)) return false;
-        if ((entry & (1U << 9)) == 0 || (exit & (1U << 9)) == 0)
-            return Fail(NativeVmcs02Status::UnsupportedControl, kVmcsFieldEntryControls);
+        if ((secondary & kUnrestrictedGuest) != 0 && (secondary & kEpt) == 0)
+            return Fail(NativeVmcs02Status::InvalidControl, kVmcsFieldSecondaryControls);
+        if ((exit & (1U << 9)) == 0)
+            return Fail(NativeVmcs02Status::UnsupportedControl, kVmcsFieldExitControls);
         if (!CheckSource() || !MsrLists()) return false;
         if ((primary & kMsrBitmap) != 0 &&
             (input.merged_msr_bitmap == 0 || !BitmapPage(input.merged_msr_bitmap)))
@@ -274,6 +277,18 @@ struct Builder {
         return Put(kVmcsFieldExitControls, physical_exit);
     }
 
+    bool GuestEfer() {
+        if ((entry & kLoadEfer) != 0) return Copy(kVmcsFieldGuestEfer);
+        u64 efer = 0, cr0 = 0;
+        if (!Read(kVmcsFieldGuestEfer, efer, true) || !Read(kVmcsFieldGuestCr0, cr0)) return false;
+        constexpr u64 lma = 1U << 10, lme = 1U << 8;
+        const bool ia32e = (entry & (1U << 9)) != 0;
+        // without LOAD_EFER, entry changes LMA and changes LME only with paging
+        efer = (efer & ~lma) | (ia32e ? lma : 0);
+        if ((cr0 & (1ULL << 31)) != 0) efer = (efer & ~lme) | (ia32e ? lme : 0);
+        return Put(kVmcsFieldGuestEfer, efer);
+    }
+
     bool Core() {
         const auto& range = plan.msr_lists.ranges[0];
         if (!Put(kVmcsFieldVmentryMsrLoadAddress, range.count == 0 ? 0 : input.entry_msrs->physical)) return false;
@@ -283,6 +298,7 @@ struct Builder {
             else if (field == kVmcsFieldVmentryMsrLoadCount) { if (!Put(field, range.count)) return false; }
             else if (field == kVmcsFieldExitMsrStoreCount || field == kVmcsFieldExitMsrLoadCount) { if (!Put(field, 0)) return false; }
             else if (field == kVmcsFieldExitControls) { if (!ExitControls()) return false; }
+            else if (field == kVmcsFieldGuestEfer) { if (!GuestEfer()) return false; }
             else if (field == kVmcsFieldVmentryIntrInfo) { if (!Put(field, event.info)) return false; }
             else if (field == kVmcsFieldVmentryExceptionErrorCode) { if (!Put(field, event.error_code)) return false; }
             else if (field == kVmcsFieldVmentryInstructionLength) { if (!Put(field, event.instruction_length)) return false; }
@@ -295,7 +311,6 @@ struct Builder {
                 if (!Put(field, 0)) return false;
             } else {
                 const bool inherit = (field == kVmcsFieldGuestPat && (entry & kLoadPat) == 0) ||
-                    (field == kVmcsFieldGuestEfer && (entry & kLoadEfer) == 0) ||
                     ((field == kVmcsFieldGuestDr7 || field == kVmcsFieldGuestDebugctl) && (entry & kLoadDebug) == 0);
                 const bool host = ((field >> 10) & 3U) == 3U;
                 if (!Copy(field, inherit || host)) return false;
@@ -333,6 +348,19 @@ struct Builder {
         return Put(kVmcsFieldEptPointer, raw);
     }
 
+    bool Pdpte() {
+        if ((secondary & kEpt) == 0 || (entry & (1U << 9)) != 0) return true;
+        u64 cr0 = 0, cr4 = 0;
+        if (!plan.image.Get(kVmcsFieldGuestCr0, cr0))
+            return Fail(NativeVmcs02Status::SourceReadFailed, kVmcsFieldGuestCr0);
+        if (!plan.image.Get(kVmcsFieldGuestCr4, cr4))
+            return Fail(NativeVmcs02Status::SourceReadFailed, kVmcsFieldGuestCr4);
+        if ((cr0 & (1ULL << 31)) == 0 || (cr4 & (1U << 5)) == 0) return true;
+        for (u32 index = 0; index < 4; ++index)
+            if (!Copy(kVmcsFieldGuestPdptr0 + index * 2)) return false;
+        return true;
+    }
+
     bool Additional() {
         if ((entry & (1U << 13)) != 0 && !Copy(kVmcsFieldGuestPerfGlobalCtrl)) return false;
         u64 targets = 0, link = 0;
@@ -363,7 +391,7 @@ struct Builder {
             if (multiplier == 0) return Fail(NativeVmcs02Status::InvalidControl, kVmcsFieldTscMultiplier);
             if (!Put(kVmcsFieldTscMultiplier, multiplier)) return false;
         }
-        return Ept() && Cet();
+        return Ept() && Pdpte() && Cet();
     }
 };
 

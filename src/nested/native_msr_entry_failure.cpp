@@ -4,7 +4,16 @@ namespace knhv {
 namespace {
 
 constexpr u32 kReason = 0x80000022U;
-constexpr u32 kLoads = (1U << 9) | (1U << 14) | (1U << 15);
+constexpr u32 kLoads = (1U << 14) | (1U << 15);
+constexpr u32 kIa32e = 1U << 9;
+constexpr u32 kSecondary = 1U << 31;
+constexpr u32 kEpt = 1U << 1;
+constexpr u32 kUnrestricted = 1U << 7;
+constexpr u64 kPaging = 1ULL << 31;
+constexpr u32 kBaselineFields[] = {kVmcsFieldEntryControls, kVmcsFieldGuestCr0,
+    kVmcsFieldGuestPat, kVmcsFieldGuestEfer, kVmcsFieldGuestCr4, kVmcsFieldPrimaryControls};
+constexpr u32 kBaselineFieldCount = sizeof(kBaselineFields) / sizeof(kBaselineFields[0]);
+constexpr u32 kCetFields[] = {kVmcsFieldGuestSCet, kVmcsFieldGuestSsp, kVmcsFieldGuestInterruptSspTable};
 
 bool Metadata(const NativeVmexitCapture& capture, u32 count, u64& qualification) {
     u64 raw = 0;
@@ -38,21 +47,61 @@ bool Copy(const NativeVmcsImage& source, u32 field, NativeVmcsImage& target) {
     return source.Get(field, value) && target.Put(field, value);
 }
 
-bool Baseline(const NativeVmcs02Plan& plan, NativeEntryMsrFailure& output) {
-    constexpr u32 fields[] = {kVmcsFieldEntryControls, kVmcsFieldGuestCr0, kVmcsFieldGuestPat, kVmcsFieldGuestEfer};
-    for (const auto field : fields) if (!Copy(plan.image, field, output.baseline)) return false;
-    u64 controls = 0, cr0 = 0, efer = 0;
+bool GuestMode(const NativeVmcs02Plan& plan) {
+    u64 controls = 0, primary = 0, secondary = 0, cr0 = 0, cr4 = 0, efer = 0;
     if (!plan.image.Get(kVmcsFieldEntryControls, controls) || (controls & kLoads) != kLoads ||
-        !plan.image.Get(kVmcsFieldGuestCr0, cr0) || (cr0 & (1ULL << 31)) == 0 ||
-        !plan.image.Get(kVmcsFieldGuestEfer, efer) || (efer & 0x500U) != 0x500U) return false;
+        !plan.image.Get(kVmcsFieldPrimaryControls, primary) || !plan.image.Get(kVmcsFieldGuestCr0, cr0) ||
+        !plan.image.Get(kVmcsFieldGuestCr4, cr4) || !plan.image.Get(kVmcsFieldGuestEfer, efer)) return false;
+    if ((primary & kSecondary) != 0 && !plan.image.Get(kVmcsFieldSecondaryControls, secondary)) return false;
+    const bool ia32e = (controls & kIa32e) != 0;
+    const bool paging = (cr0 & kPaging) != 0;
+    const bool unrestricted = (secondary & kUnrestricted) != 0;
+    if (unrestricted && (secondary & kEpt) == 0) return false;
+    if (!unrestricted && (cr0 & (kPaging | 1U)) != (kPaging | 1U)) return false;
+    if (paging && ((cr0 & 1U) == 0 || ((efer & 0x100U) != 0) != ia32e)) return false;
+    if (((efer & 0x400U) != 0) != ia32e) return false;
+    return ia32e ? paging && (cr4 & (1U << 5)) != 0 : (cr4 & (1U << 17)) == 0;
+}
+
+bool Baseline(const NativeVmcs02Plan& plan, NativeEntryMsrFailure& output) {
+    if (!GuestMode(plan)) return false;
+    for (const auto field : kBaselineFields) if (!Copy(plan.image, field, output.baseline)) return false;
+    u64 controls = 0, primary = 0;
+    plan.image.Get(kVmcsFieldEntryControls, controls);
+    plan.image.Get(kVmcsFieldPrimaryControls, primary);
+    if ((primary & kSecondary) != 0 && !Copy(plan.image, kVmcsFieldSecondaryControls, output.baseline)) return false;
     if (!Copy(plan.image, kVmcsFieldGuestPat, output.guest_msrs) ||
         !Copy(plan.image, kVmcsFieldGuestEfer, output.guest_msrs)) return false;
     if ((controls & (1U << 20)) != 0) {
-        constexpr u32 cet[] = {kVmcsFieldGuestSCet, kVmcsFieldGuestSsp, kVmcsFieldGuestInterruptSspTable};
-        for (const auto field : cet)
+        for (const auto field : kCetFields)
             if (!Copy(plan.image, field, output.baseline) || !Copy(plan.image, field, output.guest_msrs)) return false;
     }
     return true;
+}
+
+bool SameField(const NativeVmcsImage& left, const NativeVmcsImage& right, u32 field) {
+    u64 a = 0, b = 0;
+    return left.Get(field, a) && right.Get(field, b) && a == b;
+}
+
+bool MatchesBaseline(const NativeVmcs02Plan& plan, const NativeVmcsImage& baseline) {
+    if (!GuestMode(plan)) return false;
+    for (const auto field : kBaselineFields) if (!SameField(plan.image, baseline, field)) return false;
+    u64 controls = 0, primary = 0;
+    plan.image.Get(kVmcsFieldEntryControls, controls);
+    plan.image.Get(kVmcsFieldPrimaryControls, primary);
+    u32 fields = kBaselineFieldCount;
+    if ((primary & kSecondary) != 0) {
+        if (!SameField(plan.image, baseline, kVmcsFieldSecondaryControls)) return false;
+        ++fields;
+    }
+    if ((controls & (1U << 20)) != 0) {
+        for (const auto field : kCetFields) {
+            if (!SameField(plan.image, baseline, field)) return false;
+            ++fields;
+        }
+    }
+    return baseline.count == fields;
 }
 
 bool LmeFailure(const NativeMsrListEntry& item, u64 cr0, u64 efer) {
@@ -127,14 +176,9 @@ bool MatchNativeEntryMsrFailure(const NativeEntryMsrFailureView& view,
         proof->plan != &plan || !MatchNativeMsrLiveIdentity(proof->capture, view.expected) ||
         !Source(proof->source, proof->binding, view.expected, plan) ||
         !Metadata(capture, proof->source.shadow->range.count, qualification) || qualification != proof->qualification ||
-        proof->completed_entries != qualification - 1 || proof->baseline.count > 7 ||
+        proof->completed_entries != qualification - 1 || !MatchesBaseline(plan, proof->baseline) ||
         proof->guest_msrs.count > 5 ||
         proof->source.entries[qualification - 1].index != proof->failure_msr) return false;
-    for (u32 index = 0; index < proof->baseline.count; ++index) {
-        const auto& field = proof->baseline.fields[index];
-        u64 value = 0;
-        if (!plan.image.Get(field.field, value) || value != field.value) return false;
-    }
     u64 cr0 = 0, pat = 0, efer = 0, observed = 0;
     if (!proof->baseline.Get(kVmcsFieldGuestCr0, cr0) || !proof->baseline.Get(kVmcsFieldGuestPat, pat) ||
         !proof->baseline.Get(kVmcsFieldGuestEfer, efer)) return false;
@@ -142,10 +186,10 @@ bool MatchNativeEntryMsrFailure(const NativeEntryMsrFailureView& view,
     if (Fold(proof->source, proof->policy, qualification, cr0, pat, efer, completed) != NativeMsrEntryFailureStatus::Success ||
         !proof->guest_msrs.Get(kVmcsFieldGuestPat, observed) || observed != pat ||
         !proof->guest_msrs.Get(kVmcsFieldGuestEfer, observed) || observed != efer) return false;
-    for (u32 index = 4; index < proof->baseline.count; ++index) {
-        const auto& field = proof->baseline.fields[index];
-        if (!proof->guest_msrs.Get(field.field, observed) || observed != field.value) return false;
-    }
+    u64 controls = 0;
+    proof->baseline.Get(kVmcsFieldEntryControls, controls);
+    if ((controls & (1U << 20)) != 0)
+        for (const auto field : kCetFields) if (!SameField(proof->baseline, proof->guest_msrs, field)) return false;
     return true;
 }
 

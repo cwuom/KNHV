@@ -60,16 +60,8 @@ bool CaptureSource(PhysicalVmcsAccess& hardware, EntryState& entry) {
 }
 
 knhv::NativeVmcs02Status ValidateHostProfile(EntryState& entry, const knhv::NativeVmcs02Input& input) {
-    using Status = knhv::NativeVmcs02Status;
-    const bool host_mode_gate = entry.plan_status == Status::UnsupportedControl &&
-        entry.plan02.failure_field == knhv::kVmcsFieldEntryControls;
-    if (entry.plan_status != Status::Success && !host_mode_gate) return entry.plan_status;
-    u64 efer = 0;
-    if (!entry.source01.Get(knhv::kVmcsFieldGuestEfer, efer)) return Status::PhysicalFailure;
-    const auto checked = knhv::ValidateNativeHost12(input, entry.host_capabilities.capabilities, efer, entry.host_validation);
-    if (checked == knhv::NativeHost12Status::InvalidHost) return Status::InvalidHost;
-    if (checked == knhv::NativeHost12Status::Unsupported) return Status::UnsupportedControl;
-    return checked == knhv::NativeHost12Status::Valid ? entry.plan_status : Status::PhysicalFailure;
+    return knhv::ValidateNativeVmcs02HostProfile(entry.source01, input, entry.host_capabilities.capabilities,
+        entry.plan_status, entry.plan02, entry.host_validation);
 }
 
 knhv::NativeVmcs02Status CheckCandidateState(VcpuContext& vcpu, const knhv::NestedVmcs12& candidate,

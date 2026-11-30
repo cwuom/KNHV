@@ -82,7 +82,9 @@ struct Fixture {
         plan.image.Put(kVmcsFieldVmentryMsrLoadAddress, 0xD000);
         plan.image.Put(kVmcsFieldVmentryMsrLoadCount, count);
         plan.image.Put(kVmcsFieldEntryControls, (1U << 9) | (1U << 14) | (1U << 15));
+        plan.image.Put(kVmcsFieldPrimaryControls, 0);
         plan.image.Put(kVmcsFieldGuestCr0, 0x80000021);
+        plan.image.Put(kVmcsFieldGuestCr4, 0x2020);
         plan.image.Put(kVmcsFieldGuestPat, kPat);
         plan.image.Put(kVmcsFieldGuestEfer, 0xD01);
         exit.status = NativeVmexitStatus::Success;
@@ -105,6 +107,14 @@ struct Fixture {
     bool Build() { return ready && BuildNativeEntryMsrFailure(input, proof); }
     bool Match() const { return MatchNativeEntryMsrFailure({&proof, input.expected}, exit, plan); }
     u64 Value(u32 field) const { u64 value = 0; proof.guest_msrs.Get(field, value); return value; }
+    void Mode(u32 entry_mode, u64 cr0, u64 cr4, u64 efer, u32 secondary = 0) {
+        plan.image.Put(kVmcsFieldEntryControls, entry_mode | (1U << 14) | (1U << 15));
+        plan.image.Put(kVmcsFieldGuestCr0, cr0);
+        plan.image.Put(kVmcsFieldGuestCr4, cr4);
+        plan.image.Put(kVmcsFieldGuestEfer, efer);
+        plan.image.Put(kVmcsFieldPrimaryControls, secondary == 0 ? 0 : 1U << 31);
+        if (secondary != 0) plan.image.Put(kVmcsFieldSecondaryControls, secondary);
+    }
 };
 
 void CheckPrefix(TestState& state) {
@@ -190,8 +200,76 @@ void CheckReject(TestState& state) {
         old && !BuildNativeEntryMsrFailure(replay.input, replay.proof) && replay.Match());
 }
 
-void CheckReflection(TestState& state) {
-    Fixture f;
+void CheckGuestModes(TestState& state) {
+    struct Mode { u64 cr0, cr4, efer; u32 secondary; };
+    const Mode modes[] = {
+        {0x80000021, 0x2000, 0x801, 0},
+        {0x80000021, 0x2020, 0x801, 2},
+        {0x21, 0x2000, 0x801, 0x82},
+        {0x21, 0x2020, 0x901, 0x82},
+        {0x20, 0x2000, 0x901, 0x82},
+    };
+    for (const auto& mode : modes) {
+        Fixture f({{0x277, 0, kOtherPat}, {0xC0000080U, 0, 0xC01}, kFail}, 3);
+        f.Mode(0, mode.cr0, mode.cr4, mode.efer, mode.secondary);
+        Check(state, "non-IA32e reason34 reconstructs the PAT EFER prefix without accepting the written LMA bit",
+            f.Build() && f.Match() && f.proof.completed_entries == 2 &&
+                f.Value(kVmcsFieldGuestPat) == kOtherPat && f.Value(kVmcsFieldGuestEfer) == 0x801 &&
+                f.exit.guest.count == 0 && f.model.cpu.l2_running == 0 && f.owner.pending &&
+                f.model.cpu.vmcs[0].state == Vmcs12State::Clear && f.data.writes.empty());
+    }
+    Fixture dynamic({{0x277, 0, kOtherPat}, {0xC0000080U, 0, 0x901}}, 2);
+    dynamic.Mode(0, 0x80000021, 0x2020, 0x801, 2);
+    Check(state, "non-IA32e paging rejects a list LME change at the actual failing item",
+        dynamic.Build() && dynamic.Match() && dynamic.proof.completed_entries == 1 &&
+            dynamic.Value(kVmcsFieldGuestEfer) == 0x801 && dynamic.Value(kVmcsFieldGuestPat) == kOtherPat);
+    Fixture contradiction({{0xC0000080U, 0, 0x901}, kFail}, 2);
+    contradiction.Mode(0, 0x80000021, 0x2020, 0x801, 2);
+    Check(state, "non-IA32e reason34 cannot claim an earlier paging-enabled LME change succeeded",
+        !contradiction.Build() && !contradiction.proof.ready && contradiction.proof.guest_msrs.count == 0);
+    Fixture unpaged({{0xC0000080U, 0, 0x501}, {0xC0000080U, 0, 0xC01}, kFail}, 3);
+    unpaged.Mode(0, 0x20, 0x2000, 0x801, 0x82);
+    Check(state, "unrestricted unpaged prefix permits ordered LME changes while LMA stays clear",
+        unpaged.Build() && unpaged.Match() && unpaged.proof.completed_entries == 2 &&
+            unpaged.Value(kVmcsFieldGuestEfer) == 0x801);
+    unpaged.plan.image.Put(kVmcsFieldSecondaryControls, 2);
+    Check(state, "an unrestricted failure proof cannot outlive the physical UG control that admitted its mode",
+        unpaged.proof.ready && !unpaged.Match());
+}
+
+void CheckInvalidGuestModes(TestState& state) {
+    for (u32 fault = 0; fault < 14; ++fault) {
+        Fixture f({kFail}, 1);
+        f.Mode(0, 0x80000021, 0x2020, 0x801, 2);
+        switch (fault) {
+            case 0: f.Mode(0, 0x80000021, 0x2020, 0xC01, 2); break;
+            case 1: f.Mode(0, 0x80000021, 0x2020, 0x901, 2); break;
+            case 2: f.Mode(1U << 9, 0x80000021, 0x2020, 0x901, 2); break;
+            case 3: f.Mode(1U << 9, 0x80000021, 0x2020, 0xC01, 2); break;
+            case 4: f.Mode(1U << 9, 0x21, 0x2020, 0xD01, 0x82); break;
+            case 5: f.Mode(1U << 9, 0x80000021, 0x2000, 0xD01, 2); break;
+            case 6: f.Mode(0, 0x80000020, 0x2020, 0x801, 0x82); break;
+            case 7: f.Mode(0, 0x21, 0x2020, 0x801); break;
+            case 8: f.Mode(0, 0x20, 0x2020, 0x801); break;
+            case 9: f.Mode(0, 0x80000021, 0x22020, 0x801, 2); break;
+            case 10: f.Mode(0, 0x20, 0x2020, 0x801, 0x80); break;
+            case 11:
+                f.Mode(0, 0x20, 0x2020, 0x801, 0x82);
+                f.plan.image.Put(kVmcsFieldPrimaryControls, 0);
+                break;
+            case 12: f.plan.image.Put(kVmcsFieldEntryControls, 1U << 15); break;
+            default: f.plan.image.Put(kVmcsFieldEntryControls, 1U << 14); break;
+        }
+        Check(state, "reason34 cannot prove a guest mode that would fail before MSR-list loading",
+            f.ready && !f.Build() && !f.proof.ready && f.proof.guest_msrs.count == 0,
+            std::to_string(fault));
+    }
+}
+
+void CheckReflection(TestState& state, u32 mode) {
+    Fixture f({{0x277, 0, kOtherPat}, {0xC0000080U, 0, mode == 0 ? 0x101ULL : 0xC01ULL}, kFail}, 3);
+    if (mode == 1) f.Mode(0, 0x80000021, 0x2020, 0x801, 2);
+    if (mode == 2) f.Mode(0, 0x20, 0x2000, 0x901, 0x82);
     const bool built = f.Build();
     NativeHost12Result host{};
     host.status = NativeHost12Status::Valid;
@@ -228,7 +306,7 @@ void CheckReflection(TestState& state) {
     const auto status = BuildNativeReflectionPlan(input, reflection);
     Check(state, "reason34 reflection consumes only proven MSR prefix state and preserves pre-entry L1 NMI blocking",
         built && status == NativeReflectionStatus::Success && reflection.image.Get(kVmcsFieldGuestPat, pat) && pat == kOtherPat &&
-            reflection.image.Get(kVmcsFieldGuestEfer, efer) && efer == 0x501 &&
+            reflection.image.Get(kVmcsFieldGuestEfer, efer) && efer == (mode == 0 ? 0x501ULL : 0xD01ULL) &&
             reflection.image.Get(kVmcsFieldGuestInterruptibilityInfo, blocking) && blocking == 8);
     Check(state, "reason34 ownership needs a typed proof and independent capture key",
         built && ClassifyNativeReflectionExit(f.exit, f.plan, nullptr, 0, 0) == NativeReflectionOwner::BackendFailure &&
@@ -243,7 +321,9 @@ void CheckReflection(TestState& state) {
 void RunNativeMsrEntryFailureContract(const fs::path& root, TestState& state) {
     CheckPrefix(state);
     CheckReject(state);
-    CheckReflection(state);
+    CheckGuestModes(state);
+    CheckInvalidGuestModes(state);
+    for (u32 mode = 0; mode < 3; ++mode) CheckReflection(state, mode);
     const auto actual = ReadText(root / "src/vmx/native_nested_exit.cpp", state);
     Check(state, "actual reason34 provenance is captured after the independent assembly serial before exit dispatch",
         ContainsInOrder(actual, {"ObserveNativeEntryMsrs02(vcpu)", "CaptureNativeMsrLive02(vcpu, context, true)",

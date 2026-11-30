@@ -54,4 +54,8 @@ NativeHost12Status ValidateNativeHost12(const NativeVmcs02Input& input,
     const NativeHost12Capabilities& capabilities, u64 source_efer,
     NativeHost12Result& result);
 
+NativeVmcs02Status ValidateNativeVmcs02HostProfile(const NativeVmcsImage& source01,
+    const NativeVmcs02Input& input, const NativeHost12Capabilities& capabilities,
+    NativeVmcs02Status plan_status, const NativeVmcs02Plan& plan, NativeHost12Result& result);
+
 }  // namespace knhv

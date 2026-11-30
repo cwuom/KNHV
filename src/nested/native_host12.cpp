@@ -141,4 +141,20 @@ NativeHost12Status ValidateNativeHost12(const NativeVmcs02Input& input,
     return result.status;
 }
 
+NativeVmcs02Status ValidateNativeVmcs02HostProfile(const NativeVmcsImage& source01,
+    const NativeVmcs02Input& input, const NativeHost12Capabilities& capabilities,
+    NativeVmcs02Status plan_status, const NativeVmcs02Plan& plan, NativeHost12Result& result) {
+    using Status = NativeVmcs02Status;
+    result = {};
+    const bool host_mode_gate = plan_status == Status::UnsupportedControl &&
+        (plan.failure_field == kVmcsFieldEntryControls || plan.failure_field == kVmcsFieldExitControls);
+    if (plan_status != Status::Success && !host_mode_gate) return plan_status;
+    u64 efer = 0;
+    if (!source01.Get(kVmcsFieldGuestEfer, efer)) return Status::PhysicalFailure;
+    const auto checked = ValidateNativeHost12(input, capabilities, efer, result);
+    if (checked == NativeHost12Status::InvalidHost) return Status::InvalidHost;
+    if (checked == NativeHost12Status::Unsupported) return Status::UnsupportedControl;
+    return checked == NativeHost12Status::Valid ? plan_status : Status::PhysicalFailure;
+}
+
 }  // namespace knhv

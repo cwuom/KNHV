@@ -1,5 +1,9 @@
 #include "test_support.h"
 #include "knhv_native_vmcs02.h"
+#include "knhv_native_host12.h"
+#include "knhv_nested_entry.h"
+#include "nested_test_fixture.h"
+#include "../src/nested/nested_internal.h"
 
 #include <map>
 
@@ -202,6 +206,125 @@ void CheckExternalInterrupts(TestState& state) {
             }
         }
     }
+}
+
+void PrepareLegacyGuest(Vmcs02Fixture& f) {
+    f.l1[kVmcsFieldEntryControls] &= ~(1ULL << 9);
+    f.l1[kVmcsFieldGuestCr0] = 0x80010033;
+    f.l1[kVmcsFieldGuestCr4] = 0x2060;
+    for (u32 index = 0; index < 4; ++index)
+        f.l1[kVmcsFieldGuestPdptr0 + index * 2] = 0x11001ULL + index * 0x1000ULL;
+}
+
+void CheckLegacyGuests(TestState& state) {
+    Vmcs02Fixture f;
+    PrepareLegacyGuest(f);
+    PhysicalOps hardware;
+    const bool built = f.Build() == NativeVmcs02Status::Success;
+    const auto programmed = built ? ProgramNativeVmcs02(hardware, kVmcs01, kVmcs02, f.plan)
+                                  : NativeVmcs02ProgrammingResult{};
+    bool pdptes = programmed.Succeeded();
+    for (u32 index = 0; index < 4; ++index) {
+        const u32 field = kVmcsFieldGuestPdptr0 + index * 2;
+        pdptes = pdptes && hardware.fields.count(field) == 1 && hardware.fields[field] == f.l1[field];
+    }
+    Check(state, "physical legacy PAE entry loads all four VMCS12 PDPTEs and retains a 64-bit L1 host",
+        built && pdptes && (hardware.fields[kVmcsFieldEntryControls] & (1U << 9)) == 0 &&
+        (hardware.fields[kVmcsFieldExitControls] & (1U << 9)) != 0 &&
+        hardware.fields[kVmcsFieldGuestEfer] == 0x801);
+    for (u32 index = 0; index < 4; ++index) {
+        Vmcs02Fixture missing;
+        PrepareLegacyGuest(missing);
+        const u32 field = kVmcsFieldGuestPdptr0 + index * 2;
+        missing.l1.erase(field);
+        Check(state, "a missing required legacy PDPTE cannot publish a partial runnable VMCS02",
+            missing.Build() == NativeVmcs02Status::SourceReadFailed &&
+            missing.plan.failure_field == field && missing.plan.image.count == 0);
+    }
+    Vmcs02Fixture non_pae;
+    PrepareLegacyGuest(non_pae);
+    non_pae.l1[kVmcsFieldGuestCr4] &= ~(1ULL << 5);
+    for (u32 index = 0; index < 4; ++index) non_pae.l1.erase(kVmcsFieldGuestPdptr0 + index * 2);
+    u64 ignored = 0;
+    Check(state, "legacy non-PAE paging does not read or program inactive VMCS PDPTEs",
+        non_pae.Build() == NativeVmcs02Status::Success &&
+        !non_pae.plan.image.Get(kVmcsFieldGuestPdptr0, ignored) && non_pae.Value(kVmcsFieldGuestEfer) == 0x801);
+    Vmcs02Fixture host;
+    PrepareLegacyGuest(host);
+    host.l1[kVmcsFieldExitControls] &= ~(1ULL << 9);
+    Check(state, "legacy L2 support preserves the 64-bit HOST12 requirement",
+        host.Build() == NativeVmcs02Status::UnsupportedControl && host.plan.image.count == 0);
+}
+
+void CheckLegacyHostFailure(TestState& state) {
+    struct Candidate {
+        Vmcs02Fixture vmcs;
+        NativeHost12Capabilities capabilities{48, 48, 0xD01};
+        NativeHost12Result host{};
+        NativeVmcs02Status status = NativeVmcs02Status::InvalidInput;
+    } candidate;
+    PrepareLegacyGuest(candidate.vmcs);
+    candidate.vmcs.l1[kVmcsFieldExitControls] &= ~(1ULL << 9);
+    candidate.status = candidate.vmcs.Build();
+    NestedFixture model;
+    NestedEntryCoordinator owner{};
+    NestedEntryTicket ticket{};
+    const bool ready = model.Start() && model.EntryState() && BindNestedEntryCoordinator(owner, model.cpu, 17, 0);
+    nested_internal::NativeOperandContext operands{};
+    operands.context = &candidate;
+    operands.read_entry_interruptibility = [](void*, u64& value) { value = 0; return true; };
+    operands.validate_entry = [](void* context, const NestedVcpu&, const NestedVmcs12&) {
+        auto& c = *static_cast<Candidate*>(context);
+        const auto status = ValidateNativeVmcs02HostProfile(c.vmcs.source, c.vmcs.input,
+            c.capabilities, c.status, c.vmcs.plan, c.host);
+        if (status == NativeVmcs02Status::InvalidControl) return nested_internal::NativeEntryDecision::InvalidControl;
+        return status == NativeVmcs02Status::InvalidHost ? nested_internal::NativeEntryDecision::InvalidHost
+                                                        : nested_internal::NativeEntryDecision::Unsupported;
+    };
+    const auto launch = NestedFixture::Instruction(VmxOpcode::Vmlaunch);
+    const auto result = ready ? nested_internal::DispatchNestedPreparedWithOperands(owner, &launch, ticket, &operands)
+                              : NestedResult{};
+    Check(state, "a legacy L2 request with invalid HOST12 mode reports VMfailValid error8 to the 64-bit L1",
+        ready && result.status == HvStatus::VmfailValid && result.instruction_error == 8 &&
+        model.cpu.instruction_error == 8 && candidate.host.status == NativeHost12Status::InvalidHost &&
+        candidate.host.failure_field == kVmcsFieldExitControls && !owner.pending);
+    candidate.status = NativeVmcs02Status::InvalidControl;
+    const auto controls = ready ? nested_internal::DispatchNestedPreparedWithOperands(owner, &launch, ticket, &operands)
+                                : NestedResult{};
+    Check(state, "invalid VM-entry controls still report error7 before the invalid HOST12 mode",
+        ready && controls.status == HvStatus::VmfailValid && controls.instruction_error == 7 &&
+        candidate.host.state.count == 0 && model.cpu.instruction_error == 7 && !owner.pending);
+}
+
+void CheckUnrestrictedGuests(TestState& state) {
+    for (const u64 cr0 : {0x20ULL, 0x21ULL}) {
+        Vmcs02Fixture f;
+        PrepareLegacyGuest(f);
+        f.l1[kVmcsFieldSecondaryControls] |= 1ULL << 7;
+        f.l1[kVmcsFieldGuestCr0] = cr0;
+        for (u32 index = 0; index < 4; ++index) f.l1.erase(kVmcsFieldGuestPdptr0 + index * 2);
+        PhysicalOps hardware;
+        const bool built = f.Build() == NativeVmcs02Status::Success;
+        const auto programmed = built ? ProgramNativeVmcs02(hardware, kVmcs01, kVmcs02, f.plan)
+                                      : NativeVmcs02ProgrammingResult{};
+        Check(state, "hardware unrestricted entry preserves real or unpaged mode without loading stale PDPTEs",
+            built && programmed.Succeeded() && hardware.fields[kVmcsFieldGuestCr0] == cr0 &&
+            hardware.fields[kVmcsFieldGuestEfer] == 0x901 &&
+            (hardware.fields[kVmcsFieldSecondaryControls] & 0x82U) == 0x82U &&
+            hardware.fields.count(kVmcsFieldGuestPdptr0) == 0);
+    }
+    Vmcs02Fixture no_ept;
+    PrepareLegacyGuest(no_ept);
+    no_ept.l1[kVmcsFieldSecondaryControls] = 1U << 7;
+    Check(state, "unrestricted guest requires EPT before a physical VMCS02 is published",
+        no_ept.Build() == NativeVmcs02Status::InvalidControl &&
+        no_ept.plan.failure_field == kVmcsFieldSecondaryControls && no_ept.plan.image.count == 0);
+    Vmcs02Fixture explicit_efer;
+    PrepareLegacyGuest(explicit_efer);
+    explicit_efer.l1[kVmcsFieldEntryControls] |= 1U << 15;
+    explicit_efer.l1[kVmcsFieldGuestEfer] = 0xD01;
+    Check(state, "explicit inconsistent guest EFER remains intact for the processor's late guest-state check",
+        explicit_efer.Build() == NativeVmcs02Status::Success && explicit_efer.Value(kVmcsFieldGuestEfer) == 0xD01);
 }
 
 void CheckRejection(TestState& state) {
@@ -710,6 +833,9 @@ void CheckMsrListControls(TestState& state) {
 void RunNativeVmcs02Contract(TestState& state) {
     CheckImages(state);
     CheckExternalInterrupts(state);
+    CheckLegacyGuests(state);
+    CheckLegacyHostFailure(state);
+    CheckUnrestrictedGuests(state);
     CheckRejection(state);
     CheckNmiControls(state);
     CheckMsrBitmaps(state);
