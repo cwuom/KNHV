@@ -462,7 +462,11 @@ VOID TargetCpuWorker(PVOID Context) {
                              : STATUS_UNSUCCESSFUL;
             }
         } else if (operation == TargetOperationStop) {
-            StopHvCallback(static_cast<ULONG_PTR>(work->Generation));
+            if constexpr (KNHV_NATIVE_HOST_MEMORY) {
+                (void)RunFrozenNativeStop(work->ProcessorIndex);
+            } else {
+                StopHvCallback(static_cast<ULONG_PTR>(work->Generation));
+            }
             result = IsNativeProcessorReleased(g_VcpuData[work->ProcessorIndex])
                          ? STATUS_SUCCESS
                          : STATUS_UNSUCCESSFUL;

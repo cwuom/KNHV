@@ -204,6 +204,8 @@ set(SOURCES
         src/vmx/native_cet_bootstrap.cpp
         src/vmx/native_cet_user.cpp
         src/vmx/native_handoff_mapping.cpp
+        src/vmx/native_return_preflight.cpp
+        src/vmx/native_stop_freeze.cpp
         src/vmx/native_nested_entry.cpp
         src/vmx/native_nested_runtime.cpp
         src/vmx/native_entry_start.cpp
@@ -316,6 +318,10 @@ set_property(SOURCE src/asm/vmx_launch.asm src/asm/vmx_entry.asm tests/native_ca
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_call.inc")
 set_property(SOURCE src/asm/vmx_launch.asm tests/native_call_asm.asm tests/native_far_call_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_far_call.inc")
+set_property(SOURCE src/asm/vmx_launch.asm tests/native_return_preflight_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_return_preflight.inc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_far_call.inc")
 set_property(SOURCE src/asm/vmx_entry.asm tests/native_teardown_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
@@ -526,6 +532,12 @@ if(KNHV_BUILD_TESTS)
             tests/native_call_layout_test.cpp
             tests/native_far_call_test.cpp
             tests/native_far_call_asm.asm
+            tests/native_return_proof_test.cpp
+            tests/native_return_validation_test.cpp
+            tests/native_return_mapping_test.cpp
+            tests/native_stop_freeze_test.cpp
+            tests/native_return_preflight_test.cpp
+            tests/native_return_preflight_asm.asm
             tests/native_nested_release_test.cpp
             tests/native_call_asm.asm
             tests/native_teardown_asm.asm

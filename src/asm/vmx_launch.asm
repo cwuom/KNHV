@@ -2,6 +2,7 @@
 include vmx_asm.inc
 include native_call.inc
 include native_far_call.inc
+include native_return_preflight.inc
 .errnz NATIVE_CALL_STACK_BYTES - NATIVE_FAR_BODY_BYTES
 
 .code
@@ -15,6 +16,9 @@ PUBLIC HvNativeCallMappingEnd
 PUBLIC HvNativeCallInstruction
 PUBLIC HvNativeCallContinuation
 PUBLIC HvNativeCallFarReturn
+IF KNHV_NATIVE_HOST_MEMORY
+PUBLIC HvNativeReturnPreflightInstruction, HvNativeReturnPreflightContinuation
+ENDIF
 
 HvLaunchGuest proc frame
     ; Keep a private failure stack so a VMfailValid/VMfailInvalid return cannot
@@ -234,6 +238,13 @@ EnableHvCallback endp
 HvCall proc frame
 HvNativeCallMappingBegin::
     db 0F3h, 00Fh, 01Eh, 0FAh
+IF KNHV_NATIVE_HOST_MEMORY
+    NATIVE_RETURN_PREFLIGHT HvNativeReturnPreflightInstruction, HvNativeReturnPreflightContinuation, nativeCallRejected
+    jmp nativeCallPrepared
+nativeCallRejected::
+    ret
+nativeCallPrepared::
+ENDIF
     NATIVE_FAR_OUTER_PROLOG nativeCallAllocated, nativeCallFlags
     NATIVE_FAR_ENTER HvNativeCallFarEntry
 HvNativeCallFarReturn::

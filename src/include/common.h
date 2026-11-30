@@ -7,6 +7,8 @@
 #include "knhv_native_selector_snapshot.h"
 #include "knhv_native_restore.h"
 #include "knhv_native_handoff.h"
+#include "knhv_native_return_proof.h"
+#include "knhv_native_return_mapping.h"
 #include "knhv_xstate_layout.h"
 
 using u64 = unsigned __int64;
@@ -25,6 +27,7 @@ struct EntryState;
 // constants
 constexpr u64 HYPERVISOR_MAGIC = 0x13371337;
 constexpr u64 VMCALL_UNLOAD    = 0xDEADBEEF;
+constexpr u64 VMCALL_RETURN_PREFLIGHT = 0xDEADBEF0;
 
 // The recorder is allocated before VMX starts and is written from IPI/root
 // paths without locks, allocation, formatting, or debugger output
@@ -724,6 +727,8 @@ struct VcpuContext {
     u32 NativeL2ProbeExits;
     u32 NativeL2ProbeFailure;
     knhv_native::EntryState* NativeEntry;
+    knhv::NativeReturnProof NativeReturnProof;
+    knhv::NativeReturnMappingPlan NativeReturnPlan;
 };
 
 static_assert(offsetof(VcpuContext, NativeHandoff) ==

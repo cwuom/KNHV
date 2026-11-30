@@ -105,6 +105,8 @@ extern "C" u64 PrepareCurrentVcpuTeardown(GuestContext* context) {
     if (!ops.Identity(false, false) || !BindNativeHandoffRoot(vcpu.NativeHandoff, handoff))
         return static_cast<u64>(NativeTeardownDecision::Invalid);
     const auto decision = CommitNativeTeardownMarker(ops);
+    if (decision == NativeTeardownDecision::Proceed && !ConsumeNativeReturnPreflight(vcpu, *context))
+        return static_cast<u64>(NativeTeardownDecision::Invalid);
     if (decision == NativeTeardownDecision::Proceed &&
         !CaptureNativeHandoff(ops, vcpu.NativeHandoff, handoff, context->GuestCr4))
         return static_cast<u64>(NativeTeardownDecision::Invalid);
@@ -233,7 +235,8 @@ extern "C" u64 PrepareNativeSspHandoff(GuestContext* context, u64 commit_rsp) {
     if (InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(&bridge.async_state), 1, 0) != 0) return 0;
     const auto readiness = marker.Readiness();
     if (readiness == NativeTeardownReadiness::Invalid) return 0;
-    if (readiness == NativeTeardownReadiness::Pending || (context->GuestSCet & IA32_CET_ENABLE_MASK) != 0) {
+    if (readiness == NativeTeardownReadiness::Pending ||
+        ((context->GuestSCet & IA32_CET_ENABLE_MASK) != 0 && !NativeReturnPreflightAuthorizesCet(*vcpu, *context))) {
         InterlockedOr64(reinterpret_cast<volatile LONG64*>(&bridge.async_state), 1LL << 32);
         return 2;
     }

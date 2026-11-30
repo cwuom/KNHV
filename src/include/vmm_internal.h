@@ -58,6 +58,7 @@ void HvCall(u64 magic, u64 command, u64 arg1, u64 arg2);
 extern const u8 HvNativeRestoreMappingBegin[], HvNativeRestoreMappingEnd[];
 extern const u8 HvNativeCallMappingBegin[], HvNativeCallMappingEnd[];
 extern const u8 HvNativeCallInstruction[], HvNativeCallContinuation[];
+extern const u8 HvNativeReturnPreflightInstruction[], HvNativeReturnPreflightContinuation[], HvNativeCallFarReturn[];
 void HvVmExitEntryPoint();
 
 void HvHostException0();
@@ -673,6 +674,14 @@ u64 GetDebugctlCapabilityMask();
 bool UpdateNativeTeardownContract(VcpuContext* vcpu);
 namespace knhv { enum class NativeHandoffMappingDisposition : u32; }
 knhv::NativeHandoffMappingDisposition ValidateNativeTeardownMappings(VcpuContext& vcpu, const GuestContext& context);
+bool HandleNativeReturnPreflight(GuestContext* context);
+void ObserveNativeReturnPreflight(VcpuContext& vcpu);
+knhv::NativeHandoffMappingDisposition ValidateNativeReturnPreflight(VcpuContext& vcpu, const GuestContext& context);
+bool ConsumeNativeReturnPreflight(VcpuContext& vcpu, const GuestContext& context);
+bool NativeReturnPreflightAuthorizesCet(const VcpuContext& vcpu, const GuestContext& context);
+bool RunFrozenNativeStop(u32 target);
+bool ReadFrozenNativeStop(u32 cpu, u64& epoch);
+bool MatchesFrozenNativeStop(u32 cpu, u64 epoch);
 bool ShouldLaunchOnThisProcessor(u32 id);
 bool ShouldReportLaunchResult(u32 processor_index);
 u32 ExpectedLaunchProcessorCount();

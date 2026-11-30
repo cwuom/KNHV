@@ -97,6 +97,8 @@ void InjectGuestException(GuestContext* c, u8 vector, bool hasErrorCode,
 // handle hypervisor unload requests
 bool HandleVmCall(GuestContext* Ctx) {
     if (!Ctx) return false;
+    if ((Ctx->GuestCs & 3U) == 0 && Ctx->Rcx == HYPERVISOR_MAGIC &&
+        Ctx->Rdx == VMCALL_RETURN_PREFLIGHT) return HandleNativeReturnPreflight(Ctx);
     // calling convention: rcx = magic, rdx = command
     if ((Ctx->GuestCs & 3U) == 0 &&
         Ctx->Rcx == HYPERVISOR_MAGIC && Ctx->Rdx == VMCALL_UNLOAD) {
@@ -1143,6 +1145,7 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
         FailFirstExitProbeAtFatalBoundary(vcpu, cpuId);
         return;
     }
+    ObserveNativeReturnPreflight(*vcpu);
     // IA32_KERNEL_GS_BASE is not represented in the VMCS.  The VM-exit
     // assembly stub snapshots the guest value before restoring the host
     // per-CPU value; copy that snapshot into the teardown context so the

@@ -52,6 +52,8 @@ bool CodeRange(const u8* begin, const u8* end, NativeHandoffRange& range) {
 
 knhv::NativeHandoffMappingDisposition ValidateNativeTeardownMappings(VcpuContext& vcpu, const GuestContext& context) {
     using Disposition = knhv::NativeHandoffMappingDisposition;
+    const auto preflight = ValidateNativeReturnPreflight(vcpu, context);
+    if (preflight != Disposition::Ready) return preflight;
     auto* memory = knhv_native::g_native_host_memory;
     const u32 cpu = CurrentProcessorIndex();
     if (memory == nullptr || memory->ready != 1 || memory->cpu_count > knhv_native::kHostCpuCapacity ||
@@ -75,7 +77,10 @@ knhv::NativeHandoffMappingDisposition ValidateNativeTeardownMappings(VcpuContext
     ranges[5] = {vcpu.HostGdtBase, static_cast<u64>(vcpu.HostGdtLimit) + 1, 0};
     ranges[6] = {vcpu.HostIdtBase, static_cast<u64>(vcpu.HostIdtLimit) + 1, 0};
     ranges[7] = {vcpu.HostTrBase, static_cast<u64>(vcpu.HostTrLimit) + 1, knhv::kNativeHandoffWrite};
-    const auto result = knhv::CheckNativeHandoffMappings(ops, ops.input, ranges, RTL_NUMBER_OF(ranges));
+    auto checked = ops.input;
+    // the frozen return proof already checked the real supervisor CET stack permissions
+    checked.guest.s_cet = 0;
+    const auto result = knhv::CheckNativeHandoffMappings(ops, checked, ranges, RTL_NUMBER_OF(ranges));
     const auto disposition = knhv::ClassifyNativeHandoffMapping(result.status);
     if (disposition != Disposition::Ready)
         WriteHvTrace(&vcpu, cpu, HvTraceEventContractFail, static_cast<u64>(result.status), result.range_index, result.linear, result.checked_pages);
