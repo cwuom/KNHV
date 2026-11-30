@@ -264,6 +264,7 @@ set(SOURCES
         src/asm/native_root_nmi.inc
         src/asm/native_nmi_kick.inc
         src/asm/native_nmi_ack.inc
+        src/asm/native_cet_handoff.inc
         src/asm/native_l2_asm.inc
         src/asm/vmx_asm.inc
         src/include/common.h
@@ -311,6 +312,8 @@ set_property(SOURCE src/asm/vmx_launch.asm src/asm/vmx_entry.asm tests/native_ca
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_call.inc")
 set_property(SOURCE src/asm/vmx_entry.asm tests/native_teardown_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/vmx_asm.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_cet_handoff.inc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_handoff.inc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_teardown.inc")
 set_property(SOURCE src/asm/vmx_entry.asm tests/native_nmi_guard_asm.asm

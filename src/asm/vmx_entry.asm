@@ -5,6 +5,7 @@ include native_root_msr.inc
 include native_root_nmi.inc
 include native_nmi_kick.inc
 include native_teardown.inc
+include native_cet_handoff.inc
 include native_call.inc
 include native_handoff.inc
 include native_nmi_guard.inc
@@ -1118,26 +1119,9 @@ restoreGuestFxsave:
     fxrstor64 [r10]
 
 restoreGuestStateDone:
-    ; restore the guest CET fields selected by the VMCS contract before the
-    ; native handoff. the fields are valid only on CET-capable processors
-    cmp byte ptr [g_CetVmcsEnabled], 0
-    je restoreGuestCetDone
-    mov ecx, MSR_IA32_S_CET
-    mov rax, [r10 + CTX_GUEST_S_CET]
-    mov rdx, rax
-    shr rdx, 20h
-    wrmsr
-    mov ecx, MSR_IA32_PL0_SSP
-    mov rax, [r10 + CTX_GUEST_SSP]
-    mov rdx, rax
-    shr rdx, 20h
-    wrmsr
-    mov ecx, MSR_IA32_INTERRUPT_SSP_TABLE
-    mov rax, [r10 + CTX_GUEST_INTR_SSP_TABLE]
-    mov rdx, rax
-    shr rdx, 20h
-    wrmsr
-restoreGuestCetDone:
+    ; restore the VMCS-managed CET MSRs before native handoff
+    ; live SSP still needs a separate architectural restoration path
+    NATIVE_RESTORE_CET_MSRS r10, byte ptr [g_CetVmcsEnabled], wrmsr
     ; HOST_IDTR_BASE uses the private VMX-root table. Restore the exact native
     ; Windows IDTR immediately before the architectural handoff. Interrupts
     ; remain disabled until IRETQ restores the guest RFLAGS.

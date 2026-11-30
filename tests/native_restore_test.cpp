@@ -1,8 +1,72 @@
 #include "test_support.h"
 #include "knhv_native_restore.h"
 
+#include <array>
+#include <cstddef>
+
 namespace knhv_tests {
 namespace {
+
+struct CetMsrSnapshot {
+    std::uint64_t supervisor_cet;
+    std::uint64_t pl0_ssp;
+    std::uint64_t interrupt_ssp_table;
+    std::uint32_t writes = 0;
+    std::uint32_t unknown_msr = 0;
+    std::array<std::uint32_t, 3> written_msrs{};
+    std::uint32_t overflow = 0;
+};
+static_assert(sizeof(CetMsrSnapshot) == 0x30);
+static_assert(offsetof(CetMsrSnapshot, writes) == 0x18);
+static_assert(offsetof(CetMsrSnapshot, unknown_msr) == 0x1C);
+static_assert(offsetof(CetMsrSnapshot, written_msrs) == 0x20);
+static_assert(offsetof(CetMsrSnapshot, overflow) == 0x2C);
+
+extern "C" void HvTestNativeCetHandoff(const std::uint64_t* frame,
+                                      CetMsrSnapshot* snapshot,
+                                      std::uint32_t enabled);
+
+void CheckNativeCetHandoff(TestState& state) {
+    constexpr std::size_t supervisor_cet_slot = 0x1118 / sizeof(std::uint64_t);
+    constexpr std::size_t live_ssp_slot = 0x1120 / sizeof(std::uint64_t);
+    constexpr std::size_t interrupt_table_slot = 0x1128 / sizeof(std::uint64_t);
+    alignas(64) std::array<std::uint64_t, 0x1180 / sizeof(std::uint64_t)> frame{};
+    frame.fill(0xA5B6C7D8E9FA1020ULL);
+    frame[supervisor_cet_slot] = 5;
+    frame[interrupt_table_slot] = 0xFFFFF80313579000ULL;
+    struct Case { const char* name; std::uint64_t pl0; std::uint64_t live; };
+    constexpr Case cases[] = {
+        {"zero PL0 and distinct live SSP", 0, 0xFFFFF80011223340ULL},
+        {"nonzero PL0 and distinct live SSP", 0xFFFFF801A1B2C300ULL, 0xFFFFF802D4E5F600ULL},
+        {"zero PL0 and zero live SSP", 0, 0},
+        {"equal nonzero PL0 and live SSP", 0xFFFFF8042468A000ULL, 0xFFFFF8042468A000ULL},
+    };
+    for (const auto& test : cases) {
+        frame[live_ssp_slot] = test.live;
+        const auto before = frame;
+        CetMsrSnapshot snapshot{0x11, test.pl0, 0x22};
+        HvTestNativeCetHandoff(frame.data(), &snapshot, 1);
+        Check(state, "the shared native CET handoff preserves the current PL0_SSP",
+              snapshot.pl0_ssp == test.pl0, test.name);
+        Check(state, "the shared native CET handoff restores the VMCS-managed CET MSRs",
+              snapshot.supervisor_cet == frame[supervisor_cet_slot] &&
+                  snapshot.interrupt_ssp_table == frame[interrupt_table_slot], test.name);
+        Check(state, "the shared native CET handoff writes only S_CET and the interrupt SSP table",
+              snapshot.writes == 2 && snapshot.unknown_msr == 0 && snapshot.overflow == 0 &&
+                  snapshot.written_msrs[0] == 0x6A2 && snapshot.written_msrs[1] == 0x6A8,
+              test.name);
+        Check(state, "the shared native CET handoff leaves its source context unchanged",
+              frame == before, test.name);
+    }
+    const auto before = frame;
+    CetMsrSnapshot disabled{0x1122334455667788ULL, 0xFFFFF805ABCDF000ULL, 0xFFEEDDCCBBAA0099ULL};
+    HvTestNativeCetHandoff(frame.data(), &disabled, 0);
+    Check(state, "disabled CET handoff leaves every MSR and the source context untouched",
+          disabled.supervisor_cet == 0x1122334455667788ULL &&
+              disabled.pl0_ssp == 0xFFFFF805ABCDF000ULL &&
+              disabled.interrupt_ssp_table == 0xFFEEDDCCBBAA0099ULL && disabled.writes == 0 &&
+              disabled.unknown_msr == 0 && disabled.overflow == 0 && frame == before);
+}
 
 void CheckNativeStopCompletion(TestState& state) {
     using knhv::NativeStopCompletion;
@@ -127,6 +191,7 @@ void CheckTargetWorkTimeout(TestState& state) {
 }  // namespace
 
 void RunNativeRestoreContract(TestState& state) {
+    CheckNativeCetHandoff(state);
     CheckNativeStopCompletion(state);
     CheckNativeStopReturn(state);
     CheckNativeLaunchRelease(state);
