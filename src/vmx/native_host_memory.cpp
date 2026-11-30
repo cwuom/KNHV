@@ -14,8 +14,9 @@ bool HostMemoryFailure(const HostMemory& memory, const char* stage,
     KNHV_PASSIVE_PRINT("[KNHV] host memory failure: stage=%s cpu=%u resource=%s index=%u\n",
         stage, memory.resource_cpu, memory.resource_name, index);
     KNHV_PASSIVE_PRINT("[KNHV] host memory detail: value0=0x%llX value1=0x%llX "
-                       "tables=%u proofs=%u protected=%u\n",
-        value0, value1, memory.used_tables, memory.proof_count, memory.protected_count);
+                       "tables=%u/%u proofs=%u/%u protected=%u\n",
+        value0, value1, memory.used_tables, memory.table_capacity,
+        memory.proof_count, kHostProofCapacity, memory.protected_count);
     return false;
 }
 
@@ -26,7 +27,7 @@ u32 FrameHash(u64 frame) {
 }
 
 bool RegisterFrames(HostMemory& memory) {
-    for (u32 index = 0; index < kHostTableCapacity; ++index) {
+    for (u32 index = 0; index < memory.table_capacity; ++index) {
         const u64 frame = static_cast<u64>(MmGetPhysicalAddress(memory.arena + index * PAGE_SIZE).QuadPart);
         if (!knhv::native_host_paging_detail::ValidFrame(frame, memory.physical_bits) ||
             frame == memory.source_root) return HostMemoryFailure(memory, "arena-frame", frame, memory.source_root, index);
@@ -169,7 +170,7 @@ bool CaptureRam(HostMemory& memory) {
 bool PrepareBacking(HostMemory& memory) {
     memory.resource_name = "backing";
     memory.arena = static_cast<u8*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,
-        static_cast<SIZE_T>(kHostTableCapacity) * PAGE_SIZE, TAG_HV00));
+        static_cast<SIZE_T>(memory.table_capacity) * PAGE_SIZE, TAG_HV00));
     memory.proofs = static_cast<MappingProof*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,
         sizeof(MappingProof) * kHostProofCapacity, TAG_HV00));
     memory.protected_bytes = static_cast<knhv::NativePhysicalRange*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,
@@ -196,7 +197,7 @@ bool PrepareBacking(HostMemory& memory) {
     }
     memory.resource_cpu = kHostCpuCapacity;
     return RecordResource(memory, "host-memory", &memory, sizeof(memory)) &&
-        RecordResource(memory, "table-arena", memory.arena, static_cast<u64>(kHostTableCapacity) * PAGE_SIZE, 5) &&
+        RecordResource(memory, "table-arena", memory.arena, static_cast<u64>(memory.table_capacity) * PAGE_SIZE, 5) &&
         RecordResource(memory, "mapping-proofs", memory.proofs, sizeof(MappingProof) * kHostProofCapacity) &&
         RecordResource(memory, "protected-ranges", memory.protected_bytes, sizeof(knhv::NativePhysicalRange) * kHostProofCapacity) &&
         RecordResource(memory, "vcpu-array", g_VcpuData, sizeof(VcpuContext) * memory.cpu_count) &&
@@ -221,7 +222,7 @@ u64* FindOwnedTable(HostMemory& memory, u64 frame) {
 }
 
 bool AllocateOwnedTable(HostMemory& memory, u64& frame, u64*& entries) {
-    if (memory.used_tables == kHostTableCapacity) return false;
+    if (memory.used_tables >= memory.table_capacity) return false;
     const u32 index = memory.used_tables++;
     frame = memory.frames[index];
     entries = reinterpret_cast<u64*>(memory.arena + index * PAGE_SIZE);
@@ -244,31 +245,46 @@ bool PrepareNativeHostMemory() {
                 __readcr0(), __readcr4());
             return false;
         }
-        void* storage = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(HostMemory), TAG_HV00);
-        if (storage == nullptr) {
-            KNHV_PASSIVE_PRINT("[KNHV] host memory allocation failed: bytes=%llu\n", static_cast<u64>(sizeof(HostMemory)));
-            return false;
+        u32 capacity = knhv::kNativeHostInitialTableCapacity;
+        for (;;) {
+            void* storage = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(HostMemory), TAG_HV00);
+            if (storage == nullptr) {
+                KNHV_PASSIVE_PRINT("[KNHV] host memory allocation failed: bytes=%llu\n", static_cast<u64>(sizeof(HostMemory)));
+                return false;
+            }
+            auto& memory = *new (storage) HostMemory{};
+            g_native_host_memory = &memory;
+            memory.table_capacity = capacity;
+            memory.cpu_count = g_ProcessorCount;
+            memory.source_root = g_HostCr3 & knhv::kNativePagingAddressMask;
+            int registers[4]{};
+            __cpuidex(registers, 0x80000008, 0);
+            memory.physical_bits = static_cast<u32>(registers[0]) & 0xFFU;
+            __cpuidex(registers, 0x80000001, 0);
+            memory.supports_1gb = (static_cast<u32>(registers[3]) & (1U << 26)) != 0;
+            if (memory.physical_bits < 32 || memory.physical_bits > 52)
+                return HostMemoryFailure(memory, "physical-width", memory.physical_bits);
+            if (!PrepareBacking(memory)) return false;
+            SortAndMergeProtected(memory);
+            if (!BootstrapOwnedHostPaging(memory)) {
+                const u32 next = memory.abort_clone == 0 && memory.ready == 0 &&
+                    static_cast<u64>(memory.arrived) == memory.expected_mask ?
+                    knhv::NextNativeHostTableCapacity(capacity, memory.clone.status) : 0;
+                if (next == 0) return false;
+                KNHV_PASSIVE_PRINT("[KNHV] host table capacity retry: old=%u next=%u max=%u\n",
+                    capacity, next, kHostMaxTableCapacity);
+                // no VMX owner exists yet; rebuild proofs and zeroed tables after the freeze ends
+                ReleaseNativeHostMemory();
+                capacity = next;
+                continue;
+            }
+            MemoryBarrier();
+            InterlockedExchange(&memory.ready, 1);
+            KNHV_PASSIVE_PRINT("[KNHV] owned host paging: root=0x%llX tables=%u/%u protected=%u "
+                               "cpus=%u hot_remove=unsupported\n", memory.root, memory.used_tables,
+                               memory.table_capacity, memory.protected_count, memory.cpu_count);
+            return true;
         }
-        auto& memory = *new (storage) HostMemory{};
-        g_native_host_memory = &memory;
-        memory.cpu_count = g_ProcessorCount;
-        memory.source_root = g_HostCr3 & knhv::kNativePagingAddressMask;
-        int registers[4]{};
-        __cpuidex(registers, 0x80000008, 0);
-        memory.physical_bits = static_cast<u32>(registers[0]) & 0xFFU;
-        __cpuidex(registers, 0x80000001, 0);
-        memory.supports_1gb = (static_cast<u32>(registers[3]) & (1U << 26)) != 0;
-        if (memory.physical_bits < 32 || memory.physical_bits > 52)
-            return HostMemoryFailure(memory, "physical-width", memory.physical_bits);
-        if (!PrepareBacking(memory)) return false;
-        SortAndMergeProtected(memory);
-        if (!BootstrapOwnedHostPaging(memory)) return false;
-        MemoryBarrier();
-        InterlockedExchange(&memory.ready, 1);
-        KNHV_PASSIVE_PRINT("[KNHV] owned host paging: root=0x%llX tables=%u protected=%u "
-                           "cpus=%u hot_remove=unsupported\n", memory.root, memory.used_tables,
-                           memory.protected_count, memory.cpu_count);
-        return true;
     } else {
         return true;
     }

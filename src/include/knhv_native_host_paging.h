@@ -12,6 +12,21 @@ enum class NativePagingStatus : u32 {
     Success, InvalidInput, SourceReadFailed, InvalidSource, CapacityExceeded, Deadline
 };
 
+constexpr u32 kNativeHostInitialTableCapacity = 8192;
+constexpr u32 kNativeHostMaxTableCapacity = 65536;
+constexpr u32 kNativeHostScratchTableCount = 3;
+
+inline u32 NextNativeHostTableCapacity(u32 capacity, NativePagingStatus status) {
+    if (status != NativePagingStatus::CapacityExceeded || capacity < kNativeHostInitialTableCapacity ||
+        capacity >= kNativeHostMaxTableCapacity || (capacity & (capacity - 1U)) != 0) return 0;
+    return capacity * 2U;
+}
+
+inline bool NativeHostCloneTableAvailable(u32 used, u32 capacity) {
+    return capacity > kNativeHostScratchTableCount && capacity <= kNativeHostMaxTableCapacity &&
+        used < capacity - kNativeHostScratchTableCount;
+}
+
 struct NativePagingInput {
     u64 source_root;
     u32 physical_bits;

@@ -6,9 +6,9 @@
 
 namespace knhv_native {
 
-constexpr u32 kHostTableCapacity = 8192;
-constexpr u32 kHostTableHashSize = 16384;
-constexpr u32 kHostProofCapacity = 65536;
+constexpr u32 kHostMaxTableCapacity = knhv::kNativeHostMaxTableCapacity;
+constexpr u32 kHostTableHashSize = kHostMaxTableCapacity * 2;
+constexpr u32 kHostProofCapacity = kHostMaxTableCapacity * 2;
 constexpr u32 kHostRamCapacity = 1024;
 constexpr u32 kHostCpuCapacity = 64;
 constexpr u64 kHostScratchBase = 1ULL << 39;
@@ -51,7 +51,7 @@ struct HostMemory {
     MappingProof* proofs = nullptr;
     knhv::NativePhysicalRange* protected_bytes = nullptr;
     HostWindow* windows[kHostCpuCapacity]{};
-    u64 frames[kHostTableCapacity]{};
+    u64 frames[kHostMaxTableCapacity]{};
     u64 cpu_seals[kHostCpuCapacity]{};
     u32 frame_hash[kHostTableHashSize]{};
     knhv::NativePhysicalRange ram[kHostRamCapacity]{};
@@ -59,6 +59,7 @@ struct HostMemory {
     u32 proof_count = 0;
     u32 protected_count = 0;
     u32 used_tables = 0;
+    u32 table_capacity = knhv::kNativeHostInitialTableCapacity;
     u32 cpu_count = 0;
     u32 physical_bits = 0;
     u32 self_slot = 0;

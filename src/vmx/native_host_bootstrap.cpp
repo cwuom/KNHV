@@ -12,7 +12,10 @@ struct PagingOps {
         return InterlockedCompareExchange(&memory.abort_clone, 0, 0) == 0 &&
             __rdtsc() - memory.start_tsc < kHostCloneBudget;
     }
-    bool AllocateTable(u64& frame, u64*& entries) { return AllocateOwnedTable(memory, frame, entries); }
+    bool AllocateTable(u64& frame, u64*& entries) {
+        return knhv::NativeHostCloneTableAvailable(memory.used_tables, memory.table_capacity) &&
+            AllocateOwnedTable(memory, frame, entries);
+    }
     bool ReadSourceEntry(u32 level, u32 path, u32 index, u64& value) {
         if (level == 0 || level > 4 || index >= 512) return false;
         if (source_paths[level] != path) {
@@ -205,7 +208,7 @@ bool BootstrapOwnedHostPaging(HostMemory& memory) {
         if (!valid) {
             KNHV_PASSIVE_PRINT("[KNHV] host clone: status=%u tables=%u/%u leaves=%u/%u/%u "
                                "elapsed=0x%llX budget=0x%llX\n",
-                static_cast<u32>(memory.clone.status), memory.used_tables, kHostTableCapacity,
+                static_cast<u32>(memory.clone.status), memory.used_tables, memory.table_capacity,
                 memory.clone.leaves_4k, memory.clone.leaves_2m, memory.clone.leaves_1g,
                 __rdtsc() - memory.start_tsc, kHostCloneBudget);
             KNHV_PASSIVE_PRINT("[KNHV] host freeze: arrived=0x%llX expected=0x%llX "

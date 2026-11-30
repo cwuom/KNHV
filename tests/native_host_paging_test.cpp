@@ -22,6 +22,8 @@ struct PagingFixture {
     bool readable = true;
     u32 unreadable_level = 0;
     u32 unreadable_index = 0;
+    bool reserve_scratch = false;
+    u64 target_base = 0x10000;
 
     PagingFixture() {
         source[0x1000][kSelf] = 0x1003;
@@ -36,8 +38,9 @@ struct PagingFixture {
 
     bool WithinBudget() const { return budget; }
     bool AllocateTable(u64& frame, u64*& entries) {
-        if (allocations == capacity) return false;
-        frame = 0x10000 + static_cast<u64>(allocations++) * 0x1000;
+        if (allocations == capacity ||
+            (reserve_scratch && !NativeHostCloneTableAvailable(allocations, capacity))) return false;
+        frame = target_base + static_cast<u64>(allocations++) * 0x1000;
         auto& table = target[frame];
         table.fill(0);
         entries = table.data();
@@ -157,6 +160,73 @@ void CheckTableCache(TestState& state) {
           walked && translated.physical == 0x800000 && translated.cache_index == 7);
 }
 
+void CheckCapacityGrowth(TestState& state) {
+    Check(state, "only host table exhaustion permits a bounded capacity increase",
+          NextNativeHostTableCapacity(8192, NativePagingStatus::CapacityExceeded) == 16384 &&
+              NextNativeHostTableCapacity(16384, NativePagingStatus::CapacityExceeded) == 32768 &&
+              NextNativeHostTableCapacity(32768, NativePagingStatus::CapacityExceeded) == 65536 &&
+              NextNativeHostTableCapacity(65536, NativePagingStatus::CapacityExceeded) == 0);
+    bool rejects_other_failures = true;
+    for (const auto status : {NativePagingStatus::Success, NativePagingStatus::InvalidInput,
+             NativePagingStatus::SourceReadFailed, NativePagingStatus::InvalidSource, NativePagingStatus::Deadline})
+        rejects_other_failures &= NextNativeHostTableCapacity(8192, status) == 0;
+    Check(state, "host capacity growth cannot retry invalid paging or a freeze deadline",
+          rejects_other_failures && NextNativeHostTableCapacity(0, NativePagingStatus::CapacityExceeded) == 0 &&
+              NextNativeHostTableCapacity(8193, NativePagingStatus::CapacityExceeded) == 0 &&
+              NextNativeHostTableCapacity(~0U, NativePagingStatus::CapacityExceeded) == 0);
+    PagingFixture tight;
+    tight.capacity = 6;
+    tight.reserve_scratch = true;
+    const auto rejected = CloneNativeHostPaging(tight, kInput);
+    Check(state, "host clone reserves all three scratch tables before publishing a root",
+          rejected.status == NativePagingStatus::CapacityExceeded && rejected.root == 0 && tight.allocations == 3);
+    PagingFixture exact;
+    exact.capacity = 7;
+    exact.reserve_scratch = true;
+    const auto accepted = CloneNativeHostPaging(exact, kInput);
+    Check(state, "an exact clone plus scratch allocation fits without unnecessary growth",
+          accepted.status == NativePagingStatus::Success && exact.capacity - exact.allocations == 3 &&
+              !NativeHostCloneTableAvailable(0, 3) && !NativeHostCloneTableAvailable(~0U, 7) &&
+              !NativeHostCloneTableAvailable(0, 0) && !NativeHostCloneTableAvailable(0, 65537));
+
+    PagingFixture large;
+    large.source.clear();
+    large.source[0x1000][kSelf] = 0x1003;
+    large.source[0x1000][kKernel] = 0x2003;
+    large.target_base = 0x100000000ULL;
+    u64 frame = 0x1000000;
+    u32 leaves = 0;
+    for (u32 pdpt = 0; leaves < 8200; ++pdpt) {
+        const u64 pd = frame;
+        frame += 0x1000;
+        large.source[0x2000][pdpt] = pd | 3;
+        for (u32 index = 0; index < 512 && leaves < 8200; ++index, ++leaves) {
+            large.source[pd][index] = frame | 3;
+            large.source[frame][0] = 0x800163;
+            frame += 0x1000;
+        }
+    }
+    const auto before = large.source;
+    large.capacity = 8192;
+    large.reserve_scratch = true;
+    const auto exhausted = CloneNativeHostPaging(large, kInput);
+    const u32 grown = NextNativeHostTableCapacity(large.capacity, exhausted.status);
+    bool recovered = false;
+    if (grown != 0) {
+        large.target.clear();
+        large.allocations = 0;
+        large.capacity = grown;
+        const auto complete = CloneNativeHostPaging(large, kInput);
+        NativeHostTranslation translated{};
+        recovered = complete.status == NativePagingStatus::Success && complete.tables > 8192 &&
+            complete.leaves_4k == 8200 && large.capacity - large.allocations >= 3 &&
+            WalkNativeHostPaging(large, complete.root, 48, 0xFFFF800000000123ULL, translated) &&
+            translated.physical == 0x800123 && large.source == before;
+    }
+    Check(state, "a kernel tree exceeding 8192 tables recovers with fresh bounded backing",
+          exhausted.status == NativePagingStatus::CapacityExceeded && exhausted.root == 0 && recovered);
+}
+
 }  // namespace
 
 void RunNativeHostPagingContract(TestState& state) {
@@ -164,6 +234,7 @@ void RunNativeHostPagingContract(TestState& state) {
     CheckFailures(state);
     CheckRecursiveAlias(state);
     CheckTableCache(state);
+    CheckCapacityGrowth(state);
 }
 
 }  // namespace knhv_tests
