@@ -335,6 +335,7 @@ constexpr u32 kVmcsFieldGuestInterruptibilityInfo = 0x4824U;
 constexpr u32 kVmcsFieldGuestActivityState = 0x4826U;
 constexpr u32 kVmcsFieldGuestSmBase = 0x4828U;
 constexpr u32 kVmcsFieldGuestSysenterCs = 0x482AU;
+constexpr u32 kVmcsFieldVmxPreemptionTimerValue = 0x482EU;
 constexpr u32 kVmcsFieldHostSysenterCs = 0x4C00U;
 
 // Natural-width control and exit information

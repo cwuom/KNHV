@@ -75,18 +75,30 @@ struct Fixture {
         physical.entry_failure = (reason & (1U << 31)) != 0;
         physical.metadata.Put(kVmcsFieldExitReason, reason);
         if (physical.entry_failure) return;
+        fields[kVmcsFieldVmentryIntrInfo] &= ~(1ULL << 31);
         physical.metadata.Put(kVmcsFieldVmExitIdtVectoringInfo, 0);
         physical.metadata.Put(kVmcsFieldVmExitIntrInfo, reason == 0 ? 0x80000202U : 0);
         physical.guest.Put(kVmcsFieldGuestInterruptibilityInfo, fields[kVmcsFieldGuestInterruptibilityInfo]);
         physical.guest.Put(kVmcsFieldGuestActivityState, fields[kVmcsFieldGuestActivityState]);
         physical.guest.Put(kVmcsFieldGuestRip, 0x1122334455667788ULL);
         physical.guest.Put(kVmcsFieldGuestRflags, 0x10202);
+        physical.guest.Put(kVmcsFieldGuestPendingDebugExceptions, 0);
+        if (state.timer_mode == 1) physical.guest.Put(kNativeNmiTimerField, fields[kNativeNmiTimerField]);
     }
     void ResetIo(u32 fault = 0) { calls = 0; fault_at = fault; reads.clear(); writes.clear(); }
     NativeNmiKickResult Prepare() { return PrepareNativeNmiKick(*this, state, binding); }
     NativeNmiKickResult Observe(u64 serial = 1) { return ObserveNativeNmiKick(*this, state, binding, physical, serial); }
     bool Project(u64 serial = 1) { return BuildNativeNmiKickReflection(state, binding, physical, serial, projected); }
     bool Release() const { return CanReleaseNativeNmiKick(state, binding); }
+    bool Timer(bool intercept = true) {
+        const u32 pin = 0x56U | (intercept ? 8U : 0U);
+        fields[kVmcsFieldPinControls] = pin;
+        fields[kVmcsFieldExitControls] = 0x43FFFF;
+        fields[kVmcsFieldPrimaryControls] = 0x14000000;
+        fields[kVmcsFieldVmentryIntrInfo] = 0;
+        return ConfigureNativeNmiKick(state, binding, pin, 0x43FFFF, kPinCaps, kExitCaps, 0x3FFFF) &&
+            ConfigureNativeNmiStep(state, binding, 0x14000000, kExitCaps);
+    }
 };
 void CheckEntry(TestState& test) {
     Fixture f;
@@ -137,6 +149,102 @@ void CheckExternalInterrupts(TestState& test) {
             f.Observe() == NativeNmiKickResult::Reflect &&
             f.fields[kVmcsFieldPinControls] == external_pin &&
             f.fields[kVmcsFieldExitControls] == physical_exit && f.pending == 0 && f.claims == 1 && f.Project());
+    }
+}
+
+void CheckL1TimerFence(TestState& test) {
+    for (const bool vectored : {false, true}) {
+        Fixture f;
+        constexpr u32 primary = 0x14000000, pin = 0x5E, exit = 0x43FFFF;
+        const u32 event = vectored ? 0x80000306U : 0x123U;
+        const bool ready = ConfigureNativeNmiKick(f.state, f.binding, pin, exit, kPinCaps, kExitCaps, 0x3FFFF) &&
+            ConfigureNativeNmiStep(f.state, f.binding, primary, kExitCaps);
+        f.fields[kVmcsFieldPinControls] = pin;
+        f.fields[kVmcsFieldExitControls] = exit;
+        f.fields[kVmcsFieldPrimaryControls] = primary;
+        f.fields[kVmcsFieldVmentryIntrInfo] = event;
+        f.fields[kNativeNmiTimerField] = 31;
+        const auto result = f.Prepare();
+        Check(test, "L1 timer NMI arbitration uses an owned hardware MTF boundary without overwriting remaining ticks",
+            ready && result == NativeNmiKickResult::Armed && f.state.phase == NativeNmiKickPhase::MtfArmed &&
+            f.state.timer_mode == 1 && f.state.virtual_exit == 0x3FFFF && f.state.mtf_fence == (vectored ? 2U : 1U) &&
+            f.state.displaced_event == event && f.fields[kNativeNmiTimerField] == 31 &&
+            f.fields[kVmcsFieldPinControls] == pin && f.fields[kVmcsFieldExitControls] == exit &&
+            f.fields[kVmcsFieldPrimaryControls] == (primary | (vectored ? kNativeNmiMonitorTrap : 0U)) &&
+            f.fields[kVmcsFieldVmentryIntrInfo] == (vectored ? event : 0x80000700U) && f.pending == 1 && f.claims == 0);
+    }
+    for (const bool vectored : {false, true}) {
+        Fixture f;
+        const bool ready = f.Timer();
+        const u32 event = vectored ? 0x80000306U : 0x123U;
+        f.fields[kVmcsFieldVmentryIntrInfo] = event;
+        const bool armed = ready && f.Prepare() == NativeNmiKickResult::Armed;
+        f.fields[kNativeNmiTimerField] = 17;
+        f.Capture(37);
+        const auto observed = f.Observe();
+        Check(test, "a physical MTF wake preserves saved timer ticks while reflecting only the owned pending NMI",
+            armed && observed == NativeNmiKickResult::Reflect && f.state.phase == NativeNmiKickPhase::Claimed &&
+            f.state.remaining_timer == 17 && f.state.timer_capture == 1 && f.fields[kNativeNmiTimerField] == 17 &&
+            f.fields[kVmcsFieldPinControls] == 0x5E && f.fields[kVmcsFieldExitControls] == 0x43FFFF &&
+            f.fields[kVmcsFieldPrimaryControls] == 0x14000000 &&
+            f.fields[kVmcsFieldVmentryIntrInfo] == (vectored ? (event & ~(1U << 31)) : event) &&
+            f.pending == 0 && f.claims == 1 && f.Project() && f.physical.raw_reason == 37 && f.projected.raw_reason == 0);
+    }
+    for (const bool armed : {false, true}) {
+        Fixture f;
+        const bool ready = f.Timer() && (!armed || f.Prepare() == NativeNmiKickResult::Armed);
+        f.fields[kNativeNmiTimerField] = 0;
+        f.Capture(52);
+        Check(test, "natural L1 timer expiration remains a real52 and never becomes a private NMI receipt",
+            ready && f.Observe() == NativeNmiKickResult::Idle && f.state.phase == NativeNmiKickPhase::Idle &&
+            f.state.remaining_timer == 0 && f.state.timer_capture == 1 && f.state.mtf_fence == 0 &&
+            f.fields[kNativeNmiTimerField] == 0 && f.pending == 1 && f.claims == 0 && !f.Project());
+    }
+    for (const bool event : {false, true}) {
+        Fixture f;
+        bool ready = f.Timer();
+        if (event) f.fields[kVmcsFieldVmentryIntrInfo] = 0x80000700;
+        else {
+            f.fields[kVmcsFieldPrimaryControls] |= kNativeNmiMonitorTrap;
+            ready = ready && ConfigureNativeNmiStep(f.state, f.binding, 0x1C000000, kExitCaps);
+        }
+        Check(test, "L1 requested MTF keeps its event and exit ownership during timer-backed NMI delivery",
+            ready && f.Prepare() == NativeNmiKickResult::Deferred && f.writes.empty() && f.pending == 1 && f.claims == 0);
+    }
+    Fixture step;
+    bool ready = step.Timer();
+    step.fields[kVmcsFieldGuestInterruptibilityInfo] = 1;
+    ready = ready && step.Prepare() == NativeNmiKickResult::Armed;
+    step.fields[kVmcsFieldGuestInterruptibilityInfo] = 0;
+    step.fields[kNativeNmiTimerField] = 1;
+    step.Capture(37);
+    Check(test, "a shadow-clearing hardware step preserves remaining one without estimating or clamping the timer",
+        ready && step.Observe() == NativeNmiKickResult::Continue && step.state.phase == NativeNmiKickPhase::Stepped &&
+        step.state.remaining_timer == 1 && step.state.timer_capture == 1 && step.fields[kNativeNmiTimerField] == 1 &&
+        step.pending == 1 && step.claims == 0);
+    for (const auto phase : {NativeNmiKickPhase::Armed, NativeNmiKickPhase::AckArmed}) {
+        Fixture invalid;
+        const bool configured = invalid.Timer();
+        invalid.state.phase = phase;
+        invalid.fields[kNativeNmiTimerField] = 0;
+        invalid.Capture(52);
+        Check(test, "a legacy private-timer arm cannot claim a natural L1 timer expiration",
+            configured && invalid.Observe() == NativeNmiKickResult::Failed && invalid.pending == 1 && invalid.claims == 0);
+    }
+}
+
+void CheckTimerFenceMetadata(TestState& test) {
+    for (u32 fault = 0; fault < 6; ++fault) {
+        Fixture f;
+        const bool ready = f.Timer();
+        f.state.phase = fault < 3 ? NativeNmiKickPhase::MtfArmed :
+            fault < 5 ? NativeNmiKickPhase::MtfAckArmed : NativeNmiKickPhase::AckBoundary;
+        f.state.mtf_fence = fault == 0 || fault == 3 ? 1U : 2U;
+        f.state.displaced_event = fault == 1 || fault == 3 ? 0U :
+            fault == 2 ? 0x80000700U : 0x80000306U;
+        if (fault == 5) f.state.step_capture = 1;
+        Check(test, "C++ and shared assembly reject mismatched private timer fence and event receipts",
+            ready && !native_nmi_kick_detail::Capable(f.state));
     }
 }
 
@@ -418,6 +526,8 @@ void CheckComposedReflection(TestState& test) {
 }
 }  // namespace
 void RunNativeNmiKickContract(TestState& test) {
+    CheckL1TimerFence(test);
+    CheckTimerFenceMetadata(test);
     CheckEntry(test); CheckCapture(test); CheckFailures(test); CheckHostFailure(test); CheckConfiguration(test);
     CheckExternalInterrupts(test);
     CheckComposedReflection(test);

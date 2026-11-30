@@ -5,6 +5,7 @@ namespace {
 
 constexpr u64 kValid = 1ULL << 31;
 constexpr u64 kErrorValid = 1ULL << 11;
+constexpr u32 kSavePreemptionTimer = 1U << 22;
 
 bool SoftwareEvent(u64 info, bool interrupt = true) {
     const u32 type = static_cast<u32>((info >> 8) & 7U);
@@ -123,6 +124,8 @@ struct Capture {
         if ((source.entry_allowed_one & (1U << 20)) != 0 &&
             (!Field(kVmcsFieldGuestSCet, true) || !Field(kVmcsFieldGuestSsp, true) ||
              !Field(kVmcsFieldGuestInterruptSspTable, true))) return false;
+        if ((source.exit_controls & kSavePreemptionTimer) != 0 &&
+            !Field(kVmcsFieldVmxPreemptionTimerValue, true)) return false;
         return Pdpte();
     }
 
@@ -195,6 +198,8 @@ struct Update {
     }
 
     bool Save(u32 field) const {
+        if (field == kVmcsFieldVmxPreemptionTimerValue)
+            return (source.exit_controls & kSavePreemptionTimer) != 0;
         if (field == kVmcsFieldGuestDr7 || field == kVmcsFieldGuestDebugctl) return (source.exit_controls & (1U << 2)) != 0;
         if (field == kVmcsFieldGuestPat) return (source.exit_controls & (1U << 18)) != 0;
         if (field == kVmcsFieldGuestEfer) return (source.exit_controls & (1U << 20)) != 0;
@@ -205,7 +210,8 @@ struct Update {
 
     bool Required() {
         constexpr u32 saved[] = {kVmcsFieldGuestDr7, kVmcsFieldGuestDebugctl, kVmcsFieldGuestPat,
-            kVmcsFieldGuestEfer, kVmcsFieldGuestSCet, kVmcsFieldGuestSsp, kVmcsFieldGuestInterruptSspTable};
+            kVmcsFieldGuestEfer, kVmcsFieldGuestSCet, kVmcsFieldGuestSsp, kVmcsFieldGuestInterruptSspTable,
+            kVmcsFieldVmxPreemptionTimerValue};
         u64 value = 0;
         for (const auto field : saved) if (Save(field) && !Live(field, value)) return false;
         return true;

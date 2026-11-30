@@ -126,8 +126,69 @@ void CheckN0LateUnblocking(TestState& test) {
             f.pending == 1 && hw.pin == 0x16 && hw.timer == 99);
     }
 }
+
+void CheckSharedTimerAck(TestState& test) {
+    for (const bool l1_mtf : {false, true}) for (u32 prefix = 0; prefix < 3; ++prefix) {
+        InjectionFixture f; f.ArmedFixture();
+        const u32 primary = l1_mtf ? 0x1C000000U : 0x14000000U;
+        const bool configured = ConfigureNativeNmiKick(f.kick, f.binding, 0x56, 0x400200,
+            (0x7EULL << 32) | 0x16, 0xFFFFFFFF00000000ULL, 0x200) &&
+            ConfigureNativeNmiStep(f.kick, f.binding, primary, 0xFFFFFFFF00000000ULL);
+        f.kick.last_capture = 1;
+        auto hw = f.Hardware(); hw.pin = 0x56; hw.exit = 0x400200; hw.primary = primary;
+        if (!l1_mtf && prefix != 0) f.kick.phase = NativeNmiKickPhase::MtfAckArmed;
+        if (!l1_mtf && prefix == 2) {
+            f.kick.mtf_fence = 2; f.kick.displaced_event = 0x80000202U; hw.primary |= kNativeNmiMonitorTrap;
+        }
+        Check(test, "shared timer ACK retains NMI vectoring and the L1 counter while respecting original MTF ownership",
+            configured && HvTestNestedNmiArm(&f.entry, f.current, f.binding.frame, &hw) &&
+            hw.pin == 0x56 && hw.exit == 0x400200 && hw.timer == 99 && hw.timer_reads == 0 && hw.timer_writes == 0 &&
+            hw.entry_event == 0x80000202U && hw.blocking == 8 && f.pending == 0 && f.claims == 0 &&
+            f.kick.phase == (l1_mtf ? NativeNmiKickPhase::Idle : NativeNmiKickPhase::MtfAckArmed) &&
+            f.kick.mtf_fence == (l1_mtf ? 0U : 2U) && hw.primary == 0x1C000000U);
+    }
+    for (u32 failure = 0; failure <= 8; ++failure) {
+        InjectionFixture f; f.ArmedFixture();
+        const bool configured = ConfigureNativeNmiKick(f.kick, f.binding, 0x56, 0x400200,
+            (0x7EULL << 32) | 0x16, 0xFFFFFFFF00000000ULL, 0x200);
+        f.kick.last_capture = 1;
+        auto hw = f.Hardware(); hw.pin = 0x56; hw.exit = 0x400200; hw.fail_at = failure;
+        std::array<u64, 15> input{}, output{};
+        for (u32 index = 0; index < input.size(); ++index) input[index] = 0x1234567800000000ULL + index;
+        const bool armed = HvTestNestedNmiRegisters(&f.entry, f.current, f.binding.frame, &hw, input.data(), output.data());
+        Check(test, "shared timer ACK success and every VMCS failure preserve all GPRs and the inflight NMI",
+            configured && armed == (failure == 0) && input == output &&
+            hw.operations == (failure == 0 ? 8U : failure) && hw.timer == 99 && hw.timer_reads == 0 && hw.timer_writes == 0 &&
+            hw.entry_event == 0x80000202U && f.injection.origin_capture == 1 && f.pending == 0);
+    }
+    for (u32 operation = 1; operation <= 8; ++operation) {
+        InjectionFixture f; f.ArmedFixture();
+        const bool configured = ConfigureNativeNmiKick(f.kick, f.binding, 0x56, 0x400200,
+            (0x7EULL << 32) | 0x16, 0xFFFFFFFF00000000ULL, 0x200);
+        f.kick.last_capture = 1;
+        auto hw = f.Hardware(); hw.pin = 0x56; hw.exit = 0x400200; hw.interrupt_at = operation;
+        Check(test, "actual ACK reentry preserves the L1 timer and an NMI arriving after the first injection claim",
+            configured && HvTestNestedNmiArm(&f.entry, f.current, f.binding.frame, &hw) &&
+            hw.nested_calls == 1 && hw.nested_failures == 0 && hw.timer == 99 && hw.timer_writes == 0 &&
+            hw.entry_event == 0x80000202U && f.kick.phase == NativeNmiKickPhase::MtfAckArmed &&
+            f.pending == 1 && f.capture.received == 1 && f.claims == 0 && f.injection.origin_capture == 1);
+    }
+    for (const u32 activity : {2U, 3U}) {
+        InjectionFixture f; f.ArmedFixture();
+        const bool configured = ConfigureNativeNmiKick(f.kick, f.binding, 0x56, 0x400200,
+            (0x7EULL << 32) | 0x16, 0xFFFFFFFF00000000ULL, 0x200);
+        f.kick.last_capture = 1;
+        auto hw = f.Hardware(); hw.pin = 0x56; hw.exit = 0x400200; hw.activity = activity;
+        const bool armed = HvTestNestedNmiArm(&f.entry, f.current, f.binding.frame, &hw);
+        Check(test, "shared timer ACK permits legal shutdown NMI vectoring and rejects wait-for-SIPI",
+            configured && armed == (activity == 2) && hw.entry_event == 0x80000202U &&
+            hw.timer == 99 && hw.timer_reads == 0 && hw.timer_writes == 0 && f.pending == 0 &&
+            f.injection.phase == NativeNmiInjectionPhase::Armed);
+    }
+}
 }  // namespace
 void RunNativeNmiInjectionAsmContract(TestState& test) {
     CheckAckPrefixes(test); CheckAckOperations(test); CheckAckMetadata(test); CheckN0LateUnblocking(test);
+    CheckSharedTimerAck(test);
 }
 }  // namespace knhv_tests

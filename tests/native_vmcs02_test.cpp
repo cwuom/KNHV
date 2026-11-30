@@ -426,6 +426,153 @@ void CheckImages(TestState& state) {
               time.Value(kVmcsFieldTscMultiplier) == 2ULL << 48);
 }
 
+void CheckPreemptionTimerFields(TestState& state) {
+    constexpr u32 activate = 1U << 6, save = 1U << 22;
+    const auto* prior = nested_internal::FindFieldRule(kVmcsFieldGuestPhysicalAddress);
+    const auto* timer = nested_internal::FindFieldRule(kVmcsFieldVmxPreemptionTimerValue);
+    Check(state, "VMCS12 appends a writable 32 bit preemption timer field without moving older fields",
+        prior != nullptr && timer != nullptr && timer->width == 4 && timer->writable == 1 &&
+        nested_internal::FieldIndex(timer) == nested_internal::FieldIndex(prior) + 1 &&
+        nested_internal::FindFieldRule(kVmcsFieldVmxPreemptionTimerValue + 1) == nullptr);
+    NestedFixture model;
+    u64 value = 0;
+    bool stored = model.Start();
+    for (const u32 initial : {0U, 1U, 0xFFFFFFFFU}) {
+        stored &= WriteNestedVmcsField(&model.cpu, kVmcsFieldVmxPreemptionTimerValue, initial) &&
+            ReadNestedVmcsField(&model.cpu, kVmcsFieldVmxPreemptionTimerValue, &value) &&
+            value == initial;
+    }
+    Check(state, "VMCS12 preemption timer reads and writes retain zero one and maximum counts", stored);
+    Check(state, "VMCS12 typed timer writes reject bits outside the 32 bit register",
+        stored && !WriteNestedVmcsField(&model.cpu, kVmcsFieldVmxPreemptionTimerValue, 1ULL << 32));
+    for (const bool virtual_save : {false, true}) {
+        for (const u32 initial : {0U, 1U, 0xFFFFFFFFU}) {
+            Vmcs02Fixture fixture;
+            fixture.l1[kVmcsFieldPinControls] |= activate;
+            fixture.l1[kVmcsFieldExitControls] |= virtual_save ? save : 0;
+            fixture.l1[kVmcsFieldVmxPreemptionTimerValue] = initial;
+            const bool built = fixture.Build() == NativeVmcs02Status::Success;
+            PhysicalOps physical;
+            const auto result = built ? ProgramNativeVmcs02(physical, kVmcs01, kVmcs02, fixture.plan)
+                                      : NativeVmcs02ProgrammingResult{};
+            Check(state, "native02 programs the requested timer count and forces physical SAVE without changing virtual SAVE",
+                built && result.Succeeded() && fixture.plan.virtual_timer == initial &&
+                (fixture.plan.virtual_pin & activate) != 0 &&
+                (fixture.plan.virtual_exit & save) == (virtual_save ? save : 0) &&
+                (physical.fields[kVmcsFieldExitControls] & save) != 0 &&
+                physical.fields[kVmcsFieldVmxPreemptionTimerValue] == initial);
+        }
+    }
+    Vmcs02Fixture inactive;
+    inactive.l1.erase(kVmcsFieldVmxPreemptionTimerValue);
+    Check(state, "native02 inactive preemption timer does not read or publish an irrelevant timer count",
+        inactive.Build() == NativeVmcs02Status::Success &&
+        !inactive.plan.image.Get(kVmcsFieldVmxPreemptionTimerValue, value));
+    Vmcs02Fixture invalid;
+    invalid.l1[kVmcsFieldExitControls] |= save;
+    Check(state, "native02 SAVE timer without an activated timer is invalid control error seven",
+        invalid.Build() == NativeVmcs02Status::InvalidControl &&
+        invalid.plan.failure_field == kVmcsFieldExitControls && invalid.plan.image.count == 0);
+    Vmcs02Fixture no_timer;
+    no_timer.l1[kVmcsFieldPinControls] |= activate;
+    no_timer.l1[kVmcsFieldVmxPreemptionTimerValue] = 7;
+    no_timer.caps.pin_controls.allowed_one &= ~static_cast<u64>(activate);
+    Check(state, "native02 template refuses timer execution when the physical CPU cannot activate it",
+        no_timer.Build() == NativeVmcs02Status::UnsupportedControl &&
+        no_timer.plan.failure_field == kVmcsFieldPinControls && no_timer.plan.image.count == 0);
+    Vmcs02Fixture no_save;
+    no_save.l1[kVmcsFieldPinControls] |= activate;
+    no_save.l1[kVmcsFieldVmxPreemptionTimerValue] = 9;
+    no_save.caps.exit_controls.allowed_one &= ~static_cast<u64>(save);
+    Check(state, "native02 template refuses a timer when the CPU cannot preserve remaining count across private exits",
+        no_save.Build() == NativeVmcs02Status::UnsupportedControl &&
+        no_save.plan.failure_field == kVmcsFieldExitControls && no_save.plan.image.count == 0);
+    Vmcs02Fixture missing;
+    missing.l1[kVmcsFieldPinControls] |= activate;
+    missing.l1.erase(kVmcsFieldVmxPreemptionTimerValue);
+    Check(state, "native02 enabled timer requires a real readable VMCS12 count",
+        missing.Build() == NativeVmcs02Status::SourceReadFailed &&
+        missing.plan.failure_field == kVmcsFieldVmxPreemptionTimerValue &&
+        missing.plan.image.count == 0 && missing.plan.virtual_timer == 0);
+    Vmcs02Fixture hidden;
+    NativeVmxMsrBank projected{};
+    const bool bound = BindVirtualProfile(hidden, projected);
+    hidden.l1[kVmcsFieldPinControls] |= activate;
+    hidden.l1[kVmcsFieldVmxPreemptionTimerValue] = 11;
+    Check(state, "native02 physical timer implementation remains unavailable through the unpublished virtual timer capability",
+        bound && hidden.Build() == NativeVmcs02Status::InvalidControl &&
+        hidden.plan.failure_field == kVmcsFieldPinControls &&
+        (kNativeNestedPinControlMask & activate) == 0 &&
+        (kNativeNestedExitControlMask & save) == 0);
+    Vmcs02Fixture replacement;
+    replacement.l1[kVmcsFieldPinControls] |= activate;
+    replacement.l1[kVmcsFieldVmxPreemptionTimerValue] = 127;
+    const bool first = replacement.Build() == NativeVmcs02Status::Success;
+    replacement.l1[kVmcsFieldEptPointer] |= 1U << 7;
+    Check(state, "native02 a failed replacement plan clears the requested timer binding and physical image",
+        first && replacement.Build() == NativeVmcs02Status::InvalidControl &&
+        replacement.plan.virtual_timer == 0 && replacement.plan.image.count == 0);
+    Vmcs02Fixture failed_write;
+    failed_write.l1[kVmcsFieldPinControls] |= activate;
+    failed_write.l1[kVmcsFieldVmxPreemptionTimerValue] = 31;
+    const bool planned = failed_write.Build() == NativeVmcs02Status::Success;
+    PhysicalOps failing;
+    failing.fail_write = kVmcsFieldVmxPreemptionTimerValue;
+    const auto failure = planned ? ProgramNativeVmcs02(failing, kVmcs01, kVmcs02, failed_write.plan)
+                                 : NativeVmcs02ProgrammingResult{};
+    Check(state, "native02 timer VMWRITE failure restores owned VMCS01 and cannot select a partial timer VMCS02",
+        planned && !failure.Succeeded() && failure.failure_field == kVmcsFieldVmxPreemptionTimerValue &&
+        failure.ownership.original_current && failure.ownership.probe_released && failing.current == kVmcs01);
+}
+
+void CheckPreemptionTimerRoundTrip(TestState& state) {
+    constexpr u32 activate = 1U << 6, save = 1U << 22, initial = 257;
+    for (const bool virtual_save : {false, true}) {
+        for (const u32 remaining : {0U, 1U, 128U}) {
+            Vmcs02Fixture fixture;
+            fixture.l1[kVmcsFieldPinControls] |= activate;
+            fixture.l1[kVmcsFieldExitControls] |= virtual_save ? save : 0;
+            fixture.l1[kVmcsFieldVmxPreemptionTimerValue] = initial;
+            PhysicalOps physical;
+            const bool ready = fixture.Build() == NativeVmcs02Status::Success &&
+                ProgramNativeVmcs02(physical, kVmcs01, kVmcs02, fixture.plan).Succeeded();
+            const u32 writes = physical.writes;
+            physical.fields[kVmcsFieldVmxPreemptionTimerValue] = remaining;
+            physical.fields[kVmcsFieldExitReason] = 10;
+            physical.fields[kVmcsFieldExitQualification] = 0;
+            physical.fields[kVmcsFieldVmExitIntrInfo] = 0;
+            physical.fields[kVmcsFieldVmExitIdtVectoringInfo] = 0;
+            physical.fields[kVmcsFieldVmExitInstructionLength] = 2;
+            const NativeVmexitSource source{&physical,
+                [](void* context, u32 field, u64& value) {
+                    return static_cast<PhysicalOps*>(context)->ReadField(field, value);
+                },
+                [](void* context, u64& value) {
+                    return static_cast<PhysicalOps*>(context)->ReadCurrent(value);
+                }, kVmcs02, fixture.caps.vmx_basic,
+                static_cast<u32>(fixture.Value(kVmcsFieldExitControls)),
+                static_cast<u32>(fixture.caps.entry_controls.allowed_one),
+                static_cast<u32>(fixture.Value(kVmcsFieldEntryControls)), fixture.plan.virtual_secondary};
+            NativeVmexitCapture capture{};
+            const bool captured = ready && CaptureNativeVmexit(source, capture) == NativeVmexitStatus::Success;
+            const NativeVmexitUpdateSource update_source{&fixture, Vmcs02Fixture::Read12,
+                &fixture.plan.image, fixture.plan.virtual_exit,
+                static_cast<u32>(fixture.caps.entry_controls.allowed_one), 0, true};
+            NativeVmcsImage update{};
+            const bool updated = captured && BuildNativeVmexitUpdate12(capture,
+                update_source, update) == NativeVmexitStatus::Success;
+            u64 written_timer = 0;
+            const bool timer_update = update.Get(kVmcsFieldVmxPreemptionTimerValue, written_timer);
+            Check(state, "native timer Program Capture and Update retain physical remaining for VMRESUME while honoring virtual SAVE",
+                updated && timer_update == virtual_save &&
+                (!virtual_save || written_timer == remaining) &&
+                fixture.l1[kVmcsFieldVmxPreemptionTimerValue] == initial &&
+                physical.fields[kVmcsFieldVmxPreemptionTimerValue] == remaining &&
+                physical.writes == writes);
+        }
+    }
+}
+
 void CheckExternalInterrupts(TestState& state) {
     constexpr u32 external = 1U;
     constexpr u32 acknowledge = 1U << 15;
@@ -583,7 +730,8 @@ void CheckRejection(TestState& state) {
         Vmcs02Fixture fixture;
         const u64 bit = field == kVmcsFieldPinControls ? 1ULL << 7 :
             field == kVmcsFieldPrimaryControls ? 1ULL << 21 :
-            field == kVmcsFieldSecondaryControls ? 1ULL << 13 : 1ULL << 22;
+            field == kVmcsFieldSecondaryControls ? 1ULL << 13 :
+            field == kVmcsFieldEntryControls ? 1ULL << 22 : 1ULL << 23;
         fixture.l1[field] |= bit;
         unsupported &= fixture.Build() == NativeVmcs02Status::UnsupportedControl && fixture.plan.image.count == 0;
     }
@@ -1083,6 +1231,8 @@ void RunNativeVmcs02Contract(TestState& state) {
     CheckVirtualControlContract(state);
     CheckVirtualActivityContract(state);
     CheckImages(state);
+    CheckPreemptionTimerFields(state);
+    CheckPreemptionTimerRoundTrip(state);
     CheckExternalInterrupts(state);
     CheckLegacyGuests(state);
     CheckLegacyHostFailure(state);

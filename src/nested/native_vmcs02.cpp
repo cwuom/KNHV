@@ -61,6 +61,8 @@ constexpr u32 kAcknowledgeInterrupt = 1U << 15;
 constexpr u32 kNmiExiting = 1U << 3;
 constexpr u32 kVirtualNmis = 1U << 5;
 constexpr u32 kNmiWindow = 1U << 22;
+constexpr u32 kPreemptionTimer = 1U << 6;
+constexpr u32 kSavePreemptionTimer = 1U << 22;
 constexpr u32 kEpt = 1U << 1;
 constexpr u32 kVpid = 1U << 5;
 constexpr u32 kUnrestrictedGuest = 1U << 7;
@@ -80,14 +82,14 @@ constexpr u32 kRootPrimaryProfile = 0x0401E172U | kMsrBitmap | kSecondary | kOff
 constexpr u32 kPrimaryProfile = kNativeNestedPrimaryControlMask;
 constexpr u32 kSecondaryProfile = kNativeNestedSecondaryControlMask;
 constexpr u32 kEntryProfile = kNativeNestedEntryControlMask;
-constexpr u32 kExitProfile = kNativeNestedExitControlMask;
+constexpr u32 kExitProfile = kNativeNestedExitControlMask | kSavePreemptionTimer;
 
 struct Builder {
     const NativeVmcsImage& source;
     const NativeVmcs02Input& input;
     NativeVmcs02Plan& plan;
     NativeVmcs02Status status = NativeVmcs02Status::Success;
-    u32 primary = 0, secondary = 0, entry = 0, exit = 0;
+    u32 pin = 0, primary = 0, secondary = 0, entry = 0, exit = 0;
     u32 physical_entry = 0;
     u64 virtual_activity = 0;
     NativeEntryEventPlan event{};
@@ -116,8 +118,16 @@ struct Builder {
                  const VmxControlCapability& declared, u32 profile, u32& target) {
         u64 value = 0;
         if (!Read(field, value)) return false;
-        if (value > 0xFFFFFFFFULL ||
-            (value & declared.mandatory_one) != declared.mandatory_one ||
+        if (value > 0xFFFFFFFFULL)
+            return Fail(NativeVmcs02Status::InvalidControl, field);
+        if (field == kVmcsFieldExitControls && (value & kSavePreemptionTimer) != 0 &&
+            (pin & kPreemptionTimer) == 0)
+            return Fail(NativeVmcs02Status::InvalidControl, field);
+        const u32 timer = field == kVmcsFieldPinControls ? kPreemptionTimer :
+            field == kVmcsFieldExitControls ? kSavePreemptionTimer : 0;
+        if (input.virtual_vmx_msrs == nullptr && (value & timer & ~caps.allowed_one) != 0)
+            return Fail(NativeVmcs02Status::UnsupportedControl, field);
+        if ((value & declared.mandatory_one) != declared.mandatory_one ||
             (value & ~declared.allowed_one) != 0)
             return Fail(NativeVmcs02Status::InvalidControl, field);
         if ((value & caps.mandatory_one) != caps.mandatory_one ||
@@ -155,7 +165,7 @@ struct Builder {
             ((root_primary & kOffset) != 0 && offset != 0))
             return Fail(NativeVmcs02Status::UnsupportedControl, kVmcsFieldSecondaryControls);
         if ((root_entry & kForcedEntry) != kForcedEntry || (root_exit & kForcedExit) != kForcedExit ||
-            (root_exit & ~static_cast<u64>(kExitProfile)) != 0 || (root_exit & (1U << 12)) != 0)
+            (root_exit & ~static_cast<u64>(kNativeNestedExitControlMask)) != 0 || (root_exit & (1U << 12)) != 0)
             return Fail(NativeVmcs02Status::UnsupportedControl, kVmcsFieldExitControls);
         u64 exceptions = 0;
         if (!Read(kVmcsFieldExceptionBitmap, exceptions, true)) return false;
@@ -239,9 +249,8 @@ struct Builder {
         const auto& caps = *input.capabilities;
         const auto& declared = input.virtual_vmx_msrs == nullptr ? caps :
             input.virtual_vmx_msrs->capabilities;
-        u32 pin = 0;
         if (!Control(kVmcsFieldPinControls, caps.pin_controls, declared.pin_controls,
-                     kNativeNestedPinControlMask, pin) ||
+                     kNativeNestedPinControlMask | kPreemptionTimer, pin) ||
             !Control(kVmcsFieldPrimaryControls, caps.primary_controls, declared.primary_controls, kPrimaryProfile, primary) ||
             !Control(kVmcsFieldEntryControls, caps.entry_controls, declared.entry_controls, kEntryProfile, entry) ||
             !Control(kVmcsFieldExitControls, caps.exit_controls, declared.exit_controls, kExitProfile, exit)) return false;
@@ -255,7 +264,7 @@ struct Builder {
             return Fail(NativeVmcs02Status::InvalidControl, kVmcsFieldSecondaryControls);
         if ((exit & (1U << 9)) == 0)
             return Fail(NativeVmcs02Status::UnsupportedControl, kVmcsFieldExitControls);
-        if (!CheckSource() || !MsrLists()) return false;
+        if (!CheckSource() || !Timer() || !MsrLists()) return false;
         if ((primary & kMsrBitmap) != 0 &&
             (input.merged_msr_bitmap == 0 || !BitmapPage(input.merged_msr_bitmap)))
             return Fail(NativeVmcs02Status::InvalidBinding, kVmcsFieldMsrBitmap);
@@ -277,6 +286,16 @@ struct Builder {
         return checked == NativeVmcs02Status::Success || Fail(checked, event.failure_field);
     }
 
+    bool Timer() {
+        if ((pin & kPreemptionTimer) == 0) return true;
+        if ((input.capabilities->exit_controls.allowed_one & kSavePreemptionTimer) == 0)
+            return Fail(NativeVmcs02Status::UnsupportedControl, kVmcsFieldExitControls);
+        u64 value = 0;
+        if (!Read(kVmcsFieldVmxPreemptionTimerValue, value)) return false;
+        plan.virtual_timer = static_cast<u32>(value);
+        return true;
+    }
+
     bool ExitControls() {
         u64 physical_exit = 0;
         if (!Read(kVmcsFieldExitControls, physical_exit, true)) return false;
@@ -285,6 +304,8 @@ struct Builder {
             physical_exit = (physical_exit & ~static_cast<u64>(kAcknowledgeInterrupt)) |
                 (exit & kAcknowledgeInterrupt);
         }
+        // private L0 exits must resume from the hardware remaining count
+        if ((pin & kPreemptionTimer) != 0) physical_exit |= kSavePreemptionTimer;
         return Put(kVmcsFieldExitControls, physical_exit);
     }
 
@@ -313,6 +334,8 @@ struct Builder {
 
     bool Core() {
         if (!Activity()) return false;
+        if ((pin & kPreemptionTimer) != 0 &&
+            !Put(kVmcsFieldVmxPreemptionTimerValue, plan.virtual_timer)) return false;
         const auto& range = plan.msr_lists.ranges[0];
         if (!Put(kVmcsFieldVmentryMsrLoadAddress, range.count == 0 ? 0 : input.entry_msrs->physical)) return false;
         if (!Put(kVmcsFieldVmexitMsrStoreAddress, 0) || !Put(kVmcsFieldVmexitMsrLoadAddress, 0)) return false;
@@ -443,6 +466,7 @@ NativeVmcs02Status BuildNativeVmcs02Plan(const NativeVmcsImage& source,
     plan.image.count = 0;
     plan.ept_pointer = 0;
     plan.forced_activity_failure = false;
+    plan.virtual_timer = 0;
     return builder.status;
 }
 

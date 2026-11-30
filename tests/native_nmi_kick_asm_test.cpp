@@ -36,6 +36,12 @@ struct Fixture {
         hw.capture_address = reinterpret_cast<u64>(&capture);
     }
     bool Arm() { return HvTestNestedNmiArm(&entry, current, binding.frame, &hw); }
+    bool SharedTimer(u32 pin = 0x5E, bool save = false) {
+        hw.pin = pin; hw.exit = 0x3FFFFU | kNativeNmiSaveTimer;
+        return ConfigureNativeNmiKick(kick, binding, pin, static_cast<u32>(hw.exit), kPinCaps, kExitCaps,
+                   0x3FFFFU | (save ? kNativeNmiSaveTimer : 0)) &&
+            ConfigureNativeNmiStep(kick, binding, static_cast<u32>(hw.primary), kExitCaps);
+    }
     bool Identity() const {
         return entry.phase == NativeVmEntryPhase::Pending02 && IsNativeVmEntryControlValid(entry, binding.owner, current);
     }
@@ -50,6 +56,7 @@ struct Fixture {
             case kVmcsFieldGuestInterruptibilityInfo: return &hw.blocking;
             case kVmcsFieldGuestActivityState: return &hw.activity;
             case kNativeNmiTimerField: return &hw.timer;
+            case kVmcsFieldVmentryIntrInfo: return &hw.entry_event;
             default: return nullptr;
         }
     }
@@ -183,7 +190,7 @@ void CheckMetadata(TestState& test) {
         if (fault == 28) ++f.kick.binding.cpu;
         if (fault == 29) f.kick.phase = NativeNmiKickPhase::Claimed;
         if (fault == 30) f.kick.claimed_capture = 1;
-        if (fault == 31) f.kick.reserved[3] = 1;
+        if (fault == 31) f.kick.reserved_word = 1;
         if (fault == 32) f.kick.virtual_pin = 0x3E;
         if (fault == 33) f.kick.physical_exit |= kNativeNmiSaveTimer;
         if (fault == 34) f.kick.pin_capability &= ~(1ULL << 38);
@@ -237,9 +244,128 @@ void CheckCppBridge(TestState& test) {
             BuildNativeNmiKickReflection(f.kick, f.binding, physical, 1, projected) && physical.raw_reason == 52 && projected.raw_reason == 0);
     }
 }
+
+void CheckSharedTimerArming(TestState& test) {
+    for (const u32 pin : {0x56U, 0x5EU}) for (const bool save : {false, true}) {
+        for (const u32 event : {0U, 0x1234U, 0x80000306U}) {
+            Fixture f; const bool configured = f.SharedTimer(pin, save); f.hw.entry_event = event;
+            const bool vectored = (event & 0x80000000U) != 0;
+            Check(test, "shared timer late entry preserves the L1 counter and uses an owned MTF fence",
+                configured && f.Arm() && f.hw.timer == 99 && f.hw.timer_reads == 0 && f.hw.timer_writes == 0 &&
+                f.hw.pin == pin && f.hw.exit == (0x3FFFFU | kNativeNmiSaveTimer) &&
+                f.kick.phase == NativeNmiKickPhase::MtfArmed && f.kick.mtf_fence == (vectored ? 2U : 1U) &&
+                f.kick.displaced_event == event && f.hw.entry_event == (vectored ? event : 0x80000700U) &&
+                f.hw.primary == (vectored ? 0x1C000000U : 0x14000000U) &&
+                f.kick.virtual_exit == (0x3FFFFU | (save ? kNativeNmiSaveTimer : 0)) &&
+                f.capture.pending == 1 && f.claims == 0 && f.hw.before_rsp == f.hw.after_rsp);
+        }
+    }
+    Fixture halted; const bool configured = halted.SharedTimer(); halted.hw.activity = 1;
+    Check(test, "a halted shared-timer guest gets a pending MTF boundary without a timer rewrite",
+        configured && halted.Arm() && halted.kick.phase == NativeNmiKickPhase::MtfArmed &&
+        halted.hw.timer == 99 && halted.hw.activity == 1 && halted.hw.timer_writes == 0);
+}
+
+void CheckSharedTimerDeferral(TestState& test) {
+    for (u32 scenario = 0; scenario < 7; ++scenario) {
+        Fixture f; const bool configured = f.SharedTimer();
+        if (scenario < 3) f.hw.activity = scenario + 2;
+        if (scenario == 3) f.hw.entry_event = 0x80000700U;
+        if (scenario == 4) f.kick.physical_primary = static_cast<u32>(f.hw.primary |= kNativeNmiMonitorTrap);
+        if (scenario == 5) f.kick.primary_capability &= ~(static_cast<u64>(kNativeNmiMonitorTrap) << 32);
+        if (scenario == 6) f.hw.blocking = 8;
+        const auto event = f.hw.entry_event, primary = f.hw.primary;
+        Check(test, "shared timer deferral retains L1 MTF requests unsupported activity and blocked NMI ownership",
+            configured && f.Arm() && f.kick.phase == NativeNmiKickPhase::Idle && f.capture.pending == 1 &&
+            f.hw.timer == 99 && f.hw.timer_reads == 0 && f.hw.timer_writes == 0 && f.hw.pin == 0x5E &&
+            f.hw.primary == primary && f.hw.entry_event == event && f.kick.mtf_fence == 0);
+    }
+    for (const u32 blocking : {1U, 2U, 8U, 9U, 10U}) {
+        Fixture f; const bool configured = f.SharedTimer(0x56); f.hw.blocking = blocking;
+        Check(test, "shared timer unblocking retains its counter while using the existing one-instruction MTF step",
+            configured && f.Arm() && f.kick.phase == NativeNmiKickPhase::Stepping && f.hw.primary == 0x1C000000 &&
+            f.hw.timer == 99 && f.hw.timer_reads == 0 && f.hw.timer_writes == 0 && f.hw.pin == 0x56 &&
+            f.hw.entry_event == 0 && f.hw.blocking == blocking && f.capture.pending == 1);
+    }
+}
+
+void CheckSharedTimerPrefixes(TestState& test) {
+    for (const bool vectored : {false, true}) for (u32 prefix = 0; prefix < 3; ++prefix) {
+        Fixture f; const bool configured = f.SharedTimer();
+        const u32 displaced = vectored ? 0x80000306U : 0x1234U;
+        f.hw.entry_event = displaced; f.kick.phase = NativeNmiKickPhase::MtfArmed;
+        if (prefix != 0) { f.kick.mtf_fence = vectored ? 2 : 1; f.kick.displaced_event = displaced; }
+        if (prefix == 2) {
+            if (vectored) f.hw.primary |= kNativeNmiMonitorTrap;
+            else f.hw.entry_event = 0x80000700U;
+        }
+        Check(test, "a repeated shared timer fence completes each prefix without replacing the displaced event",
+            configured && f.Arm() && f.kick.phase == NativeNmiKickPhase::MtfArmed &&
+            f.kick.mtf_fence == (vectored ? 2U : 1U) && f.kick.displaced_event == displaced &&
+            f.hw.entry_event == (vectored ? displaced : 0x80000700U) && f.hw.timer == 99 &&
+            f.hw.timer_reads == 0 && f.hw.timer_writes == 0 && f.capture.pending == 1);
+    }
+}
+
+void CheckSharedTimerFailures(TestState& test) {
+    std::array<u64, 15> input{}, output{};
+    for (u32 index = 0; index < input.size(); ++index) input[index] = 0xCAFE000010000000ULL + index;
+    for (const bool vectored : {false, true}) for (u32 operation = 0; operation <= 8; ++operation) {
+        Fixture f; const bool configured = f.SharedTimer();
+        f.hw.entry_event = vectored ? 0x80000306U : 0x1234U; f.hw.fail_at = operation;
+        const bool armed = HvTestNestedNmiRegisters(&f.entry, f.current, f.binding.frame, &f.hw, input.data(), output.data());
+        Check(test, "shared timer arming and each backend failure preserve every saved GPR and the pending NMI",
+            configured && armed == (operation == 0) && input == output && f.capture.pending == 1 &&
+            f.hw.timer == 99 && f.hw.timer_reads == 0 && f.hw.timer_writes == 0);
+    }
+    for (const bool vectored : {false, true}) for (u32 operation = 1; operation <= 8; ++operation) {
+        Fixture f; const bool configured = f.SharedTimer();
+        f.hw.entry_event = vectored ? 0x80000306U : 0x1234U; f.hw.interrupt_at = operation;
+        Check(test, "an actual reentrant shared ASM handler preserves the timer and the first displaced event",
+            configured && f.Arm() && f.hw.nested_calls == 1 && f.hw.nested_failures == 0 &&
+            f.hw.timer == 99 && f.hw.timer_reads == 0 && f.hw.timer_writes == 0 &&
+            f.kick.phase == NativeNmiKickPhase::MtfArmed && f.kick.displaced_event == (vectored ? 0x80000306U : 0x1234U) &&
+            f.hw.entry_event == (vectored ? 0x80000306U : 0x80000700U) &&
+            f.capture.pending == 1 && f.capture.received == 1 && f.hw.before_rsp == f.hw.after_rsp);
+    }
+    for (const u32 operation : {1U, 2U, 5U, 8U}) {
+        Fixture f; const bool configured = f.SharedTimer(); f.hw.corrupt_at = operation;
+        Check(test, "shared timer control and overlay readback contradictions reject entry without claiming the NMI",
+            configured && !f.Arm() && f.capture.pending == 1 && f.hw.timer == 99 && f.hw.timer_writes == 0);
+    }
+}
+
+void CheckSharedTimerMetadata(TestState& test) {
+    for (u32 fault = 0; fault < 12; ++fault) {
+        Fixture f; const bool configured = f.SharedTimer();
+        if (fault == 0) f.kick.reserved_word = 1;
+        if (fault == 1) f.kick.timer_mode = 2;
+        if (fault == 2) f.kick.mtf_fence = 3;
+        if (fault == 3) f.kick.physical_exit &= ~kNativeNmiSaveTimer;
+        if (fault == 4) f.kick.timer_mode = 0;
+        if (fault == 5) f.kick.phase = NativeNmiKickPhase::Armed;
+        if (fault == 6) f.kick.phase = NativeNmiKickPhase::AckArmed;
+        if (fault == 7) f.kick.mtf_fence = 1;
+        if (fault >= 8) f.kick.phase = NativeNmiKickPhase::MtfArmed;
+        if (fault == 8) { f.kick.mtf_fence = 1; f.kick.displaced_event = 0x80000306U; }
+        if (fault == 9) { f.kick.mtf_fence = 2; f.kick.displaced_event = 0x1234U; }
+        if (fault == 10) { f.kick.mtf_fence = 2; f.kick.displaced_event = 0x80000700U; }
+        if (fault == 11) f.kick.version = 1;
+        Check(test, "typed timer metadata rejects invalid modes fences versions and private-timer phases before VMCS access",
+            configured && !f.Arm() && f.hw.operations == 0 && f.capture.pending == 1);
+    }
+    Fixture captured; const bool configured = captured.SharedTimer();
+    captured.kick.remaining_timer = 17; captured.kick.timer_capture = 23;
+    Check(test, "a prior captured L1 timer value is meaningful metadata rather than reserved storage",
+        configured && captured.Arm() && captured.kick.remaining_timer == 17 && captured.kick.timer_capture == 23 &&
+        captured.hw.timer == 99 && captured.hw.timer_reads == 0 && captured.hw.timer_writes == 0);
+}
 }  // namespace
 void RunNativeNmiKickAsmContract(TestState& test) {
     CheckArming(test); CheckDeferred(test); CheckFailures(test); CheckMetadata(test);
     CheckInterleavingsAndRegisters(test); CheckCppBridge(test);
+    CheckSharedTimerArming(test); CheckSharedTimerDeferral(test);
+    CheckSharedTimerPrefixes(test); CheckSharedTimerFailures(test);
+    CheckSharedTimerMetadata(test);
 }
 }  // namespace knhv_tests

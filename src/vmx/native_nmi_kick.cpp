@@ -51,7 +51,8 @@ struct KickOps {
         const auto* control = NativeEntryControl(vcpu);
         return CurrentProcessorIndex() == binding.cpu && reinterpret_cast<u64>(&context) == binding.frame &&
             entry.reflection_commit.finished && entry.live02_serial == serial && serial != 0 &&
-            entry.exit_capture.Succeeded() && !entry.exit_capture.entry_failure && (entry.exit_capture.raw_reason & 0xFFFFU) == 52 &&
+            entry.exit_capture.Succeeded() && !entry.exit_capture.entry_failure && NativeNmiKickState(vcpu) != nullptr &&
+            IsNativeNmiBoundaryReason(*NativeNmiKickState(vcpu), entry.exit_capture) &&
             entry.coordinator.vcpu == vcpu.NestedState && !entry.coordinator.pending &&
             !entry.coordinator.quarantined && native_nmi_kick_detail::Match(Binding(vcpu), binding) &&
             binding.model_generation != ~u32{0} && vcpu.NestedState->generation == binding.model_generation + 1 &&
@@ -112,7 +113,7 @@ bool ConfigureNativeNmiKick02(VcpuContext& vcpu) {
         return Fail(vcpu);
     return ConfigureNativeNmiKick(*NativeNmiKickState(vcpu), Binding(vcpu), static_cast<u32>(pin), static_cast<u32>(exit),
         (caps.pin_controls.allowed_one << 32) | caps.pin_controls.mandatory_one,
-        (caps.exit_controls.allowed_one << 32) | caps.exit_controls.mandatory_one) &&
+        (caps.exit_controls.allowed_one << 32) | caps.exit_controls.mandatory_one, entry.plan02.virtual_exit) &&
         ConfigureNativeNmiStep(*NativeNmiKickState(vcpu), Binding(vcpu), static_cast<u32>(primary),
             (caps.primary_controls.allowed_one << 32) | caps.primary_controls.mandatory_one) &&
         ConfigureNativeNmiInjection(*NativeNmiInjectionState(vcpu), Binding(vcpu)) || Fail(vcpu);
@@ -233,7 +234,8 @@ bool ObserveNativeNmiKickHost01(VcpuContext& vcpu, GuestContext& context) {
     if (state == nullptr) return false;
     if (state->phase == knhv::NativeNmiKickPhase::Idle) return true;
     if (state->phase == knhv::NativeNmiKickPhase::Armed || state->phase == knhv::NativeNmiKickPhase::Stepping ||
-        state->phase == knhv::NativeNmiKickPhase::AckArmed) {
+        state->phase == knhv::NativeNmiKickPhase::AckArmed || state->phase == knhv::NativeNmiKickPhase::MtfArmed ||
+        state->phase == knhv::NativeNmiKickPhase::MtfAckArmed) {
         if (vcpu.NativeEntry == nullptr || NativeEntryControl(vcpu) == nullptr) return Fail(vcpu);
         KickOps ops{vcpu, context, Binding(vcpu)};
         return ops.Identity() && knhv::CanDeferNativeNmiHostConfirmation(*state, ops.binding, *NativeEntryControl(vcpu)) || Fail(vcpu);

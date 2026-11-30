@@ -117,7 +117,7 @@ inline bool IsNativeNmiWakeSource(const NativeNmiStepView& view, const NativeVme
     return (ack || state.phase == NativeNmiKickPhase::TimerBoundary) && Bound(state, view.binding) && Capable(state) &&
         (state.virtual_pin & 0x28U) == 0 && state.claimed_capture == 0 && view.serial != 0 &&
         state.last_capture == view.serial && state.step_capture == view.serial && physical.Succeeded() &&
-        !physical.entry_failure && (physical.raw_reason & 0x8000FFFFU) == 52 &&
+        IsNativeNmiBoundaryReason(state, physical) && IsNativeNmiTimerEvidence(state, physical, view.serial) &&
         physical.guest.count != 0 && physical.guest.count <= kNativeVmcsImageCapacity && physical.metadata.count <= kNativeVmcsImageCapacity &&
         physical.metadata.Get(kVmcsFieldExitReason, raw) && raw == physical.raw_reason &&
         physical.metadata.Get(kVmcsFieldVmExitIntrInfo, event) && event <= 0xFFFFFFFFULL && (event & (1U << 31)) == 0 &&
@@ -231,6 +231,8 @@ bool CompleteNativeNmiWake(Ops& ops, NativeNmiKick& state, const NativeNmiStepVi
         !ops.ContinuationComplete(wake.binding.sequence, wake.serial) || !ops.ReadCurrent(current) || current != wake.binding.vmcs02 ||
         !Bound(state, wake.binding) || !Same(state, frozen) || !IsNativeNmiWakeSource(wake, physical)) { Fail(state); return false; }
     state.step_capture = 0;
+    state.mtf_fence = 0;
+    state.displaced_event = 0;
     state.phase = NativeNmiKickPhase::Idle;
     return true;
 }
@@ -252,6 +254,13 @@ NativeNmiKickResult PrepareNativeNmiAckFence(Ops& ops, NativeNmiKick& state, con
         !ops.Read(kVmcsFieldVmentryIntrInfo, entry) || entry != 0x80000202U ||
         !ops.Read(kVmcsFieldGuestInterruptibilityInfo, blocking) || blocking > 0xFFFFFFFFULL || (blocking & 11U) != 8 ||
         !ops.Read(kVmcsFieldGuestActivityState, activity) || activity > 2 || !stable()) return Fail(state);
+    if (state.timer_mode == 1) {
+        const auto result = PrepareNativeNmiTimerFence(ops, state, binding, true);
+        if (!ops.Identity() || !Bound(state, binding) ||
+            !native_nmi_injection_detail::Same(*injection.state, inflight) || !IsNativeNmiInjectionArmed(injection))
+            return Fail(state);
+        return result;
+    }
     state.phase = NativeNmiKickPhase::AckArmed;
     frozen = state;
     const auto write = [&](u32 field, u64 value) {

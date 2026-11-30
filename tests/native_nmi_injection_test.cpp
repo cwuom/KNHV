@@ -1,10 +1,159 @@
 #include "test_support.h"
 #include "native_nmi_injection_fixture.h"
+#include "knhv_native_reflection.h"
+
+#include <algorithm>
 
 namespace knhv_tests {
 namespace {
 using namespace knhv;
 using nmi_injection_tests::InjectionFixture;
+
+bool PreservedTimer(const InjectionFixture& fixture, u32 expected) {
+    return fixture.fields.at(kNativeNmiTimerField) == expected &&
+        (fixture.fields.at(kVmcsFieldPinControls) & kNativeNmiTimer) != 0 &&
+        std::find(fixture.writes.begin(), fixture.writes.end(), kNativeNmiTimerField) == fixture.writes.end() &&
+        std::find(fixture.writes.begin(), fixture.writes.end(), kVmcsFieldPinControls) == fixture.writes.end();
+}
+
+void CheckTimerMtfInjection(TestState& test) {
+    for (const u32 remaining : {0U, 1U, 0xFFFFFFFFU}) {
+        for (const u32 event : {0U, 0x80000306U}) {
+            InjectionFixture f;
+            bool ready = f.BeginTimer(remaining, event);
+            const bool boundary = ready && IsNativeNmiWakeSource(f.Wake(), f.physical);
+            ready = ready && f.Publish();
+            Check(test, "an L1 timer MTF boundary publishes a proven N0 injection without touching the timer or pin",
+                ready && boundary && f.physical.raw_reason == 37 && f.claims == 1 && f.pending == 0 &&
+                f.injection.phase == NativeNmiInjectionPhase::Armed && f.kick.phase == NativeNmiKickPhase::Idle &&
+                f.kick.mtf_fence == 0 && f.kick.displaced_event == 0 &&
+                f.kick.remaining_timer == remaining && f.kick.timer_capture == 1 && PreservedTimer(f, remaining),
+                std::to_string(remaining) + ":" + std::to_string(event));
+            ready = ready && f.AckFenceCpp() && f.kick.phase == NativeNmiKickPhase::MtfAckArmed &&
+                CanDeferNativeNmiHostConfirmation(f.kick, f.binding, f.entry);
+            f.Exit(37, 2);
+            ready = ready && ObserveNativeNmiInjection(f, f.injection, f.binding, f.physical, 2) == NativeNmiInjectionResult::Delivered &&
+                ObserveNativeNmiKick(f, f.kick, f.binding, f.physical, 2) == NativeNmiKickResult::Continue;
+            const bool ack = ready && f.kick.phase == NativeNmiKickPhase::AckBoundary;
+            ready = ready && f.Build() && f.Commit() && f.Complete();
+            Check(test, "an L1 timer ACK MTF boundary confirms the old NMI and preserves the hardware remaining count",
+                ready && ack && f.physical.raw_reason == 37 && f.claims == 1 && f.pending == 0 &&
+                f.injection.phase == NativeNmiInjectionPhase::Idle && f.injection.origin_capture == 0 &&
+                f.kick.phase == NativeNmiKickPhase::Idle && f.kick.step_capture == 0 && f.kick.mtf_fence == 0 &&
+                f.kick.displaced_event == 0 && f.kick.remaining_timer == remaining &&
+                f.kick.timer_capture == 2 && PreservedTimer(f, remaining),
+                std::to_string(remaining) + ":" + std::to_string(event));
+        }
+    }
+}
+
+void CheckTimerBoundaryPriority(TestState& test) {
+    for (const u32 event : {0U, 0x80000306U}) {
+        InjectionFixture f;
+        bool ready = f.Timer(1);
+        f.fields[kVmcsFieldVmentryIntrInfo] = event;
+        ready = ready && PrepareNativeNmiKick(f, f.kick, f.binding) == NativeNmiKickResult::Armed;
+        f.fields[kNativeNmiTimerField] = 0;
+        f.Exit(52, 1);
+        Check(test, "natural L1 timer expiry before the private MTF boundary remains an L1 exit without claiming NMI",
+            ready && ObserveNativeNmiKick(f, f.kick, f.binding, f.physical, 1) == NativeNmiKickResult::Idle &&
+            f.kick.phase == NativeNmiKickPhase::Idle && !IsNativeNmiWakeSource(f.Wake(), f.physical) &&
+            f.physical.raw_reason == 52 && f.pending == 1 && f.claims == 0 && PreservedTimer(f, 0));
+    }
+    for (const bool pending_mtf : {false, true}) {
+        InjectionFixture f;
+        bool ready = f.Timer(1);
+        if (pending_mtf) f.fields[kVmcsFieldVmentryIntrInfo] = 0x80000700U;
+        else {
+            f.fields[kVmcsFieldPrimaryControls] |= kNativeNmiMonitorTrap;
+            ready = ready && ConfigureNativeNmiStep(f.kick, f.binding,
+                static_cast<u32>(f.fields[kVmcsFieldPrimaryControls]), 0xFFFFFFFF00000000ULL);
+        }
+        ready = ready && PrepareNativeNmiKick(f, f.kick, f.binding) == NativeNmiKickResult::Deferred;
+        f.Exit(37, 1);
+        Check(test, "an L1 requested control or pending MTF keeps its own exit without authorizing a private NMI wake",
+            ready && ObserveNativeNmiKick(f, f.kick, f.binding, f.physical, 1) == NativeNmiKickResult::Idle &&
+            !IsNativeNmiWakeSource(f.Wake(), f.physical) && !f.Build() && f.pending == 1 && f.claims == 0 &&
+            ClassifyNativeReflectionExit(f.physical, f.initial, nullptr, 0, 0) == NativeReflectionOwner::L1);
+    }
+    InjectionFixture ack;
+    ack.late_pending = true;
+    bool ready = ack.BeginTimer(1) && ack.Publish() && ack.AckFenceCpp();
+    ack.fields[kNativeNmiTimerField] = 0;
+    ack.Exit(52, 2);
+    Check(test, "natural L1 timer expiry confirms an old injection while preserving a new pending NMI and its L1 exit",
+        ready && ObserveNativeNmiInjection(ack, ack.injection, ack.binding, ack.physical, 2) == NativeNmiInjectionResult::Delivered &&
+        ObserveNativeNmiKick(ack, ack.kick, ack.binding, ack.physical, 2) == NativeNmiKickResult::Idle &&
+        ack.injection.phase == NativeNmiInjectionPhase::Idle && ack.injection.origin_capture == 0 &&
+        ack.kick.phase == NativeNmiKickPhase::Idle && !IsNativeNmiWakeSource(ack.Wake(), ack.physical) &&
+        ack.physical.raw_reason == 52 && ack.pending == 1 && ack.claims == 1 && PreservedTimer(ack, 0) &&
+        ClassifyNativeReflectionExit(ack.physical, ack.initial, nullptr, 0, 0) == NativeReflectionOwner::L1);
+    InjectionFixture unowned;
+    const bool configured = unowned.Timer(1);
+    unowned.Exit(37, 1);
+    Check(test, "an unowned L1 MTF exit cannot authorize private N0 continuation",
+        configured && !unowned.Build() && !IsNativeNmiWakeSource(unowned.Wake(), unowned.physical));
+    InjectionFixture failed;
+    const bool armed = failed.Timer(1) &&
+        PrepareNativeNmiKick(failed, failed.kick, failed.binding) == NativeNmiKickResult::Armed;
+    const u64 original = failed.fields[kVmcsFieldVmentryIntrInfo];
+    failed.Exit(0x80000021U, 1);
+    Check(test, "a failed L1 timer entry retains ENTRY valid and cannot prove an NMI wake boundary",
+        armed && failed.fields[kVmcsFieldVmentryIntrInfo] == original &&
+        !IsNativeNmiWakeSource(failed.Wake(), failed.physical) && failed.pending == 1 && failed.claims == 0);
+}
+
+void CheckTimerSourceFailures(TestState& test) {
+    for (u32 fault = 0; fault < 3; ++fault) {
+        InjectionFixture f;
+        const bool ready = f.BeginTimer(1);
+        if (fault == 0) f.kick.timer_capture = 0;
+        if (fault == 1) ++f.kick.remaining_timer;
+        if (fault == 2) {
+            for (u32 index = 0; index < f.physical.guest.count; ++index)
+                if (f.physical.guest.fields[index].field == kNativeNmiTimerField)
+                    f.physical.guest.fields[index].value = 0x100000001ULL;
+        }
+        Check(test, "an MTF NMI wake rejects stale mismatched or wide timer evidence without claiming the saved event",
+            ready && !IsNativeNmiWakeSource(f.Wake(), f.physical) && !f.Reserve() && f.pending == 1 && f.claims == 0,
+            std::to_string(fault));
+    }
+}
+
+void CheckTimerCommitReceipts(TestState& test) {
+    for (const bool ack : {false, true}) {
+        for (u32 fault = 0; fault < 6; ++fault) {
+            InjectionFixture f;
+            bool ready = f.BeginTimer(1);
+            if (ack) {
+                ready = ready && f.Publish() && f.AckFenceCpp();
+                f.Exit(37, 2);
+                ready = ready && ObserveNativeNmiInjection(f, f.injection, f.binding, f.physical, 2) == NativeNmiInjectionResult::Delivered &&
+                    ObserveNativeNmiKick(f, f.kick, f.binding, f.physical, 2) == NativeNmiKickResult::Continue;
+            } else ready = ready && f.Reserve();
+            ready = ready && f.Build();
+            if (fault == 0) ++f.kick.binding.sequence;
+            if (fault == 1) f.kick.step_capture = 0;
+            if (fault == 2) f.kick.timer_capture = 0;
+            if (fault == 3) ++f.live_serial;
+            if (fault == 4) f.kick.phase = NativeNmiKickPhase::Idle;
+            if (fault == 5) {
+                if (ack) f.physical.guest.Put(kNativeNmiTimerField, 0);
+                else f.injection.origin_capture = 0;
+            }
+            f.ResetIo();
+            Check(test, "an MTF injection or ACK plan cannot commit after its owned source or receipt changes",
+                ready && !f.Commit() && f.owner.quarantined && !f.commit.finished && f.writes.empty() && f.claims == 1,
+                std::to_string(ack) + ":" + std::to_string(fault));
+        }
+    }
+    InjectionFixture stale;
+    const bool ready = stale.BeginTimer(1) && stale.Reserve() && stale.Build() && stale.Commit();
+    stale.commit.step_serial = 0;
+    Check(test, "an MTF NMI injection cannot arm from a continuation receipt for another capture",
+        ready && !stale.Mark() && stale.injection.origin_capture == 1 && !stale.Release());
+}
+
 void CheckN0Wake(TestState& test) {
     for (u32 mode = 0; mode < 3; ++mode) {
         InjectionFixture f;
@@ -198,6 +347,7 @@ void CheckInvalidReceipts(TestState& test) {
 }
 }  // namespace
 void RunNativeNmiInjectionContract(TestState& test) {
+    CheckTimerMtfInjection(test); CheckTimerBoundaryPriority(test); CheckTimerSourceFailures(test); CheckTimerCommitReceipts(test);
     CheckN0Wake(test); CheckInjectionCycle(test); CheckEntryAndExitPriority(test); CheckCoreFailures(test); CheckInvalidReceipts(test);
 }
 }  // namespace knhv_tests

@@ -116,6 +116,8 @@ struct InjectionFixture {
             kVmcsFieldGuestPendingDebugExceptions, kVmcsFieldGuestRflags, kVmcsFieldGuestRip, kVmcsFieldGuestCr0,
             kVmcsFieldGuestDebugctl, kVmcsFieldGuestEfer, kVmcsFieldGuestRsp};
         for (const auto field : guest) physical.guest.Put(field, fields[field]);
+        if (kick.timer_mode == 1 && (fields[kVmcsFieldExitControls] & kNativeNmiSaveTimer) != 0)
+            physical.guest.Put(kNativeNmiTimerField, fields[kNativeNmiTimerField]);
         ObserveNativeVmEntryExit(launched, reason);
     }
     NativeNmiKickHardware Hardware() const {
@@ -141,6 +143,30 @@ struct InjectionFixture {
         Apply(hw); Exit(52, 1);
         return ObserveNativeNmiInjection(*this, injection, binding, physical, live_serial) == NativeNmiInjectionResult::Idle &&
             ObserveNativeNmiKick(*this, kick, binding, physical, live_serial) == NativeNmiKickResult::Continue;
+    }
+    bool Timer(u32 remaining, bool intercept = false, bool save = false) {
+        const u32 pin = 0x56U | (intercept ? 8U : 0U);
+        const u32 requested_exit = 0x200U | (save ? kNativeNmiSaveTimer : 0U);
+        const u32 physical_exit = requested_exit | kNativeNmiSaveTimer;
+        fields[kVmcsFieldPinControls] = pin;
+        fields[kVmcsFieldExitControls] = physical_exit;
+        fields[kNativeNmiTimerField] = remaining;
+        initial.virtual_pin = pin;
+        initial.virtual_exit = requested_exit;
+        runtime.Put(kVmcsFieldExitControls, physical_exit);
+        return ready && ConfigureNativeNmiKick(kick, binding, pin, physical_exit,
+            (0x7EULL << 32) | 0x16, 0xFFFFFFFF00000000ULL, requested_exit);
+    }
+    bool BeginTimer(u32 remaining, u32 entry_event = 0) {
+        if (!Timer(remaining)) return false;
+        fields[kVmcsFieldVmentryIntrInfo] = entry_event;
+        if (PrepareNativeNmiKick(*this, kick, binding) != NativeNmiKickResult::Armed) return false;
+        Exit(37, 1);
+        return ObserveNativeNmiInjection(*this, injection, binding, physical, live_serial) == NativeNmiInjectionResult::Idle &&
+            ObserveNativeNmiKick(*this, kick, binding, physical, live_serial) == NativeNmiKickResult::Continue;
+    }
+    bool AckFenceCpp() {
+        return PrepareNativeNmiAckFence(*this, kick, Injection()) == NativeNmiKickResult::Armed;
     }
     bool Reserve() { return ReserveNativeNmiInjection(*this, injection, Wake(), physical) == NativeNmiInjectionResult::Claimed; }
     bool Build() { return BuildNativeContinuePlan(Input(), plan) == NativeContinueStatus::Success; }

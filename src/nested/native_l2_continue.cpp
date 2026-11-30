@@ -121,9 +121,8 @@ struct Builder {
     bool Execute() {
         const u32 reason = input.capture->raw_reason & 0xFFFFU;
         // the hardware boundary has already updated guest state, including any new shadow
-        if (reason == 37) return IsNativeNmiStepSource(input.nmi_step, *input.capture) ?
-            Event(0) : Fail(NativeContinueStatus::UnsupportedState);
-        if (reason == 52) {
+        if (reason == 37 && IsNativeNmiStepSource(input.nmi_step, *input.capture)) return Event(0);
+        if (reason == 37 || reason == 52) {
             if (!IsNativeNmiWakeSource(input.nmi_step, *input.capture)) return Fail(NativeContinueStatus::UnsupportedState);
             if (input.nmi_step.state->phase == NativeNmiKickPhase::AckBoundary) return Event(0);
             if (!IsNativeNmiInjectionSource(input.nmi_injection, input.nmi_step, *input.capture))

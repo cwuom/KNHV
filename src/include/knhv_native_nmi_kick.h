@@ -13,7 +13,8 @@ constexpr u32 kNativeNmiSaveTimer = 1U << 22;
 constexpr u32 kNativeNmiTimerField = 0x482EU;
 constexpr u32 kNativeNmiMonitorTrap = 1U << 27;
 enum class NativeNmiKickPhase : u32 {
-    Idle, Armed, Claimed, Reflected, Failed, Stepping, Stepped, TimerBoundary, AckArmed, AckBoundary
+    Idle, Armed, Claimed, Reflected, Failed, Stepping, Stepped, TimerBoundary, AckArmed, AckBoundary,
+    MtfArmed, MtfAckArmed
 };
 enum class NativeNmiKickResult : u32 { Idle, Deferred, Armed, Reflect, Failed, Continue };
 
@@ -33,7 +34,10 @@ struct NativeNmiKick {
     u64 pin_capability = 0, exit_capability = 0, last_capture = 0, claimed_capture = 0;
     u32 physical_primary = 0, step_ready = 0;
     u64 primary_capability = 0, step_capture = 0;
-    u64 reserved[4]{};
+    u32 virtual_exit = 0, timer_mode = 0;
+    u32 mtf_fence = 0, displaced_event = 0;
+    u32 remaining_timer = 0, reserved_word = 0;
+    u64 timer_capture = 0;
 };
 static_assert(sizeof(NativeNmiKick) == 0xC0);
 static_assert(kNativeNmiKickOffset == 0x1100);
@@ -61,13 +65,34 @@ static_assert(offsetof(NativeNmiKick, physical_primary) == 0x88);
 static_assert(offsetof(NativeNmiKick, step_ready) == 0x8C);
 static_assert(offsetof(NativeNmiKick, primary_capability) == 0x90);
 static_assert(offsetof(NativeNmiKick, step_capture) == 0x98);
-static_assert(offsetof(NativeNmiKick, reserved) == 0xA0);
+static_assert(offsetof(NativeNmiKick, virtual_exit) == 0xA0);
+static_assert(offsetof(NativeNmiKick, timer_mode) == 0xA4);
+static_assert(offsetof(NativeNmiKick, mtf_fence) == 0xA8);
+static_assert(offsetof(NativeNmiKick, displaced_event) == 0xAC);
+static_assert(offsetof(NativeNmiKick, remaining_timer) == 0xB0);
+static_assert(offsetof(NativeNmiKick, reserved_word) == 0xB4);
+static_assert(offsetof(NativeNmiKick, timer_capture) == 0xB8);
 
 struct NativeNmiStepView {
     const NativeNmiKick* state = nullptr;
     NativeNmiKickBinding binding{};
     u64 serial = 0;
 };
+
+inline bool IsNativeNmiBoundaryReason(const NativeNmiKick& state, const NativeVmexitCapture& physical) {
+    if (physical.entry_failure) return false;
+    if (state.timer_mode == 0) return (physical.raw_reason & 0x8000FFFFU) == 52;
+    return state.timer_mode == 1 && state.mtf_fence >= 1 && state.mtf_fence <= 2 &&
+        (physical.raw_reason & 0x8000FFFFU) == 37;
+}
+
+inline bool IsNativeNmiTimerEvidence(const NativeNmiKick& state, const NativeVmexitCapture& physical, u64 serial) {
+    if (state.timer_mode == 0) return true;
+    u64 remaining = 0;
+    return state.timer_mode == 1 && serial != 0 && state.timer_capture == serial && !physical.entry_failure &&
+        physical.guest.Get(kNativeNmiTimerField, remaining) && remaining <= 0xFFFFFFFFULL &&
+        remaining == state.remaining_timer && ((physical.raw_reason & 0xFFFFU) != 52 || remaining == 0);
+}
 
 namespace native_nmi_kick_detail {
 inline bool Base(const NativeNmiKickBinding& a, const NativeNmiKickBinding& b) {
@@ -83,12 +108,13 @@ inline bool Address(const NativeNmiKick& state, const NativeNmiKickBinding& b) {
         b.frame != 0 && (b.frame & 63U) == 0 && IsNativeVmcsFrame(b.vmcs01) && b.cpu < kVmxCapabilityMaxProcessors;
 }
 inline bool Reserved(const NativeNmiKick& state) {
-    for (const auto value : state.reserved) if (value != 0) return false;
-    return true;
+    return state.reserved_word == 0 && state.timer_mode <= 1 && state.mtf_fence <= 2 &&
+        (state.timer_mode != 0 || (state.mtf_fence == 0 && state.displaced_event == 0 &&
+            state.remaining_timer == 0 && state.timer_capture == 0));
 }
 inline bool Owner(const NativeNmiKick& state, const NativeNmiKickBinding& b) {
     return Address(state, b) && state.signature == kNativeNmiKickSignature && state.size == sizeof(state) &&
-        state.version == 1 && Base(state.binding, b) && Reserved(state);
+        state.version == 2 && Base(state.binding, b) && Reserved(state);
 }
 inline bool CompleteBinding(const NativeNmiKickBinding& b) {
     return IsNativeVmcsFrame(b.vmcs02) && b.vmcs02 != b.vmcs01 && b.epoch != 0 && b.sequence != 0 && b.generation != 0;
@@ -106,15 +132,33 @@ inline bool StepPolicy(const NativeNmiKick& state) {
     return state.step_ready == 1 && (low & ~high) == 0 &&
         (state.physical_primary & low) == low && (state.physical_primary & ~high) == 0;
 }
+inline bool TimerPolicy(const NativeNmiKick& state) {
+    if (state.timer_mode == 0) return state.mtf_fence == 0 && state.displaced_event == 0 &&
+        state.phase != NativeNmiKickPhase::MtfArmed && state.phase != NativeNmiKickPhase::MtfAckArmed;
+    if (state.timer_mode != 1 || state.phase == NativeNmiKickPhase::Armed || state.phase == NativeNmiKickPhase::AckArmed)
+        return false;
+    const bool fence = state.phase == NativeNmiKickPhase::MtfArmed || state.phase == NativeNmiKickPhase::MtfAckArmed ||
+        state.phase == NativeNmiKickPhase::TimerBoundary || state.phase == NativeNmiKickPhase::AckBoundary ||
+        state.phase == NativeNmiKickPhase::Claimed || state.phase == NativeNmiKickPhase::Reflected;
+    if (!fence) return state.mtf_fence == 0 && state.displaced_event == 0;
+    if (state.phase == NativeNmiKickPhase::MtfAckArmed || state.phase == NativeNmiKickPhase::AckBoundary)
+        return state.mtf_fence == 2 && state.displaced_event == 0x80000202U;
+    if (state.mtf_fence == 1) return (state.displaced_event & (1U << 31)) == 0;
+    return state.mtf_fence == 2 && (state.displaced_event & (1U << 31)) != 0 &&
+        (state.displaced_event & 0x800007FFU) != 0x80000700U;
+}
 inline bool Capable(const NativeNmiKick& state) {
     const u32 pin_low = static_cast<u32>(state.pin_capability), pin_high = static_cast<u32>(state.pin_capability >> 32);
     const u32 exit_low = static_cast<u32>(state.exit_capability), exit_high = static_cast<u32>(state.exit_capability >> 32);
-    return StepPolicy(state) && (pin_low & ~pin_high) == 0 && (exit_low & ~exit_high) == 0 &&
+    return StepPolicy(state) && TimerPolicy(state) && (pin_low & ~pin_high) == 0 && (exit_low & ~exit_high) == 0 &&
         (pin_high & kNativeNmiTimer) != 0 && (pin_low & kNativeNmiTimer) == 0 && (exit_low & kNativeNmiSaveTimer) == 0 &&
         (state.physical_pin & pin_low) == pin_low && (state.physical_pin & ~pin_high) == 0 &&
         (state.physical_exit & exit_low) == exit_low && (state.physical_exit & ~exit_high) == 0 &&
-        (state.physical_pin & kNativeNmiTimer) == 0 && (state.physical_exit & kNativeNmiSaveTimer) == 0 &&
-        state.physical_pin == state.virtual_pin && (state.virtual_pin & ~0x3FU) == 0 &&
+        ((state.timer_mode == 1 && (state.physical_pin & kNativeNmiTimer) != 0 &&
+          (state.physical_exit & kNativeNmiSaveTimer) != 0) ||
+         (state.timer_mode == 0 && (state.physical_pin & kNativeNmiTimer) == 0 &&
+          (state.physical_exit & kNativeNmiSaveTimer) == 0 && (state.virtual_exit & kNativeNmiSaveTimer) == 0)) &&
+        state.physical_pin == state.virtual_pin && (state.virtual_pin & ~0x7FU) == 0 &&
         ((state.virtual_pin & (1U << 5)) == 0 || (state.virtual_pin & (1U << 3)) != 0);
 }
 inline NativeNmiKickResult Fail(NativeNmiKick& state) {
@@ -127,7 +171,10 @@ inline bool Same(const NativeNmiKick& a, const NativeNmiKick& b) {
         a.physical_exit == b.physical_exit && a.pin_capability == b.pin_capability && a.exit_capability == b.exit_capability &&
         a.last_capture == b.last_capture && a.claimed_capture == b.claimed_capture &&
         a.physical_primary == b.physical_primary && a.step_ready == b.step_ready &&
-        a.primary_capability == b.primary_capability && a.step_capture == b.step_capture && Reserved(a) && Reserved(b);
+        a.primary_capability == b.primary_capability && a.step_capture == b.step_capture &&
+        a.virtual_exit == b.virtual_exit && a.timer_mode == b.timer_mode && a.mtf_fence == b.mtf_fence &&
+        a.displaced_event == b.displaced_event && a.remaining_timer == b.remaining_timer &&
+        a.timer_capture == b.timer_capture && Reserved(a) && Reserved(b);
 }
 inline bool Deliverable(u32 pin, u64 blocking, u64 activity) {
     return (blocking & 3U) == 0 &&
@@ -150,7 +197,8 @@ inline bool CanDeferNativeNmiHostConfirmation(const NativeNmiKick& state, const 
     using namespace native_nmi_kick_detail;
     return Bound(state, binding) && Capable(state) &&
         (state.phase == NativeNmiKickPhase::Armed || state.phase == NativeNmiKickPhase::Stepping ||
-         state.phase == NativeNmiKickPhase::AckArmed) &&
+         state.phase == NativeNmiKickPhase::AckArmed || state.phase == NativeNmiKickPhase::MtfArmed ||
+         state.phase == NativeNmiKickPhase::MtfAckArmed) &&
         control.phase == NativeVmEntryPhase::Pending02 && control.sequence == binding.sequence &&
         control.original_vmcs == binding.vmcs01 && IsNativeVmEntryControlValid(control, binding.owner, binding.vmcs02);
 }
@@ -160,16 +208,17 @@ inline bool InitializeNativeNmiKick(NativeNmiKick& state, const NativeNmiKickBin
     if (!native_nmi_kick_detail::Same(state, virgin) || !native_nmi_kick_detail::Address(state, base)) return false;
     state.binding = base;
     state.size = sizeof(state);
-    state.version = 1;
+    state.version = 2;
     state.signature = kNativeNmiKickSignature;
     return true;
 }
 inline bool CanReleaseNativeNmiKick(const NativeNmiKick& state, const NativeNmiKickBinding& base) {
     return native_nmi_kick_detail::Same(state, NativeNmiKick{}) || (native_nmi_kick_detail::Owner(state, base) &&
-        native_nmi_kick_detail::StepPolicy(state) && state.phase == NativeNmiKickPhase::Idle && state.claimed_capture == 0);
+        native_nmi_kick_detail::StepPolicy(state) && state.phase == NativeNmiKickPhase::Idle &&
+        state.claimed_capture == 0 && state.mtf_fence == 0 && state.displaced_event == 0);
 }
 inline bool ConfigureNativeNmiKick(NativeNmiKick& state, const NativeNmiKickBinding& binding,
-    u32 pin, u32 exit, u64 pin_capability, u64 exit_capability) {
+    u32 pin, u32 exit, u64 pin_capability, u64 exit_capability, u32 virtual_exit = ~u32{0}) {
     using namespace native_nmi_kick_detail;
     if (!Owner(state, binding) || !CompleteBinding(binding) || state.phase != NativeNmiKickPhase::Idle || state.claimed_capture != 0)
         return false;
@@ -179,6 +228,10 @@ inline bool ConfigureNativeNmiKick(NativeNmiKick& state, const NativeNmiKickBind
     next.physical_exit = exit;
     next.pin_capability = pin_capability;
     next.exit_capability = exit_capability;
+    next.virtual_exit = virtual_exit == ~u32{0} ? exit : virtual_exit;
+    next.timer_mode = (pin & kNativeNmiTimer) != 0 ? 1U : 0U;
+    next.mtf_fence = next.displaced_event = next.remaining_timer = 0;
+    next.timer_capture = 0;
     next.last_capture = 0;
     next.step_capture = 0;
     if (!Capable(next)) return false;
@@ -198,6 +251,43 @@ inline bool ConfigureNativeNmiStep(NativeNmiKick& state, const NativeNmiKickBind
     if (!StepPolicy(next)) return false;
     state = next;
     return true;
+}
+
+template <typename Ops>
+NativeNmiKickResult PrepareNativeNmiTimerFence(Ops& ops, NativeNmiKick& state,
+    const NativeNmiKickBinding& binding, bool ack = false) {
+    using namespace native_nmi_kick_detail;
+    if (!Bound(state, binding) || !Capable(state) || state.timer_mode != 1 ||
+        state.phase != NativeNmiKickPhase::Idle || state.claimed_capture != 0 ||
+        state.mtf_fence != 0 || state.displaced_event != 0) return Fail(state);
+    auto frozen = state;
+    const auto stable = [&]() { return ops.Identity() && Bound(state, binding) && Same(state, frozen) && Capable(state); };
+    u64 current = 0, pin = 0, exit = 0, primary = 0, event = 0, blocking = 0, activity = 0;
+    if (!stable() || !ops.ReadCurrent(current) || current != binding.vmcs02 ||
+        !ops.Read(kVmcsFieldPinControls, pin) || pin != state.physical_pin ||
+        !ops.Read(kVmcsFieldExitControls, exit) || exit != state.physical_exit ||
+        !ops.Read(kVmcsFieldPrimaryControls, primary) || primary != state.physical_primary ||
+        !ops.Read(kVmcsFieldVmentryIntrInfo, event) || event > 0xFFFFFFFFULL ||
+        !ops.Read(kVmcsFieldGuestInterruptibilityInfo, blocking) || blocking > 0xFFFFFFFFULL ||
+        !ops.Read(kVmcsFieldGuestActivityState, activity) || activity > 0xFFFFFFFFULL || !stable()) return Fail(state);
+    if (!StepSupported(state) || (event & 0x800007FFU) == 0x80000700U)
+        return NativeNmiKickResult::Deferred;
+    if (ack) {
+        if (event != 0x80000202U || (blocking & 11U) != 8 || activity > 2 ||
+            (state.virtual_pin & 0x28U) != 0) return Fail(state);
+    } else if (activity > 1 || !Deliverable(state.virtual_pin, blocking, activity))
+        return NativeNmiKickResult::Deferred;
+    const bool vectored = (event & (1U << 31)) != 0;
+    state.mtf_fence = vectored ? 2U : 1U;
+    state.displaced_event = static_cast<u32>(event);
+    state.phase = ack ? NativeNmiKickPhase::MtfAckArmed : NativeNmiKickPhase::MtfArmed;
+    frozen = state;
+    const u32 field = vectored ? kVmcsFieldPrimaryControls : kVmcsFieldVmentryIntrInfo;
+    const u64 value = vectored ? primary | kNativeNmiMonitorTrap : 0x80000700U;
+    u64 observed = 0;
+    if (!ops.Write(field, value) || !ops.Read(field, observed) || observed != value ||
+        !ops.ReadCurrent(current) || current != binding.vmcs02 || !stable()) return Fail(state);
+    return NativeNmiKickResult::Armed;
 }
 
 template <typename Ops>
@@ -227,6 +317,7 @@ NativeNmiKickResult PrepareNativeNmiKick(Ops& ops, NativeNmiKick& state, const N
         if (!ops.ReadCurrent(current) || current != binding.vmcs02 || !authorized()) return Fail(state);
         return NativeNmiKickResult::Deferred;
     }
+    if (state.timer_mode == 1 && !stepping) return PrepareNativeNmiTimerFence(ops, state, binding);
     state.phase = stepping ? NativeNmiKickPhase::Stepping : NativeNmiKickPhase::Armed;
     frozen = state;
     const auto write = [&](u32 field, u64 value) {
@@ -249,6 +340,7 @@ inline bool IsNativeNmiStepSource(const NativeNmiStepView& view, const NativeVme
         state.phase == NativeNmiKickPhase::Stepped && state.claimed_capture == 0 &&
         (state.physical_primary & kNativeNmiMonitorTrap) == 0 && view.serial != 0 &&
         state.step_capture == view.serial && state.last_capture == view.serial &&
+        IsNativeNmiTimerEvidence(state, physical, view.serial) &&
         physical.Succeeded() && !physical.entry_failure && (physical.raw_reason & 0xFFFFU) == 37 &&
         physical.guest.count != 0 && physical.guest.count <= kNativeVmcsImageCapacity &&
         physical.metadata.count <= kNativeVmcsImageCapacity &&
@@ -285,6 +377,66 @@ NativeNmiKickResult ObserveNativeNmiStep(Ops& ops, NativeNmiKick& state, const N
 }
 
 template <typename Ops>
+NativeNmiKickResult ObserveNativeNmiTimerFence(Ops& ops, NativeNmiKick& state, const NativeNmiKickBinding& binding,
+    const NativeVmexitCapture& physical, u64 serial) {
+    using namespace native_nmi_kick_detail;
+    const bool ack = state.phase == NativeNmiKickPhase::MtfAckArmed;
+    const bool vectored = state.mtf_fence == 2;
+    const auto frozen = state;
+    const auto stable = [&]() { return ops.Identity() && Bound(state, binding) && Same(state, frozen) && Capable(state); };
+    u64 current = 0, pin = 0, exit = 0, primary = 0, event = 0, observed = 0;
+    const u64 expected_event = vectored ? state.displaced_event : 0x80000700U;
+    const u64 saved_event = physical.entry_failure ? expected_event : expected_event & ~(1ULL << 31);
+    if (!stable() || !StepSupported(state) || state.mtf_fence == 0 ||
+        !ops.ReadCurrent(current) || current != binding.vmcs02 ||
+        !ops.Read(kVmcsFieldPinControls, pin) || pin != state.physical_pin ||
+        !ops.Read(kVmcsFieldExitControls, exit) || exit != state.physical_exit ||
+        !ops.Read(kVmcsFieldPrimaryControls, primary) ||
+        primary != (state.physical_primary | (vectored ? kNativeNmiMonitorTrap : 0U)) ||
+        !ops.Read(kVmcsFieldVmentryIntrInfo, event) || event != saved_event) return Fail(state);
+    const u32 restore_field = vectored ? kVmcsFieldPrimaryControls : kVmcsFieldVmentryIntrInfo;
+    const u64 restore_value = vectored ? state.physical_primary : state.displaced_event;
+    if (!ops.Write(restore_field, restore_value) || !ops.Read(restore_field, observed) || observed != restore_value ||
+        !ops.ReadCurrent(current) || current != binding.vmcs02 || !stable()) return Fail(state);
+    state.last_capture = serial;
+    state.step_capture = 0;
+    if (!IsNativeNmiBoundaryReason(state, physical)) {
+        state.phase = NativeNmiKickPhase::Idle;
+        state.mtf_fence = state.displaced_event = 0;
+        return NativeNmiKickResult::Idle;
+    }
+    u64 vectoring = 0, blocking = 0, activity = 0, interruption = 0;
+    if (!physical.metadata.Get(kVmcsFieldVmExitIdtVectoringInfo, vectoring) || vectoring > 0xFFFFFFFFULL ||
+        (vectoring & (1U << 31)) != 0 ||
+        !physical.metadata.Get(kVmcsFieldVmExitIntrInfo, interruption) || interruption > 0xFFFFFFFFULL ||
+        (interruption & (1U << 31)) != 0 ||
+        !physical.guest.Get(kVmcsFieldGuestInterruptibilityInfo, blocking) || blocking > 0xFFFFFFFFULL ||
+        !physical.guest.Get(kVmcsFieldGuestActivityState, activity) || activity > 1 ||
+        (ack ? activity != 0 || (blocking & 11U) != 8 : !Deliverable(state.virtual_pin, blocking, activity)))
+        return Fail(state);
+    if (ack || (state.virtual_pin & (1U << 3)) == 0) {
+        state.phase = ack ? NativeNmiKickPhase::AckBoundary : NativeNmiKickPhase::TimerBoundary;
+        state.step_capture = serial;
+        return NativeNmiKickResult::Continue;
+    }
+    state.phase = NativeNmiKickPhase::Claimed;
+    state.claimed_capture = serial;
+    const auto claimed = state;
+    if (ops.Claim() != 1 || !ops.Identity() || !Bound(state, binding) || !Same(state, claimed)) return Fail(state);
+    return NativeNmiKickResult::Reflect;
+}
+
+inline bool CaptureNativeNmiTimerEvidence(NativeNmiKick& state, const NativeVmexitCapture& physical, u64 serial) {
+    if (state.timer_mode == 0 || physical.entry_failure) return true;
+    u64 remaining = 0;
+    if (!native_nmi_kick_detail::Capable(state) || !physical.guest.Get(kNativeNmiTimerField, remaining) ||
+        remaining > 0xFFFFFFFFULL || ((physical.raw_reason & 0xFFFFU) == 52 && remaining != 0)) return false;
+    state.remaining_timer = static_cast<u32>(remaining);
+    state.timer_capture = serial;
+    return true;
+}
+
+template <typename Ops>
 NativeNmiKickResult ObserveNativeNmiKick(Ops& ops, NativeNmiKick& state, const NativeNmiKickBinding& binding,
     const NativeVmexitCapture& physical, u64 serial) {
     using namespace native_nmi_kick_detail;
@@ -293,11 +445,15 @@ NativeNmiKickResult ObserveNativeNmiKick(Ops& ops, NativeNmiKick& state, const N
         !physical.metadata.Get(kVmcsFieldExitReason, raw) || raw != physical.raw_reason ||
         physical.entry_failure != ((physical.raw_reason & (1U << 31)) != 0) || state.claimed_capture != 0 ||
         (state.phase != NativeNmiKickPhase::Idle && state.phase != NativeNmiKickPhase::Armed &&
-         state.phase != NativeNmiKickPhase::Stepping && state.phase != NativeNmiKickPhase::AckArmed)) return Fail(state);
+         state.phase != NativeNmiKickPhase::Stepping && state.phase != NativeNmiKickPhase::AckArmed &&
+         state.phase != NativeNmiKickPhase::MtfArmed && state.phase != NativeNmiKickPhase::MtfAckArmed) ||
+        !CaptureNativeNmiTimerEvidence(state, physical, serial)) return Fail(state);
     if (state.phase == NativeNmiKickPhase::Stepping) return ObserveNativeNmiStep(ops, state, binding, physical, serial);
+    if (state.phase == NativeNmiKickPhase::MtfArmed || state.phase == NativeNmiKickPhase::MtfAckArmed)
+        return ObserveNativeNmiTimerFence(ops, state, binding, physical, serial);
     const bool timer_exit = !physical.entry_failure && (physical.raw_reason & 0xFFFFU) == 52;
     if (state.phase == NativeNmiKickPhase::Idle) {
-        if (timer_exit) return Fail(state);
+        if (timer_exit && state.timer_mode == 0) return Fail(state);
         state.last_capture = serial;
         return NativeNmiKickResult::Idle;
     }
@@ -353,7 +509,8 @@ inline bool IsNativeNmiKickReflectionSource(const NativeNmiKick& state, const Na
     if (!Bound(state, binding) || state.phase != NativeNmiKickPhase::Claimed || !Capable(state) ||
         (state.virtual_pin & (1U << 3)) == 0 ||
         serial == 0 || state.claimed_capture != serial || state.last_capture != serial ||
-        !physical.Succeeded() || physical.entry_failure || (physical.raw_reason & 0xFFFFU) != 52 ||
+        !IsNativeNmiTimerEvidence(state, physical, serial) ||
+        !physical.Succeeded() || !IsNativeNmiBoundaryReason(state, physical) ||
         physical.guest.count == 0 || physical.guest.count > kNativeVmcsImageCapacity ||
         physical.metadata.count > kNativeVmcsImageCapacity ||
         !physical.metadata.Get(kVmcsFieldExitReason, raw) || raw != physical.raw_reason ||
@@ -428,6 +585,7 @@ bool ConfirmNativeNmiKickHostEntry(Ops& ops, NativeNmiKick& state, const NativeN
         !ops.ReflectionComplete(binding.sequence, state.claimed_capture) || !ops.ReadCurrent(current) || current != binding.vmcs01 ||
         !Bound(state, binding) || !Same(state, frozen)) { Fail(state); return false; }
     state.claimed_capture = 0;
+    state.mtf_fence = state.displaced_event = 0;
     state.phase = NativeNmiKickPhase::Idle;
     return true;
 }

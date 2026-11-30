@@ -396,6 +396,85 @@ void CheckNmiWriteback(TestState& state) {
     }
 }
 
+void CheckPreemptionTimerCapture(TestState& state) {
+    constexpr u32 save = 1U << 22;
+    for (const u32 remaining : {0U, 1U, 0xFFFFFFFFU}) {
+        ExitFixture fixture;
+        fixture.source.exit_controls |= save;
+        fixture.fields[kVmcsFieldVmxPreemptionTimerValue] = remaining;
+        Check(state, "native capture reads the hardware saved remaining timer count on ordinary exits",
+            fixture.Capture() == NativeVmexitStatus::Success &&
+            fixture.Has(kVmcsFieldVmxPreemptionTimerValue, remaining, true));
+    }
+    ExitFixture expired;
+    expired.source.exit_controls |= save;
+    expired.fields[kVmcsFieldExitReason] = 52;
+    expired.fields[kVmcsFieldVmxPreemptionTimerValue] = 0;
+    expired.fields.erase(kVmcsFieldVmExitInstructionLength);
+    Check(state, "native timer expiration captures zero remaining without inventing an instruction length",
+        expired.Capture() == NativeVmexitStatus::Success &&
+        expired.Has(kVmcsFieldVmxPreemptionTimerValue, 0, true) &&
+        !expired.ReadField(kVmcsFieldVmExitInstructionLength));
+    ExitFixture disabled;
+    disabled.fields.erase(kVmcsFieldVmxPreemptionTimerValue);
+    Check(state, "native capture ignores a stale timer field when physical SAVE is disabled",
+        disabled.Capture() == NativeVmexitStatus::Success &&
+        !disabled.ReadField(kVmcsFieldVmxPreemptionTimerValue));
+    ExitFixture missing;
+    missing.source.exit_controls |= save;
+    Check(state, "native capture cannot replace an unreadable saved timer count with zero",
+        missing.Capture() == NativeVmexitStatus::ReadFailed &&
+        missing.capture.failure_field == kVmcsFieldVmxPreemptionTimerValue &&
+        missing.capture.guest.count == 0 && missing.capture.metadata.count == 0);
+    for (const u32 reason : {33U, 34U, 41U}) {
+        ExitFixture failed;
+        failed.source.exit_controls |= save;
+        failed.fields[kVmcsFieldExitReason] = 0x80000000U | reason;
+        failed.fields.erase(kVmcsFieldVmxPreemptionTimerValue);
+        Check(state, "native failed entry never reads a timer field that hardware did not save",
+            failed.Capture() == NativeVmexitStatus::Success &&
+            !failed.ReadField(kVmcsFieldVmxPreemptionTimerValue) &&
+            failed.capture.guest.count == 0);
+    }
+}
+
+void CheckPreemptionTimerWriteback(TestState& state) {
+    constexpr u32 save = 1U << 22;
+    for (const bool virtual_save : {false, true}) {
+        for (const u32 remaining : {0U, 1U, 0xFFFFFFFFU}) {
+            UpdateFixture fixture;
+            fixture.frozen[kVmcsFieldVmxPreemptionTimerValue] = 0x12345678;
+            fixture.hardware.source.exit_controls |= save;
+            fixture.hardware.fields[kVmcsFieldVmxPreemptionTimerValue] = remaining;
+            fixture.source.exit_controls |= virtual_save ? save : 0;
+            const bool captured = fixture.hardware.Capture() == NativeVmexitStatus::Success;
+            Check(state, "native timer writeback uses virtual SAVE while retaining physical remaining for private continuation",
+                captured && fixture.Build() == NativeVmexitStatus::Success &&
+                fixture.hardware.Has(kVmcsFieldVmxPreemptionTimerValue, remaining, true) &&
+                fixture.ContainsField(kVmcsFieldVmxPreemptionTimerValue) == virtual_save &&
+                (!virtual_save || fixture.Has(kVmcsFieldVmxPreemptionTimerValue, remaining)) &&
+                fixture.frozen[kVmcsFieldVmxPreemptionTimerValue] == 0x12345678 &&
+                fixture.hardware.fields[kVmcsFieldVmxPreemptionTimerValue] == remaining);
+        }
+    }
+    UpdateFixture missing;
+    missing.source.exit_controls |= save;
+    Check(state, "native virtual SAVE timer requires captured remaining rather than the VMCS12 initial count",
+        missing.Build() == NativeVmexitStatus::ReadFailed && missing.update.count == 0);
+    for (const u32 reason : {33U, 34U, 41U}) {
+        UpdateFixture failed;
+        failed.source.exit_controls |= save;
+        failed.hardware.source.exit_controls |= save;
+        failed.hardware.fields[kVmcsFieldExitReason] = 0x80000000U | reason;
+        failed.frozen[kVmcsFieldVmxPreemptionTimerValue] = 73;
+        Check(state, "native failed entry preserves the initial VMCS12 timer even with virtual SAVE enabled",
+            failed.hardware.Capture() == NativeVmexitStatus::Success &&
+            failed.Build() == NativeVmexitStatus::Success &&
+            !failed.ContainsField(kVmcsFieldVmxPreemptionTimerValue) &&
+            failed.frozen[kVmcsFieldVmxPreemptionTimerValue] == 73);
+    }
+}
+
 void CheckWriteback(TestState& state) {
     UpdateFixture failed_capture;
     failed_capture.hardware.capture.status = NativeVmexitStatus::ReadFailed;
@@ -510,6 +589,8 @@ void RunNativeVmexitContract(const fs::path& root, TestState& state) {
     CheckFailures(state);
     CheckArchitecturalEdges(state);
     CheckNmiWriteback(state);
+    CheckPreemptionTimerCapture(state);
+    CheckPreemptionTimerWriteback(state);
     CheckWriteback(state);
     const auto handler = ReadText(root / "src/vmx/vmx_exit.cpp", state);
     const auto backend = ReadText(root / "src/vmx/native_nested_exit.cpp", state);

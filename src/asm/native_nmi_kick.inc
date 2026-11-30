@@ -20,6 +20,13 @@ NMI_KICK_PRIMARY equ 88h
 NMI_KICK_STEP_READY equ 8Ch
 NMI_KICK_PRIMARY_CAP equ 90h
 NMI_KICK_STEP_CAPTURE equ 98h
+NMI_KICK_VIRTUAL_EXIT equ 0A0h
+NMI_KICK_TIMER_MODE equ 0A4h
+NMI_KICK_MTF_FENCE equ 0A8h
+NMI_KICK_DISPLACED_EVENT equ 0ACh
+NMI_KICK_REMAINING_TIMER equ 0B0h
+NMI_KICK_RESERVED_WORD equ 0B4h
+NMI_KICK_TIMER_CAPTURE equ 0B8h
 include native_nmi_ack.inc
 
 ; the private IDT and sealed frame identify the LP without relying on guest GS
@@ -80,9 +87,9 @@ endm
 
 ; only RCX, RDX and R9-R11 are scratch; RAX, R8 and the sealed RSP stay intact
 NATIVE_ARM_NESTED_NMI_KICK macro invalid, done, frame:=<rsp>
-    local actionReady, pinDependencyReady, pinReady, readActivity, deferred, reservedLoop
+    local actionReady, pinDependencyReady, pinReady, readActivity, deferred
     local pendingReady, phaseReady, stepConfigured, stepPolicyReady, shadow, primaryReady
-    local ackFence, nmiBlockingReady
+    local ackFence, nmiBlockingReady, exitTimerReady, activityReady, sharedTimer
     cmp qword ptr [rax + NATIVE_ENTRY_PHASE], 1
     jne done
     cmp qword ptr [rax + 68h], 1
@@ -112,7 +119,7 @@ actionReady:
     mov rdx, NMI_KICK_SIGNATURE
     cmp [r10], rdx
     jne invalid
-    mov rdx, 1000000C0h
+    mov rdx, 2000000C0h
     cmp [r10 + 08h], rdx
     jne invalid
     mov rdx, [rax + NATIVE_ENTRY_OWNER]
@@ -143,16 +150,15 @@ actionReady:
     cmp dword ptr [r10 + NMI_KICK_PHASE], 5
     je phaseReady
     cmp dword ptr [r10 + NMI_KICK_PHASE], 8
+    je phaseReady
+    cmp dword ptr [r10 + NMI_KICK_PHASE], 10
+    je phaseReady
+    cmp dword ptr [r10 + NMI_KICK_PHASE], 11
     jne invalid
 phaseReady:
     cmp qword ptr [r10 + NMI_KICK_CLAIM], 0
     jne invalid
-    mov ecx, 4
-reservedLoop:
-    cmp qword ptr [r10 + rcx * 8 + 98h], 0
-    jne invalid
-    dec ecx
-    jnz reservedLoop
+    NATIVE_VALIDATE_NMI_TIMER_OVERLAY invalid
     cmp qword ptr [r10 + NMI_KICK_STEP_CAPTURE], 0
     jne invalid
     cmp dword ptr [r10 + NMI_KICK_STEP_READY], 0
@@ -191,7 +197,7 @@ stepPolicyReady:
     mov r11d, [r10 + NMI_KICK_PIN]
     cmp r11d, [r10 + NMI_KICK_VIRTUAL_PIN]
     jne invalid
-    test r11d, NOT 3Fh
+    test r11d, NOT 7Fh
     jnz invalid
     mov ecx, r11d
     and ecx, edx
@@ -214,8 +220,15 @@ pinDependencyReady:
     test edx, ecx
     jnz invalid
     mov r11d, [r10 + NMI_KICK_EXIT]
+    cmp dword ptr [r10 + NMI_KICK_TIMER_MODE], 1
+    jne @F
+    test r11d, 400000h
+    jz invalid
+    jmp exitTimerReady
+@@:
     test r11d, 400000h
     jnz invalid
+exitTimerReady:
     mov ecx, r11d
     and ecx, edx
     cmp ecx, edx
@@ -227,6 +240,8 @@ pinDependencyReady:
     cmp dword ptr [r10 + 118h], 2
     je ackFence
     cmp dword ptr [r10 + NMI_KICK_PHASE], 8
+    je invalid
+    cmp dword ptr [r10 + NMI_KICK_PHASE], 11
     je invalid
     mov ecx, 4000h
     NATIVE_NMI_READ rcx, rdx, invalid
@@ -262,6 +277,11 @@ readActivity:
     mov r11, rdx
     shr r11, 20h
     jnz invalid
+    cmp dword ptr [r10 + NMI_KICK_TIMER_MODE], 1
+    jne activityReady
+    cmp edx, 1
+    ja deferred
+activityReady:
     test r9d, 3
     jnz shadow
     test dword ptr [r10 + NMI_KICK_VIRTUAL_PIN], 08h
@@ -273,6 +293,8 @@ nmiBlockingReady:
     je deferred
     cmp dword ptr [r10 + NMI_KICK_PHASE], 5
     je invalid
+    cmp dword ptr [r10 + NMI_KICK_TIMER_MODE], 1
+    je sharedTimer
     ; a nested handler may finish an already published arm while this one is interrupted
     mov dword ptr [r10 + NMI_KICK_PHASE], 1
     mov ecx, 482Eh
@@ -290,6 +312,8 @@ nmiBlockingReady:
     cmp rdx, r11
     jne invalid
     jmp done
+sharedTimer:
+    NATIVE_ARM_SHARED_TIMER_NMI invalid, done
 shadow:
     test edx, edx
     jnz deferred

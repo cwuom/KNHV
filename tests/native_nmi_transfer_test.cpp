@@ -71,11 +71,12 @@ struct TransferFixture {
         return ObserveNativeNmiInjection(f, f.injection, f.binding, f.physical, f.live_serial, policy) == NativeNmiInjectionResult::Transfer &&
             ObserveNativeNmiKick(f, f.kick, f.binding, f.physical, f.live_serial) == NativeNmiKickResult::Idle;
     }
-    bool Build() {
+    bool Build(const NativeVmexitCapture* capture = nullptr, u32 timer_save = 0) {
+        const auto& actual = capture == nullptr ? f.physical : *capture;
         f.runtime.Put(kVmcsFieldCr0GuestHostMask, 0); f.runtime.Put(kVmcsFieldCr0ReadShadow, 0);
-        constexpr u32 controls = (1U << 9) | (1U << 19) | (1U << 21);
+        const u32 controls = (1U << 9) | (1U << 19) | (1U << 21) | timer_save;
         const NativeVmexitUpdateSource source{&f.owner.frozen, Frozen, &f.runtime, controls, 0, 0, true};
-        if (BuildNativeVmexitUpdate12(f.physical, source, update) != NativeVmexitStatus::Success) return false;
+        if (BuildNativeVmexitUpdate12(actual, source, update) != NativeVmexitStatus::Success) return false;
         NativeHost12Result host{};
         host.status = NativeHost12Status::Valid; host.exit_controls = controls;
         for (const u32 field : {kVmcsFieldHostEsSelector, kVmcsFieldHostSsSelector, kVmcsFieldHostDsSelector,
@@ -93,14 +94,15 @@ struct TransferFixture {
             kVmcsFieldCr0ReadShadow, kVmcsFieldCr4ReadShadow}) source01.Put(field, 0);
         VmxCapabilitySample caps{};
         caps.entry_controls.allowed_one = 0xFFEFFFFF; caps.cr0_fixed1 = 0xFFFFFFFF; caps.cr4_fixed1 = 0xFFFFFFFF;
-        f.initial.virtual_exit = controls; f.initial.virtual_pin = 0x16;
-        const NativeReflectionInput input{&host, &f.physical, &source01, &f.initial, &caps,
+        f.initial.virtual_exit = controls;
+        f.initial.virtual_pin = f.kick.timer_mode == 1 ? f.kick.virtual_pin : 0x16;
+        const NativeReflectionInput input{&host, &actual, &source01, &f.initial, &caps,
             {0x80010031, 0x1000, 0x2020, true}, 48};
         return BuildNativeReflectionPlan(input, reflection) == NativeReflectionStatus::Success;
     }
-    bool Reflect() {
-        if (!Build()) return false;
-        const NativeReflectionCommitInput input{&f.owner, &f.ticket, &f.physical, &update, &reflection,
+    bool Reflect(const NativeVmexitCapture* capture = nullptr, u32 timer_save = 0) {
+        if (!Build(capture, timer_save)) return false;
+        const NativeReflectionCommitInput input{&f.owner, &f.ticket, capture == nullptr ? &f.physical : capture, &update, &reflection,
             f.binding.vmcs01, f.binding.vmcs02, f.live_serial};
         return CommitNativeReflection(*this, input, commit);
     }
@@ -125,6 +127,13 @@ struct TransferFixture {
             IsNativeVmEntryControlValid(f.entry, f.binding.owner, f.binding.vmcs01) && !f.owner.pending && !f.owner.quarantined &&
             f.model.cpu.generation == f.binding.model_generation + 1 && f.model.cpu.l2_running == 0 && Saved();
     }
+    bool ReflectionComplete(u64 sequence, u64 serial) {
+        return f.Touch() && !fail_proof && commit.finished && commit.source_serial == serial && f.live_serial == serial &&
+            f.entry.phase == NativeVmEntryPhase::Root01 && f.entry.sequence == sequence && sequence == f.ticket.sequence &&
+            IsNativeVmEntryControlValid(f.entry, f.binding.owner, f.binding.vmcs01) && !f.owner.pending && !f.owner.quarantined &&
+            f.model.cpu.generation == f.binding.model_generation + 1 && f.model.cpu.l2_running == 0 &&
+            IsNativeNmiBoundaryReason(f.kick, f.physical);
+    }
     bool Mark() { return MarkNativeNmiInjectionTransferred(*this, f.injection, f.binding, f.physical, f.live_serial, policy); }
     void HostExit(u32 reason = 10) {
         f.fields[kVmcsFieldExitReason] = reason;
@@ -136,6 +145,46 @@ struct TransferFixture {
         return ConfirmNativeNmiTransferHostEntry(*this, f.injection, f.binding, f.physical, f.live_serial, policy);
     }
 };
+
+void CheckTimerN1Reflection(TestState& test) {
+    for (const bool save : {false, true}) {
+        for (const u32 remaining : {0U, 1U, 0xFFFFFFFFU}) {
+            TransferFixture t;
+            auto& f = t.f;
+            bool ready = f.Timer(remaining, true, save) &&
+                PrepareNativeNmiKick(f, f.kick, f.binding) == NativeNmiKickResult::Armed;
+            f.Exit(37, 1);
+            ready = ready && ObserveNativeNmiKick(f, f.kick, f.binding, f.physical, 1) == NativeNmiKickResult::Reflect;
+            NativeVmexitCapture projected{};
+            ready = ready && BuildNativeNmiKickReflection(f.kick, f.binding, f.physical, 1, projected);
+            const bool proof = ready && MatchNativeNmiKickProjection(f.kick, f.binding, f.physical, 1, projected);
+            ready = ready && t.Reflect(&projected, save ? kNativeNmiSaveTimer : 0) &&
+                MarkNativeNmiKickReflected(t, f.kick, f.binding, 1);
+            u64 count = ~u64{0}, reason = ~u64{0}, event = 0;
+            const bool saved = ReadNestedVmcsField(&f.model.cpu, kNativeNmiTimerField, &count);
+            ReadNestedVmcsField(&f.model.cpu, kVmcsFieldExitReason, &reason);
+            ReadNestedVmcsField(&f.model.cpu, kVmcsFieldVmExitIntrInfo, &event);
+            Check(test, "an N1 timer MTF proof reflects the NMI through the real HOST12 commit and honors virtual timer SAVE",
+                ready && proof && f.physical.raw_reason == 37 && projected.raw_reason == 0 &&
+                reason == 0 && event == 0x80000202U && saved && count == (save ? remaining : 0) &&
+                f.pending == 0 && f.claims == 1 && f.kick.phase == NativeNmiKickPhase::Reflected &&
+                f.kick.remaining_timer == remaining && f.kick.timer_capture == 1,
+                std::to_string(save) + ":" + std::to_string(remaining) +
+                    ":proof=" + std::to_string(proof) + ":update=" + std::to_string(t.update.count) +
+                    ":reflection=" + std::to_string(static_cast<u32>(t.reflection.status)) +
+                    ":field=" + std::to_string(t.reflection.failure_field) +
+                    ":commit=" + std::to_string(static_cast<u32>(t.commit.step)) +
+                    ":phase=" + std::to_string(static_cast<u32>(f.kick.phase)) +
+                    ":saved=" + std::to_string(saved) + ":count=" + std::to_string(count));
+            t.HostExit();
+            Check(test, "the first normal HOST01 receipt retires an N1 MTF projection without losing its timer capture",
+                ready && ConfirmNativeNmiKickHostEntry(t, f.kick, f.binding) &&
+                f.kick.phase == NativeNmiKickPhase::Idle && f.kick.claimed_capture == 0 &&
+                f.kick.mtf_fence == 0 && f.kick.displaced_event == 0 &&
+                f.kick.remaining_timer == remaining && f.kick.timer_capture == 1 && f.pending == 0);
+        }
+    }
+}
 
 void CheckTransferCycle(TestState& test) {
     for (const u32 reason : {0U, 48U, 49U}) {
@@ -307,6 +356,7 @@ void CheckTransferReceipts(TestState& test) {
 }
 }  // namespace
 void RunNativeNmiTransferContract(TestState& test) {
+    CheckTimerN1Reflection(test);
     CheckObserveTransfer(test); CheckTransferCycle(test); CheckTransferSources(test);
     CheckPfTransfer(test); CheckHostConfirmation(test); CheckTransferReceipts(test);
 }

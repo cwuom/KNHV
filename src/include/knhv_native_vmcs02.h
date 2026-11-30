@@ -67,6 +67,7 @@ struct NativeVmcs02Plan {
     u32 virtual_pin = 0;
     u32 failure_field = ~u32{0};
     bool forced_activity_failure = false;
+    u32 virtual_timer = 0;
 };
 
 // the caller validates HOST12 and owns every borrowed page before authorizing entry

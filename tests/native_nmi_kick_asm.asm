@@ -2,41 +2,42 @@ KNHV_ASM_NO_RUNTIME_EXTERNS equ 1
 include vmx_asm.inc
 include native_vm_entry.inc
 
-; model a later handler which completed the same owned OR before this one resumed
+; run the same shared entry macro again at the interrupted VMCS operation
 NMI_KICK_TEST_INTERRUPT macro
-    local noInterrupt, timerArm, timerWrites, normalWake, stepArm, interruptLatched
+    local noInterrupt
     mov r9d, [r14 + 30h]
     cmp r9d, [r14 + 3Ch]
     jne noInterrupt
-    mov r9, [r14 + 80h]
-    test r9, r9
-    jz normalWake
-    cmp dword ptr [r9 + 58h], 2
-    jne normalWake
-    mov r9, [r14 + 68h]
-    mov dword ptr [r9 + 58h], 8
-    jmp timerWrites
-normalWake:
-    mov r9, [r14 + 68h]
-    test qword ptr [r14 + 18h], 3
-    jnz stepArm
-    test qword ptr [r14], 8
-    jnz timerArm
-    test qword ptr [r14 + 18h], 8
-    jz timerArm
-stepArm:
-    mov dword ptr [r9 + 58h], 5
-    or qword ptr [r14 + 08h], 8000000h
-    jmp interruptLatched
-timerArm:
-    mov dword ptr [r9 + 58h], 1
-timerWrites:
-    mov qword ptr [r14 + 28h], 0
-    or qword ptr [r14], 40h
-interruptLatched:
+    mov dword ptr [r14 + 3Ch], 0
     mov r9, [r14 + 70h]
     lock or qword ptr [r9 + 28h], 1
     lock inc qword ptr [r9 + 30h]
+    sub rsp, 68h
+    mov [rsp + 20h], rax
+    mov [rsp + 28h], rcx
+    mov [rsp + 30h], rdx
+    mov [rsp + 38h], r8
+    mov [rsp + 40h], r9
+    mov [rsp + 48h], r10
+    mov [rsp + 50h], r11
+    mov r9, [r14 + 60h]
+    mov [rsp + 58h], r9
+    inc dword ptr [r14 + 90h]
+    call HvTestNestedNmiReenter
+    test eax, eax
+    jnz @F
+    inc dword ptr [r14 + 94h]
+@@:
+    mov r9, [rsp + 58h]
+    mov [r14 + 60h], r9
+    mov rax, [rsp + 20h]
+    mov rcx, [rsp + 28h]
+    mov rdx, [rsp + 30h]
+    mov r8, [rsp + 38h]
+    mov r9, [rsp + 40h]
+    mov r10, [rsp + 48h]
+    mov r11, [rsp + 50h]
+    add rsp, 68h
 noInterrupt:
 endm
 
@@ -78,6 +79,7 @@ activityField:
     mov value, [r14 + 20h]
     jmp valueReady
 timerField:
+    inc dword ptr [r14 + 88h]
     mov value, [r14 + 28h]
     jmp valueReady
 entryField:
@@ -97,7 +99,7 @@ readDone:
 endm
 
 NATIVE_NMI_WRITE macro field, value, invalid
-    local pinField, primaryField, valueReady, writeFailed, writeDone
+    local pinField, primaryField, entryField, valueReady, writeFailed, writeDone
     mov [r14 + 60h], r9
     inc dword ptr [r14 + 30h]
     mov r9d, [r14 + 30h]
@@ -107,8 +109,11 @@ NATIVE_NMI_WRITE macro field, value, invalid
     je pinField
     cmp field, 4002h
     je primaryField
+    cmp field, 4016h
+    je entryField
     cmp field, 482Eh
     jne writeFailed
+    inc dword ptr [r14 + 8Ch]
     mov [r14 + 28h], value
     jmp valueReady
 pinField:
@@ -116,6 +121,9 @@ pinField:
     jmp valueReady
 primaryField:
     mov [r14 + 08h], value
+    jmp valueReady
+entryField:
+    mov [r14 + 78h], value
 valueReady:
     NMI_KICK_TEST_INTERRUPT
     mov r9, [r14 + 60h]
@@ -129,6 +137,16 @@ include native_root_nmi.inc
 include native_nmi_kick.inc
 
 .code
+HvTestNestedNmiReenter proc
+    NATIVE_ARM_NMI_ENTRY rejectedReentry, acceptedReentry, r12
+acceptedReentry:
+    mov eax, 1
+    ret
+rejectedReentry:
+    xor eax, eax
+    ret
+HvTestNestedNmiReenter endp
+
 PUBLIC HvTestNestedNmiArm
 HvTestNestedNmiArm proc frame
     push r12

@@ -48,14 +48,13 @@ bool PrepareNativeContinueCommit(const NativeContinueCommitInput& input, NativeC
         !IsNativeVmEntryControlValid(*input.control, input.owner_cookie, input.vmcs02) ||
         input.control->phase != NativeVmEntryPhase::Pending02 || input.control->sequence != input.ticket->sequence)
         return QuarantineNativeContinue(input, state);
-    if ((input.capture->raw_reason & 0xFFFFU) == 37) {
-        if (!IsNativeNmiStepSource(input.nmi_step, *input.capture)) return QuarantineNativeContinue(input, state);
-        state.step_serial = input.nmi_step.serial;
-    }
     if (!ValidateNativePrivateStopCommit(input)) return QuarantineNativeContinue(input, state);
-    if ((input.capture->raw_reason & 0xFFFFU) == 52) {
-        if (!IsNativeNmiWakeSource(input.nmi_step, *input.capture) || (input.nmi_step.state->phase != NativeNmiKickPhase::AckBoundary &&
-            !IsNativeNmiInjectionSource(input.nmi_injection, input.nmi_step, *input.capture)))
+    const u32 reason = input.capture->raw_reason & 0xFFFFU;
+    if (reason == 37 || reason == 52) {
+        const bool progress = reason == 37 && IsNativeNmiStepSource(input.nmi_step, *input.capture);
+        if (!progress && (!IsNativeNmiWakeSource(input.nmi_step, *input.capture) ||
+            (input.nmi_step.state->phase != NativeNmiKickPhase::AckBoundary &&
+             !IsNativeNmiInjectionSource(input.nmi_injection, input.nmi_step, *input.capture))))
             return QuarantineNativeContinue(input, state);
         state.step_serial = input.nmi_step.serial;
     }

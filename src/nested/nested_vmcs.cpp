@@ -162,6 +162,7 @@ constexpr FieldRule kFieldRules[] = {
     {kVmcsFieldHostSsp, 8, 1, FieldControlNone, 3, 0, 0},
     {kVmcsFieldHostInterruptSspTable, 8, 1, FieldControlNone, 3, 0, 0},
     {kVmcsFieldGuestPhysicalAddress, 8, 0, FieldControlNone, 0, 0, 0},
+    {kVmcsFieldVmxPreemptionTimerValue, 4, 1, FieldControlNone, 2, kMask32, 0},
 };
 
 constexpr u32 kFieldRuleCount =
