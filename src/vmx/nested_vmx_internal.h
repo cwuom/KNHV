@@ -54,6 +54,23 @@ struct MsrCandidateIdentity {
     u32 model_generation = 0;
 };
 
+enum class HardwarePrepareStage : u32 {
+    NotAttempted, FirstExitGate, OwnerGate, Resources, EngineBinding, HardwareAdmission, Ready
+};
+
+struct HardwarePrepareDiagnostic {
+    HardwarePrepareStage stage = HardwarePrepareStage::NotAttempted;
+    u32 resources = 0;
+    u32 buffers_missing = 0;
+    u64 context = 0;
+    knhv::NativeVmcs02Status root_status = knhv::NativeVmcs02Status::InvalidInput;
+    u32 root_failure_field = ~u32{0};
+    u32 root_capture_stage = 0;
+    u32 admission_state = 0;
+    u32 admission_reason = 0;
+    u32 admission_flags = 0;
+};
+
 struct EntryState {
     static void* operator new(std::size_t, void* storage) noexcept { return storage; }
     static void operator delete(void*, void*) noexcept {}
@@ -73,6 +90,7 @@ struct EntryState {
     knhv::NativeVmxMsrBank vmx_msrs{};
     knhv::NativeVmxMsrBank virtual_vmx_msrs{};
     knhv::NativeNestedEngineBinding hardware_binding{};
+    HardwarePrepareDiagnostic hardware_prepare{};
     u64 hardware_grant_generation = 0;
     u64 hardware_grant_sequence = 0;
     knhv::NativeMsrListPreflight msr_preflight{};

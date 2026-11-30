@@ -223,19 +223,35 @@ knhv::NativeVmcs02Status StageOwnedVmcs02(VcpuContext& vcpu, GuestContext& conte
 bool CheckNativeNestedRootProfile(VcpuContext& vcpu) {
     if (vcpu.NativeEntry == nullptr || !HasNativeVmxMsrData(vcpu)) return false;
     auto& entry = *vcpu.NativeEntry;
+    auto& diagnostic = entry.hardware_prepare;
+    diagnostic.root_capture_stage = 1;
     const auto& host = entry.host_capabilities;
     if (!host.ready || !host.vmx_misc_known || host.generation != vcpu.NestedCapabilitySample.generation ||
         host.logical_index != vcpu.NestedCapabilitySample.logical_index) return false;
     PhysicalVmcsAccess hardware;
     u64 current = 0, bitmap = 0;
-    if (!ReadNativeRoot01Current(vcpu, current) || !CaptureSource(hardware, entry) ||
-        !entry.source01.Get(knhv::kVmcsFieldMsrBitmap, bitmap) || bitmap != vcpu.MsrBitmapPhys) return false;
+    diagnostic.root_capture_stage = 2;
+    if (!ReadNativeRoot01Current(vcpu, current)) return false;
+    diagnostic.root_capture_stage = 3;
+    if (!CaptureSource(hardware, entry)) {
+        diagnostic.root_status = knhv::NativeVmcs02Status::SourceReadFailed;
+        diagnostic.root_failure_field = entry.plan02.failure_field;
+        return false;
+    }
+    diagnostic.root_capture_stage = 4;
+    if (!entry.source01.Get(knhv::kVmcsFieldMsrBitmap, bitmap) || bitmap != vcpu.MsrBitmapPhys) return false;
     const knhv::NativeVmcs02Input input{&vcpu.NestedCapabilitySample, nullptr, nullptr,
         entry.merged_msr_bitmap_frame, host.capabilities.physical_bits, host.vmx_misc, host.vmx_misc_known};
-    const bool supported = knhv::BuildNativeNestedRootPlan(entry.source01, input, entry.plan02) ==
-        knhv::NativeVmcs02Status::Success;
+    diagnostic.root_capture_stage = 5;
+    diagnostic.root_status = knhv::BuildNativeNestedRootPlan(entry.source01, input, entry.plan02);
+    diagnostic.root_failure_field = entry.plan02.failure_field;
+    const bool supported = diagnostic.root_status == knhv::NativeVmcs02Status::Success;
     entry.plan02 = {};
-    return supported && ReadNativeRoot01Current(vcpu, current);
+    if (!supported) return false;
+    diagnostic.root_capture_stage = 6;
+    if (!ReadNativeRoot01Current(vcpu, current)) return false;
+    diagnostic.root_capture_stage = 7;
+    return true;
 }
 
 knhv::nested_internal::NativeEntryDecision ValidateNativeEntryCandidate(void* context,
