@@ -253,9 +253,10 @@ void CheckNativeProbeCoverage(const fs::path& root, TestState& state) {
 void RunLaunchRejectionContract(const fs::path& root, TestState& state) {
     const auto launch = ReadText(root / "src/vmx/vmx_launch.cpp", state);
     Check(state, "both XSAVE layouts enter their own diagnostic stage",
-          Contains(launch,
-              "InterlockedExchange(&vcpu->LaunchCheckStage, LaunchCheckXsaveLayout);\n"
-              "        if (g_XsavesEnabled) {") &&
+          ContainsInOrder(launch, {"InterlockedExchange(&vcpu->LaunchCheckStage, LaunchCheckXsaveLayout);",
+              "CaptureXstateCapabilities(", "vcpu->XstateCapabilities)",
+              "ComputeXstateLayout(vcpu->XstateCapabilities,", "VcpuFailed", "return 0;",
+              "if (g_XsavesEnabled) {", "ComputeXstateLayout(vcpu->XstateCapabilities,"}) &&
           ContainsInOrder(launch, {"CheckLaunchXsaveSize(localXsaveAreaSize,",
               "VcpuFailed", "return 0;", "LaunchCheckVmxProfile"}));
     CheckWaitpkgDiagnostics(state);

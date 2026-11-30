@@ -182,96 +182,42 @@ bool IsIntelCpuBranchCompatible(const IntelCpuIdentity& identity,
     }
 }
 
-// CPUID.0D.1:EBX describes only the state selected by the current XCR0 and
-// IA32_XSS values.  The VM-exit frame instead uses one immutable XSAVES mask,
-// so calculate the compacted size from every component in that mask.
-bool ComputeXsaveAreaSize(u64 xcr0Mask, u64 xssMask,
-                                 u64* enumeratedXss, u32* areaSize) {
-    if (!enumeratedXss || !areaSize) return false;
-
+bool ReadNativeXstateCpuid(void*, knhv::u32 leaf, knhv::u32 subleaf,
+                          knhv::CpuidResult& result) {
     int regs[4] = {};
-    __cpuid(regs, 0);
-    if (static_cast<u32>(regs[0]) < 0xD) return false;
-
-    __cpuidex(regs, 0xD, 0);
-    const u64 supportedXcr0 = static_cast<u32>(regs[0]) |
-                              (static_cast<u64>(static_cast<u32>(regs[3])) << 32);
-    if ((xcr0Mask & ~supportedXcr0) != 0 ||
-        (xcr0Mask & 0x3ULL) != 0x3ULL) {
-        return false;
-    }
-
-    __cpuidex(regs, 0xD, 1);
-    const u64 xssCapabilities =
-        (static_cast<u32>(regs[2]) |
-         (static_cast<u64>(static_cast<u32>(regs[3])) << 32)) &
-        ~(1ULL << 63);
-    *enumeratedXss = xssCapabilities;
-    if ((xssMask & ~xssCapabilities) != 0) return false;
-
-    u64 offset = 576;
-    const u64 compactedMask = xcr0Mask | xssMask;
-    for (u32 component = 2; component < 64; ++component) {
-        const u64 bit = 1ULL << component;
-        if ((compactedMask & bit) == 0) continue;
-
-        __cpuidex(regs, 0xD, static_cast<int>(component));
-        const u32 componentSize = static_cast<u32>(regs[0]);
-        if (componentSize == 0) return false;
-        const u32 componentFlags = static_cast<u32>(regs[2]);
-        const bool xssComponent = (componentFlags & 0x1U) != 0;
-        const bool xcr0Component = !xssComponent;
-        if (((xcr0Mask & bit) != 0 && !xcr0Component) ||
-            ((xssMask & bit) != 0 && !xssComponent)) {
-            return false;
-        }
-        // Intel's compacted XSAVE format aligns selected components when
-        // CPUID.(D,n).ECX[1] requests the next 64-byte boundary
-        if ((componentFlags & 0x2U) != 0) {
-            offset = (offset + 63ULL) & ~63ULL;
-        }
-        offset += componentSize;
-        if (offset > MAXULONG) return false;
-    }
-
-    *areaSize = static_cast<u32>(offset);
+    __cpuidex(regs, static_cast<int>(leaf), static_cast<int>(subleaf));
+    result = {static_cast<knhv::u32>(regs[0]), static_cast<knhv::u32>(regs[1]),
+              static_cast<knhv::u32>(regs[2]), static_cast<knhv::u32>(regs[3])};
     return true;
 }
 
-    // cpuid.0d.0 reports the standard, non-compacted XSAVE layout. Keep this
-    // separate from ComputeXsaveAreaSize because its EBX offsets are not valid
-    // for the compacted XSAVES format used by the VM-exit frame
+// physical CPUID sizes depend on live selectors, not the private save mask
+bool ComputeXsaveAreaSize(u64 xcr0Mask, u64 xssMask,
+                                 u64* enumeratedXss, u32* areaSize) {
+    if (!enumeratedXss || !areaSize) return false;
+    *enumeratedXss = 0;
+    *areaSize = 0;
+    knhv::XstateCapabilities caps{};
+    knhv::XstateLayout layout{};
+    if (knhv::CaptureXstateCapabilities(ReadNativeXstateCpuid, nullptr, caps) !=
+            knhv::XstateStatus::Success ||
+        knhv::ComputeXstateLayout(caps, xcr0Mask, xssMask, layout) !=
+            knhv::XstateStatus::Success) return false;
+    *enumeratedXss = caps.supervisor_supported;
+    *areaSize = layout.compacted_bytes;
+    return true;
+}
+
 bool ComputeStandardXsaveAreaSize(u64 xcr0Mask, u32* areaSize) {
     if (!areaSize) return false;
-
-    int regs[4] = {};
-    __cpuid(regs, 0);
-    if (static_cast<u32>(regs[0]) < 0xD) return false;
-
-    __cpuidex(regs, 0xD, 0);
-    const u64 supportedXcr0 = static_cast<u32>(regs[0]) |
-                              (static_cast<u64>(static_cast<u32>(regs[3])) << 32);
-    if ((xcr0Mask & ~supportedXcr0) != 0 ||
-        (xcr0Mask & 0x3ULL) != 0x3ULL) {
-        return false;
-    }
-
-    u64 size = 576;
-    for (u32 component = 2; component < 64; ++component) {
-        const u64 bit = 1ULL << component;
-        if ((xcr0Mask & bit) == 0) continue;
-
-        __cpuidex(regs, 0xD, static_cast<int>(component));
-        const u32 componentSize = static_cast<u32>(regs[0]);
-        const u32 componentOffset = static_cast<u32>(regs[1]);
-        if (componentSize == 0 || componentOffset < 576) return false;
-
-        const u64 end = static_cast<u64>(componentOffset) + componentSize;
-        if (end > MAXULONG) return false;
-        if (end > size) size = end;
-    }
-
-    *areaSize = static_cast<u32>(size);
+    *areaSize = 0;
+    knhv::XstateCapabilities caps{};
+    knhv::XstateLayout layout{};
+    if (knhv::CaptureXstateCapabilities(ReadNativeXstateCpuid, nullptr, caps) !=
+            knhv::XstateStatus::Success ||
+        knhv::ComputeXstateLayout(caps, xcr0Mask, 0, layout) !=
+            knhv::XstateStatus::Success) return false;
+    *areaSize = layout.standard_bytes;
     return true;
 }
 

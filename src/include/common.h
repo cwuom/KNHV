@@ -7,6 +7,7 @@
 #include "knhv_native_selector_snapshot.h"
 #include "knhv_native_restore.h"
 #include "knhv_native_handoff.h"
+#include "knhv_xstate_layout.h"
 
 using u64 = unsigned __int64;
 using u32 = unsigned __int32;
@@ -538,6 +539,8 @@ struct VcpuContext {
     u64   GuestXss;
     u64   GuestXcr0;
     u64   HostXss;
+    // root runs with host selectors, so guest CPUID sizes need cached descriptors
+    knhv::XstateCapabilities XstateCapabilities;
     u64   HostDr7;
     u64   HostDebugctl;
     u64   GuestDr7;

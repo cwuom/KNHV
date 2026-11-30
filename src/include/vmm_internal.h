@@ -647,6 +647,8 @@ VmxControlGeneration SelectVmxControlGeneration(u32 profile);
 IntelCpuIdentity QueryIntelCpuIdentity(u32 profile);
 const char* IntelCpuBranchName(IntelCpuBranch branch);
 bool IsIntelCpuBranchCompatible(const IntelCpuIdentity& identity, u32 profile);
+bool ReadNativeXstateCpuid(void*, knhv::u32 leaf, knhv::u32 subleaf,
+                          knhv::CpuidResult& result);
 bool ComputeXsaveAreaSize(u64 xcr0_mask, u64 xss_mask,
                           u64* enumerated_xss, u32* area_size);
 bool ComputeStandardXsaveAreaSize(u64 xcr0_mask, u32* area_size);

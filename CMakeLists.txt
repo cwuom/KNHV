@@ -505,6 +505,8 @@ if(KNHV_BUILD_TESTS)
             src/asm/native_msr_access.asm
             src/asm/native_l2_entry.asm
             tests/native_restore_test.cpp
+            tests/native_xstate_layout_test.cpp
+            tests/native_xstate_cpuid_test.cpp
             tests/launch_rejection_test.cpp
             tests/nested_admission_test.cpp
             tests/provider_v2_test.cpp

@@ -4,6 +4,7 @@
 #include "knhv_nested.h"
 #include "knhv_vmx_arch.h"
 #include "knhv_hypervisor_cpuid.h"
+#include "knhv_xstate_cpuid.h"
 #include "knhv_native_l2_transition.h"
 #include "knhv_native_vmx_msrs.h"
 #include "knhv_native_retirement.h"
@@ -1310,6 +1311,20 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
                     __cpuidex(regs, static_cast<int>(leaf), static_cast<int>(subleaf));
                     response = {static_cast<u32>(regs[0]), static_cast<u32>(regs[1]),
                                 static_cast<u32>(regs[2]), static_cast<u32>(regs[3])};
+                }
+                if (g_XstateMode != XstateSaveFxsave) {
+                    const auto status = knhv::ProjectGuestXstateCpuid(
+                        vcpu->XstateCapabilities, leaf, subleaf,
+                        Ctx->GuestXcr0, Ctx->GuestXss, response);
+                    if (status != knhv::XstateStatus::Success) {
+                        WriteHvTrace(vcpu, cpuId, HvTraceEventContractFail,
+                            static_cast<u32>(status), Ctx->GuestXcr0, Ctx->GuestXss,
+                            (static_cast<u64>(leaf) << 32) | subleaf);
+                        Ctx->AbortVm = 0;
+                        Ctx->HaltVm = 1;
+                        AdvanceRip = false;
+                        break;
+                    }
                 }
                 const bool vmcs02Verified = leaf == knhv::kKnhvHypervisorStatusLeaf && subleaf == 0 &&
                     InterlockedCompareExchange(&vcpu->NativeVmcs02Verified, 0, 0) == 1;

@@ -116,6 +116,8 @@ void RunNativeHandoffMappingContract(const fs::path& root, TestState& state);
 void RunNativeCallLayoutContract(const fs::path& root, TestState& state);
 void RunNativeNestedReleaseContract(const fs::path& root, TestState& state);
 void RunNativeRestoreContract(TestState& state);
+void RunNativeXstateLayoutContract(TestState& state);
+void RunNativeXstateCpuidContract(TestState& state);
 void RunLaunchRejectionContract(const fs::path& root, TestState& state);
 void RunProviderV2Contract(TestState& state);
 void RunOwnerObservationModelContract(TestState& state);

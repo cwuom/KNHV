@@ -555,17 +555,34 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             vcpu->LastPtCtl = localPtControl;
         }
         InterlockedExchange(&vcpu->LaunchCheckStage, LaunchCheckXsaveLayout);
+        vcpu->XstateCapabilities = {};
+        if (localUsesXsave) {
+            const auto status = knhv::CaptureXstateCapabilities(
+                ReadNativeXstateCpuid, nullptr, vcpu->XstateCapabilities);
+            knhv::XstateLayout guestLayout{};
+            if (status != knhv::XstateStatus::Success ||
+                knhv::ComputeXstateLayout(vcpu->XstateCapabilities,
+                    localXcr0, localXss, guestLayout) != knhv::XstateStatus::Success ||
+                vcpu->XstateCapabilities.user_supported != localSupportedXcr0 ||
+                vcpu->XstateCapabilities.supervisor_supported != localXssMask ||
+                vcpu->XstateCapabilities.instruction_features != localXsaveFeatures ||
+                guestLayout.standard_bytes != localXsaveAreaSize) {
+                KNHV_VERBOSE_PRINT(
+                    "[KNHV] CPU %u XSTATE metadata rejected: status=%u\n",
+                    id, static_cast<u32>(status));
+                InterlockedExchange(&vcpu->State, VcpuFailed);
+                return 0;
+            }
+        }
         if (g_XsavesEnabled) {
-            u64 localEnumeratedXss = 0;
-            u32 localXsaveStateSize = 0;
+            knhv::XstateLayout localLayout{};
             const bool localXsaveLayoutValid =
-                ComputeXsaveAreaSize(localXcr0, g_XsavesMask,
-                                     &localEnumeratedXss,
-                                     &localXsaveStateSize);
+                knhv::ComputeXstateLayout(vcpu->XstateCapabilities,
+                    localXcr0, g_XsavesMask, localLayout) == knhv::XstateStatus::Success;
+            const u32 localXsaveStateSize = localLayout.compacted_bytes;
             if ((localXsaveFeatures & CPUID_D1_XSAVES) == 0 ||
                 (g_XsavesMask & ~localXssMask) != 0 ||
                 !localXsaveLayoutValid ||
-                localEnumeratedXss != localXssMask ||
                 localXsavesSize != localXsaveStateSize ||
                 localXsaveStateSize != g_XsaveStateSize ||
                 localXsaveStateSize > VMEXIT_XSAVE_MAX ||
