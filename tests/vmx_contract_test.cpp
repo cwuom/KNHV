@@ -116,6 +116,7 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeHandoffContract(options.root, state);
     RunNativeHandoffMappingContract(options.root, state);
     RunNativeCallLayoutContract(options.root, state);
+    RunNativeFarCallContract(state);
     RunNativeNestedReleaseContract(options.root, state);
     RunNativeRestoreContract(state);
     RunNativeXstateLayoutContract(state);

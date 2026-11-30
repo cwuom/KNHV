@@ -13,6 +13,7 @@ include native_nmi_guard.inc
 include native_ssp_bridge.inc
 
 extern g_HvVmxOffFailureFlagsAsm:qword
+extern HvNativeCallFarReturn:byte
 
 .code
 
@@ -728,7 +729,7 @@ teardownMarkerAuthorized:
     mov r11, [r10 + CTX_GUEST_RSP]
     mov r12, [r10 + CTX_GUEST_CS]
     mov r13, [r10 + CTX_GUEST_SS]
-    mov r14, [r10 + CTX_GUEST_RIP]
+    lea r14, HvNativeCallFarReturn
     mov r15, [r10 + CTX_RFLAGS]
 
     ; CS and RIP must be valid. In 64-bit mode IRETQ always pops
@@ -784,7 +785,7 @@ restoreRipCanonicalCompare:
 
     ; Intel 64-bit IRETQ unconditionally pops RIP, CS, RFLAGS, RSP
     ; and SS, even when returning to CPL0. Build the complete five-qword frame
-    ; so the native VMCALL continuation receives its original stack pointer.
+    ; the native path skips the deferred RETF and returns to the outer frame
 restoreRing0:
     movzx ecx, byte ptr [g_LinearAddressBits]
     NATIVE_CALL_DERIVE_AREAS restoreInvalid, ecx
@@ -827,7 +828,8 @@ restoreFrameReady:
     mov [r9 + RST_CR3], rax
     mov rax, [r10 + CTX_GUEST_CR0]
     mov [r9 + RST_CR0], rax
-    mov [r9 + RST_GUEST_RSP], r11
+    lea rax, [r11 + NATIVE_CALL_RETURN_RSP_OFFSET]
+    mov [r9 + RST_GUEST_RSP], rax
     mov [r9 + RST_GUEST_RIP], r14
     mov [r9 + RST_RFLAGS], r15
     mov [r9 + RST_GUEST_CS], r12

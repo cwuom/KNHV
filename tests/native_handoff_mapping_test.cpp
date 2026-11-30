@@ -7,6 +7,7 @@
 extern "C" knhv::u64 HvTestNativeCallUnwind();
 extern "C" const knhv::u8 HvTestNativeCallUnwindBody[], HvTestNativeCallUnwindContinuation[];
 extern "C" const knhv::u8 HvTestNativeCallUnwindEpilog[], HvTestNativeCallUnwindReturn[];
+extern "C" const knhv::u8 HvTestNativeCallUnwindFarReturn[];
 
 namespace knhv_tests {
 namespace {
@@ -217,17 +218,27 @@ void CheckWiring(const fs::path& root, TestState& test) {
     const auto entry = ReadText(root / "src/asm/vmx_entry.asm", test);
     const auto launch = ReadText(root / "src/asm/vmx_launch.asm", test);
     const auto call_contract = ReadText(root / "src/asm/native_call.inc", test);
+    const auto far_contract = ReadText(root / "src/asm/native_far_call.inc", test);
     const auto marker = ReadText(root / "src/vmx/native_teardown.cpp", test);
     Check(test, "the VMCALL actually reserves the complete callee-owned frame until its normal epilog",
         Contains(call_contract, "NATIVE_CALL_STACK_BYTES equ 200h") &&
-        Contains(call_contract, "sub rsp, NATIVE_CALL_STACK_BYTES") && Contains(call_contract, ".allocstack NATIVE_CALL_STACK_BYTES"));
+        Contains(far_contract, "NATIVE_FAR_OUTER_BYTES equ 1F0h") &&
+        Contains(far_contract, "NATIVE_FAR_BODY_BYTES equ 200h") &&
+        Contains(far_contract, ".allocstack 1E8h") && Contains(far_contract, ".allocstack 8"));
     Check(test, "every production teardown configuration binds the fixed call site and checks the owned layout before authorization",
         Contains(marker, "IsNativeCallSource") && Contains(marker, "BuildNativeCallLayout"));
     Check(test, "the VMCALL wrapper describes its actual stack allocation for Windows exception unwinding",
-        Contains(launch, "HvCall proc frame") && Contains(launch, "NATIVE_CALL_PROLOG") && Contains(launch, "NATIVE_CALL_EPILOG"));
+        Contains(launch, "HvCall proc frame") && Contains(launch, "NATIVE_FAR_OUTER_PROLOG") &&
+        Contains(launch, "NATIVE_FAR_OUTER_EPILOG") && Contains(launch, "NATIVE_FAR_BODY_PROLOG"));
     Check(test, "exported mapping labels cover complete native restore and VMCALL continuations",
         ContainsInOrder(entry, {"HvRestoreStateAndReturn proc", "HvNativeRestoreMappingBegin::", "iretq", "HvNativeRestoreMappingEnd::", "HvRestoreStateAndReturn endp"}) &&
-        ContainsInOrder(launch, {"HvCall proc frame", "HvNativeCallMappingBegin::", "vmcall", "NATIVE_CALL_EPILOG", "HvNativeCallMappingEnd::", "HvCall endp"}));
+        ContainsInOrder(launch, {"HvCall proc frame", "HvNativeCallMappingBegin::", "NATIVE_FAR_ENTER", "HvNativeCallFarReturn::",
+            "NATIVE_FAR_OUTER_EPILOG", "HvCall endp", "HvNativeCallFarBody proc frame", "NATIVE_FAR_BODY_PROLOG", "vmcall",
+            "HvNativeCallContinuation::", "HvNativeCallMappingEnd::", "HvNativeCallFarBody endp"}));
+    Check(test, "the native packet targets the far continuation without rewriting the authenticated source context",
+        Contains(entry, "lea r14, HvNativeCallFarReturn") &&
+        Contains(entry, "lea rax, [r11 + NATIVE_CALL_RETURN_RSP_OFFSET]") &&
+        !Contains(entry, "mov [r10 + CTX_GUEST_RIP], r14") && !Contains(entry, "mov [r10 + CTX_GUEST_RSP], r11"));
 }
 
 void CheckCallUnwind(TestState& test) {
@@ -236,13 +247,19 @@ void CheckCallUnwind(TestState& test) {
     const auto entry_rsp = reinterpret_cast<DWORD64>(stack.data()) + 0x308;
     constexpr DWORD64 caller = 0x123456789ULL;
     *reinterpret_cast<DWORD64*>(entry_rsp) = caller;
+    const auto body_rsp = entry_rsp - kNativeCallStackBytes;
+    const auto native_rsp = body_rsp + kNativeCallReturnRspOffset;
+    auto* frame = reinterpret_cast<DWORD64*>(body_rsp);
+    frame[0] = reinterpret_cast<DWORD64>(HvTestNativeCallUnwindFarReturn);
+    frame[1] = 0x33; frame[2] = 0x202; frame[3] = native_rsp; frame[4] = 0x2B;
     const std::array<DWORD64, 5> points{reinterpret_cast<DWORD64>(HvTestNativeCallUnwind),
         reinterpret_cast<DWORD64>(HvTestNativeCallUnwindBody), reinterpret_cast<DWORD64>(HvTestNativeCallUnwindContinuation),
         reinterpret_cast<DWORD64>(HvTestNativeCallUnwindEpilog), reinterpret_cast<DWORD64>(HvTestNativeCallUnwindReturn)};
     for (u32 index = 0; index < points.size(); ++index) {
         CONTEXT context{};
         context.ContextFlags = CONTEXT_FULL;
-        context.Rip = points[index]; context.Rsp = index == 0 || index == 4 ? entry_rsp : entry_rsp - kNativeCallStackBytes;
+        context.Rip = points[index];
+        context.Rsp = index == 0 || index == 4 ? entry_rsp : index == 3 ? native_rsp : body_rsp;
         context.Rbx = 0xABCDEF01; context.Rbp = 0x12345678;
         context.Rsi = 0x3456789A; context.Rdi = 0x56789ABC;
         context.R12 = 0x12; context.R13 = 0x13; context.R14 = 0x14; context.R15 = 0x15;
@@ -251,8 +268,16 @@ void CheckCallUnwind(TestState& test) {
         const auto function = RtlLookupFunctionEntry(context.Rip, &image_base, nullptr);
         if (function != nullptr)
             (void)RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, context.Rip, function, &context, &handler_data, &establisher, nullptr);
-        Check(test, "Windows unwinds the shared call frame at entry body continuation epilog and RET without a leaf fallback",
-            function != nullptr && context.Rip == caller && context.Rsp == entry_rsp + sizeof(u64) &&
+        bool first_boundary = function != nullptr;
+        if (index == 1 || index == 2) {
+            first_boundary = first_boundary && context.Rip == frame[0] && context.Rsp == native_rsp;
+            const auto outer = RtlLookupFunctionEntry(context.Rip, &image_base, nullptr);
+            first_boundary = first_boundary && outer != nullptr;
+            if (outer != nullptr)
+                (void)RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, context.Rip, outer, &context, &handler_data, &establisher, nullptr);
+        }
+        Check(test, "Windows unwinds the real far body and outer frame without a leaf fallback",
+            first_boundary && context.Rip == caller && context.Rsp == entry_rsp + sizeof(u64) &&
             context.Rbx == 0xABCDEF01 && context.Rbp == 0x12345678 && context.Rsi == 0x3456789A && context.Rdi == 0x56789ABC &&
             context.R12 == 0x12 && context.R13 == 0x13 && context.R14 == 0x14 && context.R15 == 0x15, std::to_string(index));
     }

@@ -1,6 +1,8 @@
 ; VMX launch transition and VMCALL bridge
 include vmx_asm.inc
 include native_call.inc
+include native_far_call.inc
+.errnz NATIVE_CALL_STACK_BYTES - NATIVE_FAR_BODY_BYTES
 
 .code
 
@@ -12,6 +14,7 @@ PUBLIC HvNativeCallMappingBegin
 PUBLIC HvNativeCallMappingEnd
 PUBLIC HvNativeCallInstruction
 PUBLIC HvNativeCallContinuation
+PUBLIC HvNativeCallFarReturn
 
 HvLaunchGuest proc frame
     ; Keep a private failure stack so a VMfailValid/VMfailInvalid return cannot
@@ -230,14 +233,21 @@ EnableHvCallback endp
 ; RCX = Magic, RDX = Command, R8 = Arg1, R9 = Arg2
 HvCall proc frame
 HvNativeCallMappingBegin::
-    ; own the native return frame until the VMCALL continuation has finished
-    NATIVE_CALL_PROLOG
+    db 0F3h, 00Fh, 01Eh, 0FAh
+    NATIVE_FAR_OUTER_PROLOG nativeCallAllocated, nativeCallFlags
+    NATIVE_FAR_ENTER HvNativeCallFarEntry
+HvNativeCallFarReturn::
+    xor rax, rax
+    NATIVE_FAR_OUTER_EPILOG HvNativeCallReturn
+HvCall endp
+
+HvNativeCallFarBody proc frame
+    NATIVE_FAR_BODY_PROLOG HvNativeCallFarEntry
 HvNativeCallInstruction::
     vmcall
 HvNativeCallContinuation::
-    xor rax, rax
-    NATIVE_CALL_EPILOG HvNativeCallReturn
+    db 048h, 0CBh
 HvNativeCallMappingEnd::
-HvCall endp
+HvNativeCallFarBody endp
 
 end

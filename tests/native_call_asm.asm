@@ -1,20 +1,29 @@
 include native_call.inc
+include native_far_call.inc
+.errnz NATIVE_CALL_STACK_BYTES - NATIVE_FAR_BODY_BYTES
 .code
 PUBLIC HvTestNativeCallUnwind
 PUBLIC HvTestNativeCallUnwindBody
 PUBLIC HvTestNativeCallUnwindContinuation
 PUBLIC HvTestNativeCallUnwindEpilog
 PUBLIC HvTestNativeCallUnwindReturn
+PUBLIC HvTestNativeCallUnwindFarReturn
 
 HvTestNativeCallUnwind proc frame
-    NATIVE_CALL_PROLOG
-HvTestNativeCallUnwindBody::
-    nop
-HvTestNativeCallUnwindContinuation::
+    NATIVE_FAR_OUTER_PROLOG unwindAllocated, unwindFlags
+    NATIVE_FAR_ENTER HvTestNativeCallUnwindBody
+HvTestNativeCallUnwindFarReturn::
     xor rax, rax
 HvTestNativeCallUnwindEpilog::
-    NATIVE_CALL_EPILOG HvTestNativeCallUnwindReturn
+    NATIVE_FAR_OUTER_EPILOG HvTestNativeCallUnwindReturn
 HvTestNativeCallUnwind endp
+
+HvTestNativeCallFarBody proc frame
+    NATIVE_FAR_BODY_PROLOG HvTestNativeCallUnwindBody
+    nop
+HvTestNativeCallUnwindContinuation::
+    db 048h, 0CBh
+HvTestNativeCallFarBody endp
 
 PUBLIC HvTestNativeCallLayout
 HvTestNativeCallLayout proc
@@ -32,6 +41,8 @@ HvTestNativeCallLayout proc
     mov [r10 + 20h], rax
     NATIVE_CALL_SPILL_FROM_FRAME rax, r8
     mov [r10 + 28h], rax
+    lea rax, [r11 + NATIVE_CALL_RETURN_RSP_OFFSET]
+    mov [r10 + 30h], rax
     mov eax, 1
     ret
 invalidLayout:
@@ -42,6 +53,7 @@ invalidLayout:
     mov [r10 + 18h], rax
     mov [r10 + 20h], rax
     mov [r10 + 28h], rax
+    mov [r10 + 30h], rax
     ret
 HvTestNativeCallLayout endp
 

@@ -314,6 +314,9 @@ set_property(SOURCE src/asm/vmx_entry.asm tests/native_nmi_kick_asm.asm
 set_property(SOURCE src/asm/vmx_launch.asm src/asm/vmx_entry.asm tests/native_call_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_call.inc")
+set_property(SOURCE src/asm/vmx_launch.asm tests/native_call_asm.asm tests/native_far_call_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_far_call.inc")
 set_property(SOURCE src/asm/vmx_entry.asm tests/native_teardown_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/vmx_asm.inc"
@@ -521,6 +524,8 @@ if(KNHV_BUILD_TESTS)
             tests/native_nmi_guard_asm.asm
             tests/native_handoff_mapping_test.cpp
             tests/native_call_layout_test.cpp
+            tests/native_far_call_test.cpp
+            tests/native_far_call_asm.asm
             tests/native_nested_release_test.cpp
             tests/native_call_asm.asm
             tests/native_teardown_asm.asm

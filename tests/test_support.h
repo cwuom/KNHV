@@ -125,6 +125,7 @@ void RunNativeSspBridgeWiringContract(const fs::path& root, TestState& state);
 void RunNativeHandoffContract(const fs::path& root, TestState& state);
 void RunNativeHandoffMappingContract(const fs::path& root, TestState& state);
 void RunNativeCallLayoutContract(const fs::path& root, TestState& state);
+void RunNativeFarCallContract(TestState& state);
 void RunNativeNestedReleaseContract(const fs::path& root, TestState& state);
 void RunNativeRestoreContract(TestState& state);
 void RunNativeXstateLayoutContract(TestState& state);

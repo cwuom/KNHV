@@ -4,17 +4,19 @@
 
 namespace knhv {
 constexpr u64 kNativeCallStackBytes = 0x200;
-constexpr u64 kNativeCallFrameOffset = 0x20;
+constexpr u64 kNativeCallReturnRspOffset = 0x10;
+constexpr u64 kNativeCallFrameOffset = 0x40;
 constexpr u64 kNativeCallIretBytes = 0x28;
 constexpr u64 kNativeCallSpillOffset = kNativeCallFrameOffset + kNativeCallIretBytes;
 constexpr u64 kNativeCallSpillBytes = 0x100;
 constexpr u64 kNativeCallUsedEnd = kNativeCallSpillOffset + kNativeCallSpillBytes;
 constexpr u64 kNativeCallMappedBytes = kNativeCallStackBytes + sizeof(u64);
-static_assert(kNativeCallSpillOffset == 0x48 && kNativeCallUsedEnd == 0x148);
+static_assert(kNativeCallSpillOffset == 0x68 && kNativeCallUsedEnd == 0x168);
 static_assert(kNativeCallUsedEnd <= kNativeCallStackBytes);
 
 struct NativeCallLayout {
     u64 stack_base = 0, iret_frame = 0, spill = 0, used_end = 0, caller_return = 0, mapping_end = 0;
+    u64 return_rsp = 0;
 };
 
 constexpr bool IsNativeCallUpperAddress(u64 address, u32 linear_bits) {
@@ -28,7 +30,7 @@ constexpr bool BuildNativeCallLayout(u64 rsp, u32 linear_bits, NativeCallLayout&
     if ((rsp & 0xFU) != 8 || !IsNativeCallUpperAddress(rsp, linear_bits) ||
         rsp > ~u64{0} - kNativeCallMappedBytes || !IsNativeCallUpperAddress(rsp + kNativeCallMappedBytes, linear_bits)) return false;
     output = {rsp, rsp + kNativeCallFrameOffset, rsp + kNativeCallSpillOffset, rsp + kNativeCallUsedEnd,
-        rsp + kNativeCallStackBytes, rsp + kNativeCallMappedBytes};
+        rsp + kNativeCallStackBytes, rsp + kNativeCallMappedBytes, rsp + kNativeCallReturnRspOffset};
     return true;
 }
 

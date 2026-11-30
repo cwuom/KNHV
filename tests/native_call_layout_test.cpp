@@ -10,7 +10,7 @@ namespace {
 using namespace knhv;
 bool Empty(const NativeCallLayout& layout) {
     return layout.stack_base == 0 && layout.iret_frame == 0 && layout.spill == 0 && layout.used_end == 0 &&
-        layout.caller_return == 0 && layout.mapping_end == 0;
+        layout.caller_return == 0 && layout.mapping_end == 0 && layout.return_rsp == 0;
 }
 
 void CheckLayout(TestState& test) {
@@ -29,19 +29,20 @@ void CheckLayout(TestState& test) {
     };
     for (const auto& item : cases) {
         NativeCallLayout layout{1, 2, 3, 4, 5, 6};
-        std::array<u64, 6> actual{};
+        std::array<u64, 7> actual{};
         actual.fill(~0ULL);
         const bool built = BuildNativeCallLayout(item.rsp, item.bits, layout);
         const bool assembled = HvTestNativeCallLayout(item.rsp, item.bits, actual.data()) != 0;
-        const std::array<u64, 6> expected = item.valid ? std::array<u64, 6>{layout.iret_frame, layout.spill,
-            layout.caller_return, layout.mapping_end, layout.used_end, layout.spill} : std::array<u64, 6>{};
+        const std::array<u64, 7> expected = item.valid ? std::array<u64, 7>{layout.iret_frame, layout.spill,
+            layout.caller_return, layout.mapping_end, layout.used_end, layout.spill, layout.return_rsp} : std::array<u64, 7>{};
         Check(test, "the real ASM and C++ call layout agree on canonical ranges alignment overflow and cleared failures",
             built == item.valid && assembled == item.valid && actual == expected && (item.valid || Empty(layout)),
             std::to_string(item.rsp) + ":" + std::to_string(item.bits));
         if (item.valid) Check(test, "the return frame and spill belong to the allocated call frame and precede the read-only caller slot",
-            layout.stack_base == item.rsp && layout.iret_frame == item.rsp + 0x20 && layout.spill == layout.iret_frame + 0x28 &&
+            layout.stack_base == item.rsp && layout.iret_frame == item.rsp + 0x40 && layout.spill == layout.iret_frame + 0x28 &&
             layout.used_end == layout.spill + 0x100 && layout.used_end <= layout.caller_return &&
-            layout.caller_return == item.rsp + 0x200 && layout.mapping_end == layout.caller_return + sizeof(u64));
+            layout.caller_return == item.rsp + 0x200 && layout.mapping_end == layout.caller_return + sizeof(u64) &&
+            layout.return_rsp == item.rsp + 0x10 && layout.return_rsp < layout.iret_frame);
     }
 }
 
@@ -84,8 +85,14 @@ void CheckOwnedWrites(TestState& test) {
     for (u32 index = 0; index < kNativeCallSpillBytes / sizeof(u64); ++index) spill_complete &= spill[index] == fill;
     Check(test, "the production frame stores and relocated spill remain inside the owned allocation with caller and home canaries intact",
         outside_unchanged && spill_complete && frame[0] == values[0] && frame[1] == values[1] && frame[2] == values[2] &&
-        frame[3] == guest_rsp && frame[4] == values[3] && output[0] == reinterpret_cast<u64>(frame) &&
-        output[1] == reinterpret_cast<u64>(spill) && output[2] == guest_rsp);
+        frame[3] == guest_rsp + 0x10 && frame[4] == values[3] && output[0] == reinterpret_cast<u64>(frame) &&
+        output[1] == reinterpret_cast<u64>(spill) && output[2] == guest_rsp + 0x10);
+    bool far_frame_preserved = true;
+    for (u32 index = 0; index < 5; ++index)
+        far_frame_preserved &= base[index] == before[(reinterpret_cast<u64>(base) -
+            reinterpret_cast<u64>(storage.data())) / sizeof(u64) + index];
+    Check(test, "native packet stores preserve all five real far CALL machine-frame words",
+        far_frame_preserved && kNativeCallFrameOffset >= 5 * sizeof(u64));
 }
 
 void CheckWiring(const fs::path& root, TestState& test) {
