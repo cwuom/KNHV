@@ -126,6 +126,7 @@ void RunNativeHandoffContract(const fs::path& root, TestState& state);
 void RunNativeHandoffMappingContract(const fs::path& root, TestState& state);
 void RunNativeCallLayoutContract(const fs::path& root, TestState& state);
 void RunNativeFarCallContract(TestState& state);
+void RunNativeLaunchFrameContract(TestState& state);
 void RunNativeReturnProofContract(TestState& state);
 void RunNativeReturnValidationContract(TestState& state);
 void RunNativeReturnMappingContract(TestState& state);

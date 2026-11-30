@@ -319,6 +319,9 @@ set_property(SOURCE src/asm/vmx_launch.asm src/asm/vmx_entry.asm tests/native_ca
 set_property(SOURCE src/asm/vmx_launch.asm tests/native_call_asm.asm tests/native_far_call_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_far_call.inc")
+set_property(SOURCE src/asm/vmx_launch.asm tests/native_launch_frame_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_launch_frame.inc")
 set_property(SOURCE src/asm/vmx_launch.asm tests/native_return_preflight_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_return_preflight.inc"
@@ -532,6 +535,8 @@ if(KNHV_BUILD_TESTS)
             tests/native_call_layout_test.cpp
             tests/native_far_call_test.cpp
             tests/native_far_call_asm.asm
+            tests/native_launch_frame_test.cpp
+            tests/native_launch_frame_asm.asm
             tests/native_return_proof_test.cpp
             tests/native_return_validation_test.cpp
             tests/native_return_mapping_test.cpp

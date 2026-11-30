@@ -117,6 +117,7 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeHandoffMappingContract(options.root, state);
     RunNativeCallLayoutContract(options.root, state);
     RunNativeFarCallContract(state);
+    RunNativeLaunchFrameContract(state);
     RunNativeReturnProofContract(state);
     RunNativeReturnValidationContract(state);
     RunNativeReturnMappingContract(state);
