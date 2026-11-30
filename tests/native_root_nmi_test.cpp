@@ -114,7 +114,7 @@ void RunNativeRootNmiContract(const fs::path& root, TestState& state) {
             "CapturePendingNativeNestedExit(vcpu, Ctx)", "InvalidateNativeMsrLive01"}));
     Check(state, "root NMI preparation runs in the common tail while the root state contract is active",
         ContainsInOrder(entry, {"call VmExitHandler", "vmxPreVmresumeTraceDone:",
-            "call PrepareNativeRootNmiEntry", "vmxGuestStateCommit:", "xrstors64 [rsp]"}));
+            "call PrepareNativeRootNmiEntry", "vmxGuestStateCommit:", "NATIVE_RESTORE_XSTATE rsp"}));
     Check(state, "delivery initializes before IDT use and both pending and inflight prevent resource release",
         Contains(allocation, "InitializeNativeNmiDelivery") &&
         ContainsInOrder(internal, {"CanReleaseNativeRootNmi(const", "CanReleaseNativeRootNmiControl", "CanReleaseNativeNmiDelivery"}));

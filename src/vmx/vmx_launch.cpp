@@ -770,11 +770,8 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
         vcpu->HostDebugctl = hostDebugctl;
         vcpu->GuestDr7 = hostDr7;
         vcpu->GuestDebugctl = hostDebugctl;
-        // XCR0 is not saved/restored by VMX transitions.  The VM-exit stub
-        // uses the live mask for XSAVE/XRSTOR, so retain the root value and
-        // reject guest attempts to switch to a different mask (see the
-        // XSETBV exit handler) rather than letting supervisor state bleed
-        // into the host C++ continuation.
+        // VMX does not switch XCR0, so the exit stub saves under this fixed
+        // mask before restoring the root selector for C++
         vcpu->HostXcr0 = hostXcr0;
         vcpu->GuestXcr0 = hostXcr0;
         vcpu->HostXss = hostXss;

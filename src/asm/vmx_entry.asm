@@ -6,6 +6,7 @@ include native_root_nmi.inc
 include native_nmi_kick.inc
 include native_teardown.inc
 include native_cet_handoff.inc
+include native_xstate_transfer.inc
 include native_call.inc
 include native_handoff.inc
 include native_nmi_guard.inc
@@ -323,92 +324,9 @@ vmxDebugStateReady:
     mov ecx, MSR_IA32_DEBUGCTL
     wrmsr
 
-    ; VMX does not virtualize XCR0. Capture the guest mask, then switch to the
-    ; validated host mask before saving state. Saving with the guest's current
-    ; mask would leave a disabled component live in hardware; if the guest
-    ; enabled it again later, it could observe the host's value.
-    cmp byte ptr [g_XstateMode], XSTATE_SAVE_FXSAVE
-    je vmxSaveFxsave
-    xor ecx, ecx
-    xgetbv
-    mov r8d, eax
-    mov r9d, edx
-    mov rdx, r9
-    shl rdx, 20h
-    or r8, rdx
-    mov [rsp + CTX_GUEST_XCR0], r8
-
-    mov rax, [rsp + HOST_XCR0_FRAME_SLOT]
-    mov rdx, rax
-    shr rdx, 20h
-    mov ecx, 0
-    xsetbv
-
-    cmp byte ptr [g_XsavesEnabled], 0
-    je vmxSaveXsave
-    mov ecx, MSR_IA32_XSS
-    rdmsr
-    mov r8d, eax
-    mov r9d, edx
-    mov rdx, r9
-    shl rdx, 20h
-    or r8, rdx
-    mov [rsp + CTX_GUEST_XSS], r8
-    ; Save with the immutable virtual XSS mask, not the guest's current
-    ; selector. This keeps the compacted XSAVE layout identical across exits
-    ; while still allowing the guest to change IA32_XSS architecturally.
-    mov r15, qword ptr [g_XsavesMask]
-    mov r14, r15
-    shr r14, 20h
-    mov eax, r15d
-    mov edx, r14d
-    mov ecx, MSR_IA32_XSS
-    wrmsr
-    mov rax, [rsp + HOST_XCR0_FRAME_SLOT]
-    or rax, r15
-    mov rdx, rax
-    shr rdx, 20h
-    ; use the 64-bit operand-size form explicitly.  The unsuffixed MASM
-    ; mnemonic emits the 32-bit XSAVE format in long mode, which does not
-    ; preserve the 64-bit x87 environment used by the Windows kernel
-    xsaves64 [rsp]
-    jmp short vmxStateSaved
-
-vmxSaveXsave:
-    mov qword ptr [rsp + CTX_GUEST_XSS], 0
-    mov rax, [rsp + HOST_XCR0_FRAME_SLOT]
-    mov rdx, rax
-    shr rdx, 20h
-    xsave64 [rsp]
-
-    jmp short vmxStateSaved
-
-vmxSaveFxsave:
-    mov qword ptr [rsp + CTX_GUEST_XCR0], 0
-    mov qword ptr [rsp + CTX_GUEST_XSS], 0
-    fxsave64 [rsp]
-
-vmxStateSaved:
-
-    ; Restore the host masks before touching any compiler-generated code.
-    ; PrepareHvCallback initializes these per-CPU slots immediately below the
-    ; host KERNEL_GS_BASE shadow.
-    cmp byte ptr [g_XstateMode], XSTATE_SAVE_FXSAVE
-    je vmxHostMasksReady
-    mov rax, [rsp + HOST_XCR0_FRAME_SLOT]
-    mov rdx, rax
-    shr rdx, 20h
-    mov ecx, 0
-    xsetbv
-
-    cmp byte ptr [g_XsavesEnabled], 0
-    je vmxHostMasksReady
-    mov rax, [rsp + HOST_XSS_FRAME_SLOT]
-    mov rdx, rax
-    shr rdx, 20h
-    mov ecx, MSR_IA32_XSS
-    wrmsr
-vmxHostMasksReady:
+    ; preserve the fixed image before returning to the root selectors
+    NATIVE_SAVE_XSTATE rsp, byte ptr [g_XstateMode], byte ptr [g_XsavesEnabled], qword ptr [g_XsavesMask], xgetbv, xsetbv, rdmsr, wrmsr, xsaves64, xsave64, fxsave64
+    NATIVE_RESTORE_HOST_XSTATE_SELECTORS rsp, byte ptr [g_XstateMode], byte ptr [g_XsavesEnabled], xsetbv, wrmsr
 
     ; Windows x64 ABI requires DF=0 on entry to C/C++ code.  A guest can
     ; legally run with RFLAGS.DF set when a VM-exit occurs, but that flag is
@@ -483,58 +401,7 @@ vmxGuestStateCommit:
     jne vmxStateRestored
     cmp qword ptr [rsp + CTX_ABORT_VM], 0
     jne vmxStateRestored
-    cmp byte ptr [g_XstateMode], XSTATE_SAVE_FXSAVE
-    je vmxRestoreFxsave
-    mov rax, [rsp + HOST_XCR0_FRAME_SLOT]
-    mov rdx, rax
-    shr rdx, 20h
-    mov ecx, 0
-    xsetbv
-
-    cmp byte ptr [g_XsavesEnabled], 0
-    je vmxRestoreXsave
-    ; XRSTORS must use the same compacted mask as XSAVES. Restore the guest
-    ; IA32_XSS value only after the state image has been consumed.
-    mov r15, qword ptr [g_XsavesMask]
-    mov r14, r15
-    shr r14, 20h
-    mov eax, r15d
-    mov edx, r14d
-    mov ecx, MSR_IA32_XSS
-    wrmsr
-    mov rax, [rsp + HOST_XCR0_FRAME_SLOT]
-    or rax, r15
-    mov rdx, rax
-    shr rdx, 20h
-    xrstors64 [rsp]
-    mov rax, [rsp + CTX_GUEST_XSS]
-    mov rdx, rax
-    shr rdx, 20h
-    mov ecx, MSR_IA32_XSS
-    wrmsr
-    mov rax, [rsp + CTX_GUEST_XCR0]
-    mov rdx, rax
-    shr rdx, 20h
-    mov ecx, 0
-    xsetbv
-    jmp short vmxStateRestored
-
-vmxRestoreXsave:
-    mov rax, [rsp + HOST_XCR0_FRAME_SLOT]
-    mov rdx, rax
-    shr rdx, 20h
-    xrstor64 [rsp]
-
-    mov rax, [rsp + CTX_GUEST_XCR0]
-    mov rdx, rax
-    shr rdx, 20h
-    mov ecx, 0
-    xsetbv
-
-    jmp short vmxStateRestored
-
-vmxRestoreFxsave:
-    fxrstor64 [rsp]
+    NATIVE_RESTORE_XSTATE rsp, byte ptr [g_XstateMode], byte ptr [g_XsavesEnabled], qword ptr [g_XsavesMask], xsetbv, wrmsr, xrstors64, xrstor64, fxrstor64
 
 vmxStateRestored:
 
@@ -1063,62 +930,8 @@ restoreFrameReady:
     shr rdx, 20h
     wrmsr
 
-    ; The teardown path returns to the guest, so use the guest masks captured
-    ; by the VM-exit entry rather than the host masks used by C++.
-    cmp byte ptr [g_XstateMode], XSTATE_SAVE_FXSAVE
-    je restoreGuestFxsave
-    mov rax, [r10 + HOST_XCR0_FRAME_SLOT]
-    mov rdx, rax
-    shr rdx, 20h
-    mov ecx, 0
-    xsetbv
-    cmp byte ptr [g_XsavesEnabled], 0
-    je restoreGuestXsave
-    ; Use the fixed compacted layout for teardown as well.  This path returns
-    ; to the interrupted Windows context, so restore its current guest XSS
-    ; selector after XRSTORS rather than discarding a legal selector change.
-    mov r15, qword ptr [g_XsavesMask]
-    mov r14, r15
-    shr r14, 20h
-    mov eax, r15d
-    mov edx, r14d
-    mov ecx, MSR_IA32_XSS
-    wrmsr
-    mov rax, [r10 + HOST_XCR0_FRAME_SLOT]
-    or rax, r15
-    mov rdx, rax
-    shr rdx, 20h
-    xrstors64 [r10]
-    mov rax, [r10 + CTX_GUEST_XSS]
-    mov rdx, rax
-    shr rdx, 20h
-    mov ecx, MSR_IA32_XSS
-    wrmsr
-    mov rax, [r10 + CTX_GUEST_XCR0]
-    mov rdx, rax
-    shr rdx, 20h
-    mov ecx, 0
-    xsetbv
-    jmp short restoreGuestStateDone
-
-restoreGuestXsave:
-    mov rax, [r10 + HOST_XCR0_FRAME_SLOT]
-    mov rdx, rax
-    shr rdx, 20h
-    xrstor64 [r10]
-
-    mov rax, [r10 + CTX_GUEST_XCR0]
-    mov rdx, rax
-    shr rdx, 20h
-    mov ecx, 0
-    xsetbv
-
-    jmp short restoreGuestStateDone
-
-restoreGuestFxsave:
-    fxrstor64 [r10]
-
-restoreGuestStateDone:
+    ; consume the same fixed image before installing the native guest selectors
+    NATIVE_RESTORE_XSTATE r10, byte ptr [g_XstateMode], byte ptr [g_XsavesEnabled], qword ptr [g_XsavesMask], xsetbv, wrmsr, xrstors64, xrstor64, fxrstor64
     ; restore the VMCS-managed CET MSRs before native handoff
     ; live SSP still needs a separate architectural restoration path
     NATIVE_RESTORE_CET_MSRS r10, byte ptr [g_CetVmcsEnabled], wrmsr

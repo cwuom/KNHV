@@ -90,10 +90,55 @@ void CheckFailures(TestState& state) {
             ProjectGuestXstateCpuid(second, 0xD, 0, 0x207, 0, right) == XstateStatus::Success &&
             left.ebx == 2696 && right.ebx == 4104);
 }
+
+void CheckEnablement(TestState& state) {
+    constexpr u32 xsave = 1U << 26, osxsave = 1U << 27;
+    constexpr u32 pku = 1U << 3, ospke = 1U << 4;
+    constexpr u64 cr4_osxsave = 1ULL << 18, cr4_pke = 1ULL << 22;
+    for (const bool supported : {false, true}) {
+        for (const bool enabled : {false, true}) {
+            for (const bool host_enabled : {false, true}) {
+                for (const u32 subleaf : {0U, 42U}) {
+                    CpuidResult response{0x12345678, 0x87654321,
+                        (supported ? xsave : 0) | (host_enabled ? osxsave : 0) | 0x113355U,
+                        0xFEDCBA98};
+                    auto expected = response;
+                    expected.ecx &= ~osxsave;
+                    if (supported && enabled) expected.ecx |= osxsave;
+                    ProjectGuestXstateEnablement(1, subleaf, enabled ? cr4_osxsave : 0, response);
+                    Check(state, "CPUID OSXSAVE follows guest CR4 for every ignored leaf1 subleaf",
+                        Same(response, expected));
+                }
+                CpuidResult response{0x12345678, 0x87654321,
+                    (supported ? pku : 0) | (host_enabled ? ospke : 0) | 0xAABBCC00U,
+                    0xFEDCBA98};
+                auto expected = response;
+                expected.ecx &= ~ospke;
+                if (supported && enabled) expected.ecx |= ospke;
+                ProjectGuestXstateEnablement(7, 0, enabled ? cr4_pke : 0, response);
+                Check(state, "CPUID OSPKE follows guest PKE independently of the root selector",
+                    Same(response, expected));
+            }
+        }
+    }
+    for (const u32 leaf : {0U, 0xDU, 0x40000000U}) {
+        CpuidResult response{1, 2, 3, 4};
+        const auto before = response;
+        ProjectGuestXstateEnablement(leaf, 0, ~u64{0}, response);
+        Check(state, "dynamic XSTATE enablement projection preserves unrelated leaves",
+            Same(response, before));
+    }
+    CpuidResult response{1, 2, 0x1F, 4};
+    const auto before = response;
+    ProjectGuestXstateEnablement(7, 1, 0, response);
+    Check(state, "dynamic enablement does not modify another structured CPUID subleaf",
+        Same(response, before));
+}
 }  // namespace
 
 void RunNativeXstateCpuidContract(TestState& state) {
     CheckProjection(state);
     CheckFailures(state);
+    CheckEnablement(state);
 }
 }  // namespace knhv_tests

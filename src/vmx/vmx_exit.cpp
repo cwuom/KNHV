@@ -5,6 +5,7 @@
 #include "knhv_vmx_arch.h"
 #include "knhv_hypervisor_cpuid.h"
 #include "knhv_xstate_cpuid.h"
+#include "knhv_xstate_transition.h"
 #include "knhv_native_l2_transition.h"
 #include "knhv_native_vmx_msrs.h"
 #include "knhv_native_retirement.h"
@@ -762,24 +763,38 @@ bool HandleCrAccess(GuestContext* c) {
     return false;
 }
 
-// XCR0 is a per-logical-processor register and is not part of the VMCS
-// guest/host state. The VM-exit assembly captures the guest mask, switches to
-// the host mask for C++, and restores the guest mask before VMRESUME. Accept
-// only architectural XCR0 subsets that fit the immutable frame budget.
+// the fixed save mask preserves components even while the guest deselects them
 bool HandleXsetbv(GuestContext* c, VcpuContext* vcpu) {
     if (!c || !vcpu) return false;
-    if ((c->GuestCs & 3U) != 0) {
-        InjectGuestException(c, 13, true, 0);
-        return false;
-    }
-    if (g_XstateMode == XstateSaveFxsave) {
+    const u64 requested = (static_cast<u64>(static_cast<u32>(c->Rdx)) << 32) |
+                          static_cast<u32>(c->Rax);
+    InterlockedIncrement(&vcpu->XsetbvExitCount);
+    vcpu->LastXsetbvPrevious = c->GuestXcr0;
+    vcpu->LastXsetbvRequested = requested;
+    WriteHvTrace(vcpu, CurrentProcessorIndex(), HvTraceEventXsetbv,
+                 c->GuestXcr0, requested, vcpu->HostXcr0, c->GuestCr4);
+    const knhv::XsetbvRequest request{c->GuestCr4, static_cast<u32>(c->GuestCs & 3U),
+        static_cast<u32>(c->Rcx), requested, vcpu->HostXcr0, g_XsavesMask,
+        VMEXIT_XSAVE_MAX, g_XsavesEnabled != 0};
+    const auto action = g_XstateMode == XstateSaveFxsave ?
+        knhv::XsetbvAction::InjectUndefinedInstruction :
+        knhv::EvaluateGuestXsetbv(vcpu->XstateCapabilities, request);
+    if (action == knhv::XsetbvAction::InjectUndefinedInstruction) {
         InjectGuestException(c, 6, false);
         return false;
     }
-
-    // If the live mask has already diverged, the assembly prologue could not
-    // have been given a host-compatible XSAVE layout. Do not attempt another
-    // VMRESUME; park through the existing fail-closed path.
+    if (action == knhv::XsetbvAction::InjectGeneralProtection) {
+        InjectGuestException(c, 13, true, 0);
+        return false;
+    }
+    if (action != knhv::XsetbvAction::Apply) {
+        WriteHvTrace(vcpu, CurrentProcessorIndex(), HvTraceEventXsetbv,
+            c->GuestXcr0, requested, vcpu->HostXcr0, static_cast<u32>(action));
+        c->AbortVm = 0;
+        c->HaltVm = 1;
+        return false;
+    }
+    // a valid guest request cannot repair a broken root selector contract
     u64 liveXcr0 = 0;
     __try {
         liveXcr0 = _xgetbv(0);
@@ -789,77 +804,6 @@ bool HandleXsetbv(GuestContext* c, VcpuContext* vcpu) {
         return false;
     }
     if (liveXcr0 != vcpu->HostXcr0) {
-        c->HaltVm = 1;
-        return false;
-    }
-
-    const u32 xcrIndex = static_cast<u32>(c->Rcx);
-    const u64 requested = (static_cast<u64>(static_cast<u32>(c->Rdx)) << 32) |
-                          static_cast<u32>(c->Rax);
-    InterlockedIncrement(&vcpu->XsetbvExitCount);
-    vcpu->LastXsetbvPrevious = c->GuestXcr0;
-    vcpu->LastXsetbvRequested = requested;
-    WriteHvTrace(vcpu, CurrentProcessorIndex(), HvTraceEventXsetbv,
-                 c->GuestXcr0, requested, vcpu->HostXcr0, c->GuestCr4);
-    if (xcrIndex != 0 || (requested & 0x3ULL) != 0x3ULL ||
-        (requested & ~vcpu->HostXcr0) != 0) {
-        // #GP is an error-code exception; XSETBV reports #GP(0). Mark the
-        // VM-entry injection accordingly so the guest exception frame has the
-        // architectural fifth word and does not corrupt the guest stack.
-        InjectGuestException(c, 13, true, 0);
-        return false;
-    }
-
-    // Reject bits the processor does not enumerate in CPUID.(EAX=0Dh,ECX=0).
-    // Validate the architectural request first. This diagnostic build still uses
-    // one immutable XCR0 layout and will fail-stop below if Windows requests
-    // a different otherwise-valid selector.
-    int regs[4] = {};
-    __cpuidex(regs, 0xD, 0);
-    const u64 supported = static_cast<u32>(regs[0]) |
-                          (static_cast<u64>(static_cast<u32>(regs[3])) << 32);
-    const u64 requestedMpx = requested & XCR0_MPX;
-    const u64 requestedAvx512 = requested & XCR0_AVX512;
-    const u64 requestedAmx = requested & XCR0_AMX;
-    if ((requested & ~supported) != 0 ||
-        (requestedMpx != 0 && requestedMpx != XCR0_MPX) ||
-        (requestedAvx512 != 0 &&
-         (requestedAvx512 != XCR0_AVX512 ||
-          (requested & XCR0_AVX) == 0)) ||
-        (requestedAmx != 0 && requestedAmx != XCR0_AMX) ||
-        ((requested & XCR0_PKRU) != 0 &&
-         (c->GuestCr4 & CR4_PKE) == 0) ||
-        ((requested & XCR0_PKRU) == 0 &&
-         (c->GuestCr4 & CR4_PKE) != 0)) {
-        InjectGuestException(c, 13, true, 0);
-        return false;
-    }
-
-    u32 areaSize = 0;
-    if (g_XsavesEnabled) {
-        u64 xssCapabilities = 0;
-        if (!ComputeXsaveAreaSize(requested, g_XsavesMask,
-                                  &xssCapabilities, &areaSize)) {
-            InjectGuestException(c, 13, true, 0);
-            return false;
-        }
-    } else if (!ComputeStandardXsaveAreaSize(requested, &areaSize)) {
-        InjectGuestException(c, 13, true, 0);
-        return false;
-    }
-    if (areaSize > VMEXIT_XSAVE_MAX) {
-        InjectGuestException(c, 13, true, 0);
-        return false;
-    }
-
-    // A dynamic XCR0 change would alter the guest state contract. Record the
-    // request but do not silently widen the fixed VM-exit preservation image.
-    // A future version can virtualize a second per-vCPU image; this diagnostic
-    // build fails closed before resuming with an ambiguous layout.
-    if (requested != vcpu->HostXcr0) {
-        WriteHvTrace(vcpu, CurrentProcessorIndex(), HvTraceEventXsetbv,
-                     c->GuestXcr0, requested, vcpu->HostXcr0, 1);
-        c->AbortVm = 0;
         c->HaltVm = 1;
         return false;
     }
@@ -1312,6 +1256,7 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
                     response = {static_cast<u32>(regs[0]), static_cast<u32>(regs[1]),
                                 static_cast<u32>(regs[2]), static_cast<u32>(regs[3])};
                 }
+                knhv::ProjectGuestXstateEnablement(leaf, subleaf, Ctx->GuestCr4, response);
                 if (g_XstateMode != XstateSaveFxsave) {
                     const auto status = knhv::ProjectGuestXstateCpuid(
                         vcpu->XstateCapabilities, leaf, subleaf,

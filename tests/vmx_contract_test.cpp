@@ -109,6 +109,8 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeRestoreContract(state);
     RunNativeXstateLayoutContract(state);
     RunNativeXstateCpuidContract(state);
+    RunNativeXstateTransitionContract(state);
+    RunNativeXstateTransferContract(state);
     RunLaunchRejectionContract(options.root, state);
     RunNestedEntryContract(state);
     if (options.hardware) RunHardwareContract(state);

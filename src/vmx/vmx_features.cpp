@@ -208,19 +208,6 @@ bool ComputeXsaveAreaSize(u64 xcr0Mask, u64 xssMask,
     return true;
 }
 
-bool ComputeStandardXsaveAreaSize(u64 xcr0Mask, u32* areaSize) {
-    if (!areaSize) return false;
-    *areaSize = 0;
-    knhv::XstateCapabilities caps{};
-    knhv::XstateLayout layout{};
-    if (knhv::CaptureXstateCapabilities(ReadNativeXstateCpuid, nullptr, caps) !=
-            knhv::XstateStatus::Success ||
-        knhv::ComputeXstateLayout(caps, xcr0Mask, 0, layout) !=
-            knhv::XstateStatus::Success) return false;
-    *areaSize = layout.standard_bytes;
-    return true;
-}
-
 bool VmxControlAllows(u32 msr, u32 mask) {
     ULARGE_INTEGER value{};
     __try {

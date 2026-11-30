@@ -265,6 +265,7 @@ set(SOURCES
         src/asm/native_nmi_kick.inc
         src/asm/native_nmi_ack.inc
         src/asm/native_cet_handoff.inc
+        src/asm/native_xstate_transfer.inc
         src/asm/native_l2_asm.inc
         src/asm/vmx_asm.inc
         src/include/common.h
@@ -316,6 +317,10 @@ set_property(SOURCE src/asm/vmx_entry.asm tests/native_teardown_asm.asm
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_cet_handoff.inc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_handoff.inc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_teardown.inc")
+set_property(SOURCE src/asm/vmx_entry.asm tests/native_xstate_transfer_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/vmx_asm.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_xstate_transfer.inc")
 set_property(SOURCE src/asm/vmx_entry.asm tests/native_nmi_guard_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/vmx_asm.inc"
@@ -507,6 +512,9 @@ if(KNHV_BUILD_TESTS)
             tests/native_restore_test.cpp
             tests/native_xstate_layout_test.cpp
             tests/native_xstate_cpuid_test.cpp
+            tests/native_xstate_transition_test.cpp
+            tests/native_xstate_transfer_test.cpp
+            tests/native_xstate_transfer_asm.asm
             tests/launch_rejection_test.cpp
             tests/nested_admission_test.cpp
             tests/provider_v2_test.cpp

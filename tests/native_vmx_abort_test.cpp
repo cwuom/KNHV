@@ -311,7 +311,7 @@ void RunNativeVmxAbortContract(const fs::path& root, TestState& state) {
     const auto assembly = ReadText(root / "src/asm/vmx_entry.asm", state);
     Check(state, "production terminal routing runs on host state before any guest XSTATE or KGS restoration",
         ContainsInOrder(assembly, {"call VmExitHandler", "call PrepareNativeVmxAbortPark", "NATIVE_DISPATCH_ABORT_PARK",
-            "vmxGuestStateCommit:", "xrstors64"}));
+            "vmxGuestStateCommit:", "NATIVE_RESTORE_XSTATE rsp"}));
     const auto park_start = assembly.find("vmxNestedAbortPark:");
     const auto park_end = assembly.find("vmxAbort:", park_start);
     const auto park = park_start != std::string::npos && park_end > park_start ? assembly.substr(park_start, park_end - park_start) : std::string{};

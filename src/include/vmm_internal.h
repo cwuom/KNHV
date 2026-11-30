@@ -651,7 +651,6 @@ bool ReadNativeXstateCpuid(void*, knhv::u32 leaf, knhv::u32 subleaf,
                           knhv::CpuidResult& result);
 bool ComputeXsaveAreaSize(u64 xcr0_mask, u64 xss_mask,
                           u64* enumerated_xss, u32* area_size);
-bool ComputeStandardXsaveAreaSize(u64 xcr0_mask, u32* area_size);
 bool VmxControlAllows(u32 msr, u32 mask);
 bool EnsureFeatureControlForVmx();
 bool IsIntelPtMsr(u32 msr);
