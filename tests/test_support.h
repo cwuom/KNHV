@@ -10,6 +10,8 @@
 #include <string>
 #include <string_view>
 
+namespace knhv { struct NativeVmxMsrBank; }
+
 namespace knhv_tests {
 
 namespace fs = std::filesystem;
@@ -52,6 +54,65 @@ void RunSyntheticGuestBackingContract(TestState& state);
 void RunVmxArchSemanticsContract(TestState& state);
 void RunNativeSelectorSnapshotContract(TestState& state);
 void RunNativeVmcsSwitchContract(TestState& state);
+void RunNativeVmcsStateContract(TestState& state);
+void RunNativeVmcs02Contract(TestState& state);
+void RunNativeVmexitContract(const fs::path& root, TestState& state);
+void RunNativeReflectionContract(TestState& state);
+void RunNativeReflectionCommitContract(const fs::path& root, TestState& state);
+void RunNativeHost12Contract(TestState& state);
+void RunNativeHostCapabilitiesContract(TestState& state);
+void RunNativeEntryValidationContract(TestState& state);
+void RunNativeEntryEventContract(const fs::path& root, TestState& state);
+void RunNativeVmxMsrsContract(const fs::path& root, TestState& state);
+knhv::NativeVmxMsrBank BuildTestNativeVmxMsrBank(bool true_controls = true, bool optional = true);
+void RunNativeMsrFaultContract(TestState& state);
+void RunNativeMsrListsContract(TestState& state);
+void RunNativeMsrPreflightContract(const fs::path& root, TestState& state);
+void RunNativeMsrTransferContract(TestState& state);
+void RunNativeMsrLiveContract(const fs::path& root, TestState& state);
+void RunNativeMsrStoreMemoryContract(const fs::path& root, TestState& state);
+void RunNativeMsrHostRuntimeContract(const fs::path& root, TestState& state);
+void RunNativeTscAuxContract(const fs::path& root, TestState& state);
+void RunNativeDebugctlCapabilityContract(const fs::path& root, TestState& state);
+void RunNativeMsrEntryShadowContract(const fs::path& root, TestState& state);
+void RunNativeMsrEntryBindingContract(const fs::path& root, TestState& state);
+void RunNativeMsrEntryFailureContract(const fs::path& root, TestState& state);
+void RunNativeMsrExitBindingContract(const fs::path& root, TestState& state);
+void RunNativeVmxAbortContract(const fs::path& root, TestState& state);
+void RunNativeRootMsrContract(const fs::path& root, TestState& state);
+void RunNativeRootNmiContract(const fs::path& root, TestState& state);
+void RunNativeNmiGuardContract(const fs::path& root, TestState& state);
+void RunNativePrivateStopContract(const fs::path& root, TestState& state);
+void RunNativeNmiDeliveryContract(TestState& state);
+void RunNativeNmiWindowContract(TestState& state);
+void RunNativeNmiKickContract(TestState& state);
+void RunNativeNmiKickAsmContract(TestState& state);
+void RunNativeNmiStepContract(TestState& state);
+void RunNativeNmiInjectionContract(TestState& state);
+void RunNativeNmiTransferContract(TestState& state);
+void RunNativeNmiInjectionAsmContract(TestState& state);
+void RunNativeRetirementContract(const fs::path& root, TestState& state);
+void RunNativeVmxCompletionContract(const fs::path& root, TestState& state);
+void RunNativeVmxeContract(TestState& state);
+void RunNativeL2GuestContract(TestState& state);
+void RunNativeL2ContinueContract(TestState& state);
+void RunNativeL2ContinueCommitContract(const fs::path& root, TestState& state);
+void RunNativeL2TransitionContract(TestState& state);
+void RunNativeL2ExecutionContract(TestState& state);
+void RunNativeL2RootContract(TestState& state);
+void RunNativeVmEntryContract(TestState& state);
+void RunNativeEntryStartContract(const fs::path& root, TestState& state);
+void RunNativeHostPagingContract(TestState& state);
+void RunNativeHostStateContract(const fs::path& root, TestState& state);
+void RunNativeMemoryContract(const fs::path& root, TestState& state);
+void RunNativeGuestMemoryContract(TestState& state);
+void RunNativeOperandDispatchContract(TestState& state);
+void RunNativeInvalidationContract(const fs::path& root, TestState& state);
+void RunNativeTeardownContract(const fs::path& root, TestState& state);
+void RunNativeHandoffContract(const fs::path& root, TestState& state);
+void RunNativeHandoffMappingContract(const fs::path& root, TestState& state);
+void RunNativeCallLayoutContract(const fs::path& root, TestState& state);
+void RunNativeNestedReleaseContract(const fs::path& root, TestState& state);
 void RunNativeRestoreContract(TestState& state);
 void RunLaunchRejectionContract(const fs::path& root, TestState& state);
 void RunProviderV2Contract(TestState& state);
@@ -83,6 +144,7 @@ void RunVpidModelContract(TestState& state);
 void RunWhpModelContract(TestState& state);
 void RunInterruptModelContract(TestState& state);
 void RunNestedExecutionContract(TestState& state);
+void RunNestedEntryContract(TestState& state);
 void RunSyntheticReflectionContract(TestState& state);
 void RunNestedExitPacketContract(TestState& state);
 void RunArtifactContract(const fs::path& root, const fs::path& driver,

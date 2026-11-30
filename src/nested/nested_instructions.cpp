@@ -20,6 +20,7 @@ constexpr u32 kErrorVmlaunchNonclear = 4U;
 constexpr u32 kErrorVmresumeNonlaunched = 5U;
 constexpr u32 kErrorVmEntryInvalidControl = 7U;
 constexpr u32 kErrorVmEntryInvalidHost = 8U;
+constexpr u32 kErrorVmEntryMovSs = 26U;
 constexpr u32 kErrorInvalidOperand = 1U;
 constexpr u32 kErrorInvalidationOperand = 28U;
 
@@ -209,8 +210,28 @@ NestedResult UndefinedInstruction(const VmxInstruction& instruction) {
         InstructionLength(instruction), 0, 0);
 }
 
+NestedResult NativeOperandFailure(u32 length) {
+    // the native caller owns the typed fault and must leave VMX status state untouched
+    return nested_internal::MakeResult(HvStatus::Busy, NestedAction::ResumeL1, 0, length, 0, 0);
+}
+
+NestedResult CompleteInvalidation(NestedVcpu* vcpu, NativeInvalidationRequest request, u32 length,
+    nested_internal::NativeOperandContext* operands) {
+    if (operands != nullptr) {
+        const auto result = operands->invalidate == nullptr ? NativeInvalidationDisposition::BackendFailure :
+            operands->invalidate(operands->context, request);
+        if (result == NativeInvalidationDisposition::InvalidOperand)
+            return nested_internal::MakeVmfailByCurrentVmcs(vcpu, kErrorInvalidationOperand, length);
+        if (result != NativeInvalidationDisposition::Completed) {
+            operands->failed = true;
+            return nested_internal::MakeResult(HvStatus::RecoveryRequired, NestedAction::QuarantineSession, 0, length, 0, 0);
+        }
+    }
+    return nested_internal::MakeSuccess(NestedAction::ResumeL1, length);
+}
+
 bool ReadDescriptor(const NestedVcpu& vcpu, const VmxInstruction& instruction,
-                    void* descriptor, u32 length) {
+                    void* descriptor, u32 length, nested_internal::NativeOperandContext* operands) {
     if ((instruction.flags & kDescriptorIsInline) != 0) {
         if (length != sizeof(InveptDescriptor) &&
             length != sizeof(InvvpidDescriptor)) {
@@ -224,15 +245,11 @@ bool ReadDescriptor(const NestedVcpu& vcpu, const VmxInstruction& instruction,
         }
         return true;
     }
-    return nested_internal::IsLinearRangeCanonical(
-               &vcpu, instruction.linear_operand, length) &&
-           nested_internal::ReadLinear(
-               vcpu.memory, instruction.linear_operand, descriptor, length,
-               static_cast<u32>(NestedMemoryAccess::Read));
+    return nested_internal::ReadOperandLinear(vcpu, instruction.linear_operand, descriptor, length, operands);
 }
 
 NestedResult EmulateVmxon(NestedVcpu* vcpu,
-                          const VmxInstruction& instruction) {
+                          const VmxInstruction& instruction, nested_internal::NativeOperandContext* operands) {
     const u32 length = InstructionLength(instruction);
     if (vcpu->vmxe_enabled == 0) return UndefinedInstruction(instruction);
     if (vcpu->vmxon_active != 0) {
@@ -246,8 +263,9 @@ NestedResult EmulateVmxon(NestedVcpu* vcpu,
             0, 0);
     }
     u64 region_gpa = 0;
-    if (!nested_internal::ValidateVmxRegion(vcpu, instruction.linear_operand,
-                                            &region_gpa)) {
+    const auto region_status = nested_internal::CheckVmxRegion(vcpu, instruction.linear_operand, &region_gpa, true, operands);
+    if (region_status == nested_internal::VmxRegionStatus::OperandFault) return NativeOperandFailure(length);
+    if (region_status != nested_internal::VmxRegionStatus::Valid) {
         return nested_internal::MakeVmfail(
             vcpu, HvStatus::VmfailInvalid, kErrorInvalidOperand, length);
     }
@@ -304,7 +322,7 @@ NestedVmcs12* AllocateVmcs(NestedVcpu* vcpu, u64 region_gpa) {
 }
 
 NestedResult EmulateVmclear(NestedVcpu* vcpu,
-                            const VmxInstruction& instruction) {
+                            const VmxInstruction& instruction, nested_internal::NativeOperandContext* operands) {
     const u32 length = InstructionLength(instruction);
     if (vcpu->l2_running != 0) {
         return nested_internal::MakeResult(HvStatus::Busy,
@@ -313,7 +331,8 @@ NestedResult EmulateVmclear(NestedVcpu* vcpu,
     }
     u64 region_gpa = 0;
     const auto region_status = nested_internal::CheckVmxRegion(
-        vcpu, instruction.linear_operand, &region_gpa, false);
+        vcpu, instruction.linear_operand, &region_gpa, false, operands);
+    if (region_status == nested_internal::VmxRegionStatus::OperandFault) return NativeOperandFailure(length);
     if (region_status != nested_internal::VmxRegionStatus::Valid) {
         return nested_internal::MakeVmfailByCurrentVmcs(
             vcpu, region_status == nested_internal::VmxRegionStatus::VmxonPointer
@@ -332,7 +351,7 @@ NestedResult EmulateVmclear(NestedVcpu* vcpu,
 }
 
 NestedResult EmulateVmptrld(NestedVcpu* vcpu,
-                            const VmxInstruction& instruction) {
+                            const VmxInstruction& instruction, nested_internal::NativeOperandContext* operands) {
     const u32 length = InstructionLength(instruction);
     if (vcpu->l2_running != 0) {
         return nested_internal::MakeResult(HvStatus::Busy,
@@ -341,7 +360,8 @@ NestedResult EmulateVmptrld(NestedVcpu* vcpu,
     }
     u64 region_gpa = 0;
     const auto region_status = nested_internal::CheckVmxRegion(
-        vcpu, instruction.linear_operand, &region_gpa, true);
+        vcpu, instruction.linear_operand, &region_gpa, true, operands);
+    if (region_status == nested_internal::VmxRegionStatus::OperandFault) return NativeOperandFailure(length);
     if (region_status == nested_internal::VmxRegionStatus::VmxonPointer) {
         return nested_internal::MakeVmfailByCurrentVmcs(
             vcpu, kErrorVmptrldVmxonPointer, length);
@@ -363,17 +383,15 @@ NestedResult EmulateVmptrld(NestedVcpu* vcpu,
 }
 
 NestedResult EmulateVmptrst(NestedVcpu* vcpu,
-                            const VmxInstruction& instruction) {
+                            const VmxInstruction& instruction, nested_internal::NativeOperandContext* operands) {
     const u32 length = InstructionLength(instruction);
     const u64 current = vcpu->current_vmcs_gpa;
     if ((instruction.flags & kInstructionOperandIsRegister) != 0) {
         return nested_internal::MakeSuccess(NestedAction::ResumeL1, length,
                                             current);
     }
-    if (!nested_internal::IsLinearRangeCanonical(
-            vcpu, instruction.destination, sizeof(current)) ||
-        !nested_internal::WriteLinearU64(vcpu->memory, instruction.destination,
-                                        current)) {
+    if (!nested_internal::WriteOperandU64(*vcpu, instruction.destination, current, operands)) {
+        if (operands != nullptr && operands->failed) return NativeOperandFailure(length);
         return nested_internal::MakeVmfail(
             vcpu, HvStatus::VmfailInvalid, kErrorInvalidOperand, length);
     }
@@ -381,7 +399,7 @@ NestedResult EmulateVmptrst(NestedVcpu* vcpu,
 }
 
 NestedResult EmulateVmread(NestedVcpu* vcpu,
-                           const VmxInstruction& instruction) {
+                           const VmxInstruction& instruction, nested_internal::NativeOperandContext* operands) {
     const u32 length = InstructionLength(instruction);
     if (nested_internal::CurrentVmcs(vcpu) == nullptr) {
         return nested_internal::MakeVmfail(
@@ -396,10 +414,8 @@ NestedResult EmulateVmread(NestedVcpu* vcpu,
         return nested_internal::MakeSuccess(NestedAction::ResumeL1, length,
                                             value);
     }
-    if (!nested_internal::IsLinearRangeCanonical(
-            vcpu, instruction.destination, sizeof(value)) ||
-        !nested_internal::WriteLinearU64(vcpu->memory, instruction.destination,
-                                        value)) {
+    if (!nested_internal::WriteOperandU64(*vcpu, instruction.destination, value, operands)) {
+        if (operands != nullptr && operands->failed) return NativeOperandFailure(length);
         return nested_internal::MakeVmfail(
             vcpu, HvStatus::VmfailInvalid, kErrorInvalidOperand, length);
     }
@@ -407,7 +423,7 @@ NestedResult EmulateVmread(NestedVcpu* vcpu,
 }
 
 NestedResult EmulateVmwrite(NestedVcpu* vcpu,
-                            const VmxInstruction& instruction) {
+                            const VmxInstruction& instruction, nested_internal::NativeOperandContext* operands) {
     const u32 length = InstructionLength(instruction);
     if (vcpu->l2_running != 0) {
         return nested_internal::MakeResult(HvStatus::Busy,
@@ -417,6 +433,12 @@ NestedResult EmulateVmwrite(NestedVcpu* vcpu,
     if (nested_internal::CurrentVmcs(vcpu) == nullptr) {
         return nested_internal::MakeVmfail(
             vcpu, HvStatus::VmfailInvalid, kErrorVmwriteNoCurrent, length);
+    }
+    u64 value = instruction.source;
+    const bool memory_source = (instruction.flags & kInstructionSourceIsMemory) != 0;
+    if (operands != nullptr && memory_source &&
+        !nested_internal::ReadOperandLinear(*vcpu, instruction.linear_operand, &value, sizeof(value), operands)) {
+        return NativeOperandFailure(length);
     }
     const nested_internal::FieldRule* rule =
         nested_internal::FindFieldRule(instruction.encoding);
@@ -428,13 +450,8 @@ NestedResult EmulateVmwrite(NestedVcpu* vcpu,
         return nested_internal::MakeVmfailByCurrentVmcs(
             vcpu, kErrorVmwriteReadOnlyVmcsComponent, length);
     }
-    u64 value = instruction.source;
-    if ((instruction.flags & kInstructionSourceIsMemory) != 0 &&
-        (!nested_internal::IsLinearRangeCanonical(
-             vcpu, instruction.linear_operand, sizeof(value)) ||
-         !nested_internal::ReadLinear(
-             vcpu->memory, instruction.linear_operand, &value, sizeof(value),
-             static_cast<u32>(NestedMemoryAccess::Read)))) {
+    if (operands == nullptr && memory_source &&
+        !nested_internal::ReadOperandLinear(*vcpu, instruction.linear_operand, &value, sizeof(value), nullptr)) {
         return nested_internal::MakeVmfail(
             vcpu, HvStatus::VmfailInvalid, kErrorInvalidOperand, length);
     }
@@ -457,9 +474,28 @@ bool RequiresMsrTransfer(const NestedVcpu* vcpu) {
     return false;
 }
 
+NestedResult CheckNativeEntry(NestedVcpu* vcpu, const NestedVmcs12& vmcs,
+                              u32 length, nested_internal::NativeOperandContext& operands) {
+    using Decision = nested_internal::NativeEntryDecision;
+    switch (operands.validate_entry(operands.context, *vcpu, vmcs)) {
+        case Decision::Ready:
+            return nested_internal::MakeSuccess(NestedAction::EnterL2, length);
+        case Decision::InvalidControl:
+            return nested_internal::MakeVmfail(vcpu, HvStatus::VmfailValid, kErrorVmEntryInvalidControl, length);
+        case Decision::InvalidHost:
+            return nested_internal::MakeVmfail(vcpu, HvStatus::VmfailValid, kErrorVmEntryInvalidHost, length);
+        case Decision::Unsupported:
+            return nested_internal::MakeResult(HvStatus::NestedUnavailable, NestedAction::VirtualUnsupported,
+                                               0, length, kRflagsCarry, 0);
+        default:
+            return nested_internal::MakeResult(HvStatus::RecoveryRequired, NestedAction::QuarantineSession,
+                                               0, length, 0, 0);
+    }
+}
+
 NestedResult EmulateVmEntry(NestedVcpu* vcpu,
                             const VmxInstruction& instruction,
-                            bool launch) {
+                            bool launch, bool commit, nested_internal::NativeOperandContext* operands) {
     const u32 length = InstructionLength(instruction);
     NestedVmcs12* vmcs = nested_internal::CurrentVmcs(vcpu);
     if (vmcs == nullptr) {
@@ -467,6 +503,15 @@ NestedResult EmulateVmEntry(NestedVcpu* vcpu,
             vcpu, HvStatus::VmfailInvalid,
             launch ? kErrorVmlaunchNonclear : kErrorVmresumeNonlaunched,
             length);
+    }
+    if (operands != nullptr && operands->validate_entry != nullptr) {
+        u64 blocking = 0;
+        if (operands->read_entry_interruptibility == nullptr ||
+            !operands->read_entry_interruptibility(operands->context, blocking) || blocking > 0xFFFFFFFFULL)
+            return nested_internal::MakeResult(HvStatus::RecoveryRequired, NestedAction::QuarantineSession,
+                                               0, length, 0, 0);
+        if ((blocking & 2U) != 0)
+            return nested_internal::MakeVmfail(vcpu, HvStatus::VmfailValid, kErrorVmEntryMovSs, length);
     }
     if (launch && vmcs->state != Vmcs12State::Clear) {
         return nested_internal::MakeVmfail(
@@ -482,6 +527,8 @@ NestedResult EmulateVmEntry(NestedVcpu* vcpu,
             HvStatus::NestedUnavailable, NestedAction::VirtualUnsupported,
             0U, length, kRflagsCarry, 0);
     }
+    if (!commit && operands != nullptr && operands->validate_entry != nullptr)
+        return CheckNativeEntry(vcpu, *vmcs, length, *operands);
     if (RequiresMsrTransfer(vcpu)) {
         // list transfers need a separate virtual MSR bank before entry is safe
         return nested_internal::MakeResult(
@@ -507,13 +554,15 @@ NestedResult EmulateVmEntry(NestedVcpu* vcpu,
         return nested_internal::MakeSuccess(NestedAction::ReflectVmexit, 0,
                                             host_rip);
     }
-    vmcs->state = Vmcs12State::Launched;
-    vcpu->l2_running = 1;
+    if (commit) {
+        vmcs->state = Vmcs12State::Launched;
+        vcpu->l2_running = 1;
+    }
     return nested_internal::MakeSuccess(NestedAction::EnterL2, length);
 }
 
 NestedResult EmulateInvept(NestedVcpu* vcpu,
-                           const VmxInstruction& instruction) {
+                           const VmxInstruction& instruction, nested_internal::NativeOperandContext* operands) {
     const u32 length = InstructionLength(instruction);
     if (!nested_internal::IsAdmissionFeatureGranted(
             vcpu, kVmxFeatureEpt | kVmxFeatureInvept,
@@ -524,22 +573,28 @@ NestedResult EmulateInvept(NestedVcpu* vcpu,
     }
     InveptDescriptor descriptor = {};
     const u64 type_capability = InveptTypeCapability(instruction.descriptor_type);
-    if (!ReadDescriptor(*vcpu, instruction, &descriptor, sizeof(descriptor)) ||
+    const bool supported_type = type_capability != 0 && nested_internal::IsAdmissionFeatureGranted(
+        vcpu, kVmxFeatureEpt | kVmxFeatureInvept, kVmxEptVpidCapInvept | type_capability);
+    if (operands != nullptr && !supported_type) {
+        return nested_internal::MakeVmfailByCurrentVmcs(vcpu, kErrorInvalidationOperand, length);
+    }
+    if (!ReadDescriptor(*vcpu, instruction, &descriptor, sizeof(descriptor), operands) ||
         descriptor.reserved != 0 ||
         type_capability == 0 ||
         !nested_internal::IsAdmissionFeatureGranted(
             vcpu, kVmxFeatureEpt | kVmxFeatureInvept,
             kVmxEptVpidCapInvept | type_capability) ||
         (instruction.descriptor_type == kNestedInveptSingleContext &&
-         !IsEptPointerValid(*vcpu, descriptor.ept_pointer))) {
+         !IsEptPointerValid(*vcpu, operands != nullptr ? descriptor.ept_pointer & ~0x80ULL : descriptor.ept_pointer))) {
+        if (operands != nullptr && operands->failed) return NativeOperandFailure(length);
         return nested_internal::MakeVmfailByCurrentVmcs(
             vcpu, kErrorInvalidationOperand, length);
     }
-    return nested_internal::MakeSuccess(NestedAction::ResumeL1, length);
+    return CompleteInvalidation(vcpu, {VmxOpcode::Invept, instruction.descriptor_type, descriptor.ept_pointer, descriptor.reserved}, length, operands);
 }
 
 NestedResult EmulateInvvpid(NestedVcpu* vcpu,
-                            const VmxInstruction& instruction) {
+                            const VmxInstruction& instruction, nested_internal::NativeOperandContext* operands) {
     const u32 length = InstructionLength(instruction);
     if (!nested_internal::IsAdmissionFeatureGranted(
             vcpu, kVmxFeatureVpid | kVmxFeatureInvvpid,
@@ -551,18 +606,24 @@ NestedResult EmulateInvvpid(NestedVcpu* vcpu,
     InvvpidDescriptor descriptor = {};
     const u64 type_capability =
         InvvpidTypeCapability(instruction.descriptor_type);
+    const bool supported_type = type_capability != 0 && nested_internal::IsAdmissionFeatureGranted(
+        vcpu, kVmxFeatureVpid | kVmxFeatureInvvpid, kVmxEptVpidCapInvvpid | type_capability);
+    if (operands != nullptr && !supported_type) {
+        return nested_internal::MakeVmfailByCurrentVmcs(vcpu, kErrorInvalidationOperand, length);
+    }
     if (!ReadDescriptor(*vcpu, instruction, &descriptor,
-                        sizeof(descriptor)) ||
+                        sizeof(descriptor), operands) ||
         type_capability == 0 ||
         !nested_internal::IsAdmissionFeatureGranted(
             vcpu, kVmxFeatureVpid | kVmxFeatureInvvpid,
             kVmxEptVpidCapInvvpid | type_capability) ||
         !IsInvvpidDescriptorValid(*vcpu, descriptor,
                                   instruction.descriptor_type)) {
+        if (operands != nullptr && operands->failed) return NativeOperandFailure(length);
         return nested_internal::MakeVmfailByCurrentVmcs(
             vcpu, kErrorInvalidationOperand, length);
     }
-    return nested_internal::MakeSuccess(NestedAction::ResumeL1, length);
+    return CompleteInvalidation(vcpu, {VmxOpcode::Invvpid, instruction.descriptor_type, descriptor.vpid, descriptor.linear_address}, length, operands);
 }
 
 NestedResult EmulateVmfunc(NestedVcpu* vcpu,
@@ -625,8 +686,8 @@ bool IsVmxInstructionShapeValid(const VmxInstruction* instruction) {
            IsVmxInstructionShapeValidInternal(*instruction);
 }
 
-NestedResult DispatchNestedInstruction(NestedVcpu* vcpu,
-                                       const VmxInstruction* instruction) {
+static NestedResult DispatchNestedInstructionImpl(NestedVcpu* vcpu,
+    const VmxInstruction* instruction, bool commit_entry, nested_internal::NativeOperandContext* operands) {
     if (vcpu == nullptr || instruction == nullptr ||
         !InstructionIsValid(*instruction)) {
         if (instruction == nullptr) {
@@ -637,6 +698,10 @@ NestedResult DispatchNestedInstruction(NestedVcpu* vcpu,
         return InvalidInstruction(*instruction);
     }
     const u32 length = InstructionLength(*instruction);
+    if ((vcpu->reserved & kNestedNativeEntryPending) != 0) {
+        return nested_internal::MakeResult(HvStatus::Busy, NestedAction::QuarantineSession,
+                                             0, length, 0, 0);
+    }
     // an unbound or blocked profile must not reach VMX emulation
     if (!IsNestedAdmissionActive(vcpu)) {
         return nested_internal::MakeResult(
@@ -644,7 +709,7 @@ NestedResult DispatchNestedInstruction(NestedVcpu* vcpu,
             0U, length, 0, 0);
     }
     if (instruction->opcode == VmxOpcode::Vmxon) {
-        return EmulateVmxon(vcpu, *instruction);
+        return EmulateVmxon(vcpu, *instruction, operands);
     }
     if (instruction->opcode == VmxOpcode::Vmxoff) {
         if (vcpu->vmxon_active == 0) {
@@ -658,23 +723,23 @@ NestedResult DispatchNestedInstruction(NestedVcpu* vcpu,
 
     switch (instruction->opcode) {
         case VmxOpcode::Vmclear:
-            return EmulateVmclear(vcpu, *instruction);
+            return EmulateVmclear(vcpu, *instruction, operands);
         case VmxOpcode::Vmptrld:
-            return EmulateVmptrld(vcpu, *instruction);
+            return EmulateVmptrld(vcpu, *instruction, operands);
         case VmxOpcode::Vmptrst:
-            return EmulateVmptrst(vcpu, *instruction);
+            return EmulateVmptrst(vcpu, *instruction, operands);
         case VmxOpcode::Vmread:
-            return EmulateVmread(vcpu, *instruction);
+            return EmulateVmread(vcpu, *instruction, operands);
         case VmxOpcode::Vmwrite:
-            return EmulateVmwrite(vcpu, *instruction);
+            return EmulateVmwrite(vcpu, *instruction, operands);
         case VmxOpcode::Vmlaunch:
-            return EmulateVmEntry(vcpu, *instruction, true);
+            return EmulateVmEntry(vcpu, *instruction, true, commit_entry, operands);
         case VmxOpcode::Vmresume:
-            return EmulateVmEntry(vcpu, *instruction, false);
+            return EmulateVmEntry(vcpu, *instruction, false, commit_entry, operands);
         case VmxOpcode::Invept:
-            return EmulateInvept(vcpu, *instruction);
+            return EmulateInvept(vcpu, *instruction, operands);
         case VmxOpcode::Invvpid:
-            return EmulateInvvpid(vcpu, *instruction);
+            return EmulateInvvpid(vcpu, *instruction, operands);
         case VmxOpcode::Vmfunc:
             return EmulateVmfunc(vcpu, *instruction);
         case VmxOpcode::Vmcall:
@@ -683,6 +748,17 @@ NestedResult DispatchNestedInstruction(NestedVcpu* vcpu,
         default:
             return UndefinedInstruction(*instruction);
     }
+}
+
+NestedResult DispatchNestedInstruction(NestedVcpu* vcpu,
+                                       const VmxInstruction* instruction) {
+    // synthetic callers explicitly model an accepted entry without a physical backend
+    return DispatchNestedInstructionImpl(vcpu, instruction, true, nullptr);
+}
+
+NestedResult nested_internal::DispatchNestedInstructionWithoutEntryCommit(
+    NestedVcpu* vcpu, const VmxInstruction* instruction, NativeOperandContext* operands) {
+    return DispatchNestedInstructionImpl(vcpu, instruction, false, operands);
 }
 
 NestedResult ReflectNestedExit(NestedVcpu* vcpu,

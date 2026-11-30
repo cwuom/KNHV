@@ -185,6 +185,11 @@ void CheckPreparedVmcsPage(TestState& state) {
 void CheckPositiveSamples(TestState& state) {
     CaptureFixture fixture;
     const auto native = fixture.Collect();
+    VmxProbeControlPlan hardware_controls{};
+    Check(state, "physical probe entry isolates guest debug state and saves it on exit",
+          BuildVmxProbeControlPlan(native.sample, kCpu.generation, kCpu.logical_index, hardware_controls) &&
+              (hardware_controls.controls.entry_controls & (1U << 2)) != 0 &&
+              (hardware_controls.controls.exit_controls & (1U << 2)) != 0);
     Check(state, "capability capture ties control, address and timer observations to one CPU",
           Gaps(native) == 0 && native.sample.processor_group == kCpu.processor_group &&
           native.sample.processor_number == kCpu.processor_number &&

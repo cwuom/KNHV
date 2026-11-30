@@ -1,5 +1,5 @@
 #include "vmm_internal.h"
-#include "knhv_native_vmcs_switch.h"
+#include "knhv_native_vmcs_state.h"
 
 namespace {
 
@@ -7,8 +7,8 @@ struct PhysicalVmcsAccess {
     bool ReadCurrent(u64& frame) { return VmxOk(HvVmPtrSt(&frame)); }
     bool Clear(u64 frame) { return VmxOk(HvVmClear(&frame)); }
     bool Load(u64 frame) { return VmxOk(HvVmPtrLd(&frame)); }
-    bool WriteLink(u64 link) { return VmxOk(HvVmWrite(GUEST_VMCS_LINK_PTR, link)); }
-    bool ReadLink(u64& link) { return VmxOk(HvVmReadChecked(GUEST_VMCS_LINK_PTR, &link)); }
+    bool WriteField(u32 field, u64 value) { return VmxOk(HvVmWrite(field, value)); }
+    bool ReadField(u32 field, u64& value) { return VmxOk(HvVmReadChecked(field, &value)); }
 };
 
 bool HasLocalVmcs02Page(const VcpuContext& vcpu, u32 cpu) {
@@ -28,6 +28,9 @@ bool HasLocalVmcs02Page(const VcpuContext& vcpu, u32 cpu) {
 }  // namespace
 
 void CheckNativeVmcs02OnOwnerCpu(VcpuContext& vcpu, u32 cpu) {
+    InterlockedExchange(&vcpu.NativeVmcs02Verified, 0);
+    vcpu.NativeVmcs02FailureField = ~u32{0};
+    vcpu.NativeVmcs02FieldsVerified = 0;
     if (!HasLocalVmcs02Page(vcpu, cpu)) {
         vcpu.NativeVmcs02Failure = static_cast<u32>(STATUS_NOT_SUPPORTED);
         return;
@@ -36,10 +39,14 @@ void CheckNativeVmcs02OnOwnerCpu(VcpuContext& vcpu, u32 cpu) {
     *static_cast<volatile u32*>(vcpu.NativeVmcs02Virt) = vcpu.RevisionId;
     PhysicalVmcsAccess hardware;
     __try {
-        const auto result = knhv::RunNativeVmcsSwitch(hardware, vcpu.VmcsPhys, vcpu.NativeVmcs02Phys);
-        vcpu.NativeVmcs02Failure = static_cast<u32>(result.failure);
-        vcpu.NativeVmcs02RecoveryFailure = static_cast<u32>(result.recovery_failure);
-        if (!result.original_current || !result.probe_released) {
+        const auto result = knhv::RunNativeVmcsStateCheck(hardware, vcpu.VmcsPhys, vcpu.NativeVmcs02Phys);
+        const auto& ownership = result.switch_result;
+        vcpu.NativeVmcs02Failure = static_cast<u32>(ownership.failure);
+        vcpu.NativeVmcs02RecoveryFailure = static_cast<u32>(ownership.recovery_failure);
+        vcpu.NativeVmcs02FailureField = result.failure_field;
+        vcpu.NativeVmcs02FieldsVerified = result.verified_fields;
+        if (!ownership.original_current ||
+            (result.probe_touched && !ownership.probe_released)) {
             HvFailVmcsClear();
         }
         if (result.Succeeded()) InterlockedExchange(&vcpu.NativeVmcs02Verified, 1);

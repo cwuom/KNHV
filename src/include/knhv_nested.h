@@ -14,6 +14,8 @@ constexpr u32 kNestedVmcsSlots = 16U;
 constexpr u32 kNestedVmcsFields = 192U;
 constexpr u32 kNestedPageSize = 4096U;
 constexpr u32 kNestedVmxRevisionMask = 0x7FFFFFFFU;
+// the reserved internal byte seals native preparation without changing the wire ABI
+constexpr u8 kNestedNativeEntryPending = 1U;
 
 constexpr u64 kRflagsCarry = 1ULL;
 constexpr u64 kRflagsZero = 1ULL << 6;
@@ -378,6 +380,7 @@ constexpr u32 kVmcsFieldHostSsp = 0x6C1AU;
 constexpr u32 kVmcsFieldHostInterruptSspTable = 0x6C1CU;
 
 void InitializeNestedCapabilities(NestedCapabilities* capabilities);
+// initialize fresh storage, or rebuild only after the owning entry coordinator is quiescent
 void InitializeNestedVcpu(NestedVcpu* vcpu,
                           const NestedCapabilities* capabilities,
                           const NestedMemory* memory);

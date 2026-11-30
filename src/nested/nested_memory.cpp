@@ -71,5 +71,37 @@ bool WriteLinearU64(const NestedMemory& memory, u64 linear, u64 value) {
                          second_length));
 }
 
+bool ReadOperandLinear(const NestedVcpu& vcpu, u64 linear, void* buffer,
+                       u32 length, NativeOperandContext* operands) {
+    if (operands != nullptr) {
+        if (operands->failed) return false;
+        const bool read = operands->read_linear != nullptr &&
+            operands->read_linear(operands->context, linear, buffer, length);
+        operands->failed = !read;
+        return read;
+    }
+    return IsLinearRangeCanonical(&vcpu, linear, length) &&
+        ReadLinear(vcpu.memory, linear, buffer, length, static_cast<u32>(NestedMemoryAccess::Read));
+}
+
+bool WriteOperandU64(const NestedVcpu& vcpu, u64 linear, u64 value, NativeOperandContext* operands) {
+    if (operands != nullptr) {
+        if (operands->failed) return false;
+        const bool written = operands->write_linear_u64 != nullptr &&
+            operands->write_linear_u64(operands->context, linear, value);
+        operands->failed = !written;
+        return written;
+    }
+    return IsLinearRangeCanonical(&vcpu, linear, sizeof(value)) && WriteLinearU64(vcpu.memory, linear, value);
+}
+
+bool ReadOperandRegion(NativeOperandContext& operands, u64 physical, u32* revision) {
+    if (operands.failed) return false;
+    const bool read = operands.read_region != nullptr &&
+        operands.read_region(operands.context, physical, revision);
+    operands.failed = !read;
+    return read;
+}
+
 }  // namespace nested_internal
 }  // namespace knhv

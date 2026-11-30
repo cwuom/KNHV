@@ -1,0 +1,64 @@
+; fixed probe transition layout shared with knhv_native_l2_transition.h
+N2_T_FRAME equ 000h
+N2_T_EXPECTED_VMCS equ 008h
+N2_T_EXPECTED_EPTP equ 010h
+N2_T_SEQUENCE equ 018h
+N2_T_FLAGS equ 020h
+N2_T_ERROR equ 028h
+N2_T_REASON equ 030h
+N2_T_VMCS equ 038h
+N2_T_EPTP equ 040h
+N2_T_INTERRUPTION equ 048h
+N2_T_VECTORING equ 050h
+N2_T_RIP equ 058h
+N2_T_RSP equ 060h
+N2_T_RFLAGS equ 068h
+N2_T_LENGTH equ 070h
+N2_T_TSC equ 078h
+N2_T_NMI equ 080h
+N2_T_RESULT equ 088h
+N2_T_READS equ 090h
+N2_T_FAILED_FIELD equ 098h
+N2_T_IDTR equ 0A0h
+N2_TRANSITION_SIZE equ 0B0h
+
+N2_F_TRANSITION equ 000h
+N2_F_FLAGS equ 008h
+N2_F_RSP equ 010h
+N2_F_CR2 equ 018h
+N2_F_DR7 equ 020h
+N2_F_DEBUGCTL equ 028h
+N2_F_CR0 equ 030h
+N2_F_CR3 equ 038h
+N2_F_CR4 equ 040h
+N2_F_FS equ 048h
+N2_F_GS equ 050h
+N2_F_KGS equ 058h
+N2_F_EFER equ 060h
+N2_F_PAT equ 068h
+N2_F_SYS_CS equ 070h
+N2_F_SYS_RSP equ 078h
+N2_F_SYS_RIP equ 080h
+N2_F_SELECTORS equ 088h
+N2_F_GDTR equ 0A0h
+N2_F_IDTR equ 0B0h
+N2_F_RBX equ 0C0h
+N2_F_RBP equ 0C8h
+N2_F_RSI equ 0D0h
+N2_F_RDI equ 0D8h
+N2_F_R12 equ 0E0h
+N2_F_R13 equ 0E8h
+N2_F_R14 equ 0F0h
+N2_F_R15 equ 0F8h
+N2_F_DR6 equ 100h
+N2_F_SCET equ 108h
+N2_F_SSP equ 110h
+N2_F_INTR_SSP equ 118h
+N2_F_ENTRY equ 130h
+N2_F_UNWIND_R13 equ 180h
+N2_FRAME_SIZE equ 188h
+
+.errnz N2_T_IDTR + 10h - N2_TRANSITION_SIZE
+.errnz N2_F_R15 - 0F8h
+.errnz N2_F_IDTR - 0B0h
+.errnz N2_FRAME_SIZE - 188h

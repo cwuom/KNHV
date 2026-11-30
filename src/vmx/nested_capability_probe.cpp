@@ -56,6 +56,7 @@ void CaptureNestedCapabilitySample(VcpuContext* vcpu) {
     vcpu->NestedCapabilitySample = observation.sample;
     vcpu->NestedProbeTimerCapability = observation.timer;
     vcpu->NestedProbeAddressSample = observation.address;
+    CaptureNativeNestedHostCapabilities(*vcpu, generation);
 }
 
 bool PublishNestedCapabilityObservation() {

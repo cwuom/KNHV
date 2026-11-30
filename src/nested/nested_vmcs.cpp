@@ -467,15 +467,15 @@ EntryValidationStatus ValidateEntryState(const NestedVcpu* vcpu,
 
 // the VMX memory operand contains a physical GPA, not the region bytes
 VmxRegionStatus CheckVmxRegion(NestedVcpu* vcpu, u64 operand_linear,
-                               u64* region_gpa, bool check_revision) {
-    if (vcpu == nullptr || region_gpa == nullptr ||
-        !IsLinearRangeCanonical(vcpu, operand_linear, sizeof(u64))) {
+                               u64* region_gpa, bool check_revision, NativeOperandContext* operands) {
+    if (vcpu == nullptr || region_gpa == nullptr) {
         return VmxRegionStatus::InvalidAddress;
     }
     u64 region = 0;
-    if (!ReadLinear(vcpu->memory, operand_linear, &region, sizeof(region),
-                    static_cast<u32>(NestedMemoryAccess::Read)) ||
-        !IsAlignedPage(region) ||
+    if (!ReadOperandLinear(*vcpu, operand_linear, &region, sizeof(region), operands)) {
+        return operands != nullptr && operands->failed ? VmxRegionStatus::OperandFault : VmxRegionStatus::InvalidAddress;
+    }
+    if (!IsAlignedPage(region) ||
         !IsPhysicalAddress(region,
                            vcpu->capabilities.max_physical_address_bits) ||
         region > ~0ULL - (kNestedPageSize - 1U) ||
@@ -487,26 +487,30 @@ VmxRegionStatus CheckVmxRegion(NestedVcpu* vcpu, u64 operand_linear,
     if (vcpu->vmxon_active != 0 && region == vcpu->vmxon_gpa) {
         return VmxRegionStatus::VmxonPointer;
     }
-    if (vcpu->memory.read == nullptr) return VmxRegionStatus::InvalidAddress;
     u32 revision = 0;
-    if (!vcpu->memory.read(vcpu->memory.context, region, &revision,
-                           sizeof(revision))) {
-        return VmxRegionStatus::InvalidAddress;
-    }
-    // validate every byte so a sparse or partially mapped page cannot be
-    // mistaken for a usable VMX region
-    u8 scratch[64] = {};
-    u32 offset = sizeof(revision);
-    while (offset < kNestedPageSize) {
-        const u32 remaining = kNestedPageSize - offset;
-        const u32 chunk = remaining < sizeof(scratch)
-                              ? remaining
-                              : static_cast<u32>(sizeof(scratch));
-        if (!vcpu->memory.read(vcpu->memory.context, region + offset, scratch,
-                               chunk)) {
+    if (operands != nullptr) {
+        if (!ReadOperandRegion(*operands, region, &revision)) return VmxRegionStatus::OperandFault;
+    } else {
+        if (vcpu->memory.read == nullptr) return VmxRegionStatus::InvalidAddress;
+        if (!vcpu->memory.read(vcpu->memory.context, region, &revision,
+                               sizeof(revision))) {
             return VmxRegionStatus::InvalidAddress;
         }
-        offset += chunk;
+        // validate every byte so a sparse or partially mapped page cannot be
+        // mistaken for a usable VMX region
+        u8 scratch[64] = {};
+        u32 offset = sizeof(revision);
+        while (offset < kNestedPageSize) {
+            const u32 remaining = kNestedPageSize - offset;
+            const u32 chunk = remaining < sizeof(scratch)
+                                  ? remaining
+                                  : static_cast<u32>(sizeof(scratch));
+            if (!vcpu->memory.read(vcpu->memory.context, region + offset, scratch,
+                                   chunk)) {
+                return VmxRegionStatus::InvalidAddress;
+            }
+            offset += chunk;
+        }
     }
     if (check_revision &&
         ((revision & ~kNestedVmxRevisionMask) != 0 ||
@@ -537,7 +541,7 @@ bool ReadNestedVmcsField(const NestedVcpu* vcpu, u32 encoding, u64* value) {
 }
 
 bool WriteNestedVmcsField(NestedVcpu* vcpu, u32 encoding, u64 value) {
-    if (vcpu == nullptr) return false;
+    if (vcpu == nullptr || (vcpu->reserved & kNestedNativeEntryPending) != 0) return false;
     NestedVmcs12* vmcs = CurrentVmcs(vcpu);
     const FieldRule* rule = FindFieldRule(encoding);
     if (vmcs == nullptr || rule == nullptr || rule->writable == 0 ||
@@ -555,7 +559,7 @@ bool WriteNestedVmcsField(NestedVcpu* vcpu, u32 encoding, u64 value) {
 }
 
 bool WriteNestedVmcsFieldRaw(NestedVcpu* vcpu, u32 encoding, u64 value) {
-    if (vcpu == nullptr) return false;
+    if (vcpu == nullptr || (vcpu->reserved & kNestedNativeEntryPending) != 0) return false;
     NestedVmcs12* vmcs = CurrentVmcs(vcpu);
     const FieldRule* rule = FindFieldRule(encoding);
     if (vmcs == nullptr || rule == nullptr || rule->writable == 0 ||
@@ -639,6 +643,7 @@ void InitializeNestedVcpu(NestedVcpu* vcpu,
 bool BindNestedAdmission(NestedVcpu* vcpu,
                          const NestedAdmissionDecision* decision) {
     if (vcpu == nullptr || decision == nullptr ||
+        (vcpu->reserved & kNestedNativeEntryPending) != 0 ||
         !IsNestedAdmissionDecisionValid(decision)) {
         return false;
     }
@@ -647,7 +652,7 @@ bool BindNestedAdmission(NestedVcpu* vcpu,
 }
 
 void ResetNestedAdmission(NestedVcpu* vcpu) {
-    if (vcpu == nullptr) return;
+    if (vcpu == nullptr || (vcpu->reserved & kNestedNativeEntryPending) != 0) return;
     vcpu->admission = {};
 }
 

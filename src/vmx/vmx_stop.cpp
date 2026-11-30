@@ -49,6 +49,8 @@ ULONG_PTR StopHvCallback(ULONG_PTR Context) {
         return 0;
     }
     if (state != VcpuLaunched || stage != LaunchStageGuestActive) return 0;
+    // a stable nested owner must not receive L0's private stop VMCALL
+    if (!CanReleaseNativeNestedExecution(*vcpu)) return 0;
 
     // Claim both the lifecycle stage and the state before issuing VMCALL. A
     // concurrent stop owner that loses either CAS must leave the VMX owner
@@ -70,17 +72,32 @@ ULONG_PTR StopHvCallback(ULONG_PTR Context) {
         }
         return 0;
     }
+    auto handoff = MakeNativeHandoffBinding(*vcpu, id, 0, 0);
+    if (!knhv::BeginNativeHandoff(vcpu->NativeHandoff, handoff)) return 0;
+    MemoryBarrier();
+
     // Publish the authorization only after both owner CAS operations have
     // succeeded. The assembly marker consumes it exactly once.
     InterlockedExchange(&vcpu->TeardownRequest, 1);
     MemoryBarrier();
 
     __try {
-        // This VMCALL is handled in the guest. The non-returning VMXOFF path
-        // resumes at the instruction after VMCALL, so this callback continues
-        // with a normal C++ epilogue only after the guest CR4 has VMXE clear.
+        // native handoff returns after VMXOFF; deferral resumes the guest whose
+        // VMXE view can already be clear while L0 still owns the processor
         HvCall(HYPERVISOR_MAGIC, VMCALL_UNLOAD, 0, 0);
-        if ((__readcr4() & CR4_VMXE) != 0) {
+        const long returnedRequest = InterlockedCompareExchange(&vcpu->TeardownRequest, 0, 0);
+        const long returnedVmcs = InterlockedCompareExchange(&vcpu->VmcsCurrent, 0, 0);
+        const u64 returnedCr4 = __readcr4();
+        const bool visibleVmxe = (returnedCr4 & CR4_VMXE) != 0;
+        const bool owned = CurrentProcessorIndex() == id && g_VcpuData != nullptr && &g_VcpuData[id] == vcpu &&
+            InterlockedCompareExchange(&vcpu->State, 0, 0) == VcpuTearingDown &&
+            InterlockedCompareExchange(&vcpu->LaunchStage, 0, 0) == LaunchStageTeardown &&
+            InterlockedCompareExchange(&vcpu->TeardownQuiesced, 0, 0) == 0;
+        handoff.sequence = vcpu->NativeHandoff.sequence;
+        const bool vmxoffConfirmed = knhv::IsNativeHandoffRestored(vcpu->NativeHandoff, handoff);
+        const auto returned = knhv::ClassifyNativeStopReturn({static_cast<u32>(returnedRequest),
+            returnedVmcs == VmcsCurrentStateActive, returnedVmcs == VmcsCurrentStateNone, visibleVmxe, owned}, vmxoffConfirmed);
+        if (returned == knhv::NativeStopReturnDisposition::Deferred) {
             const u32 rejectMask = static_cast<u32>(
                 InterlockedCompareExchange(&vcpu->NativeTeardownRejectMask,
                                            0, 0));
@@ -94,7 +111,8 @@ ULONG_PTR StopHvCallback(ULONG_PTR Context) {
             // stop attempt was not yet safe to convert into native execution.
             // Restore the launched ownership state so a later target worker can
             // retry the rendezvous on the same logical processor.
-            InterlockedExchange(&vcpu->TeardownRequest, 0);
+            if (!knhv::CancelNativeHandoff(vcpu->NativeHandoff, handoff)) return 0;
+            if (InterlockedCompareExchange(&vcpu->TeardownRequest, 0, 1) != 1) return 0;
             MemoryBarrier();
             (void)InterlockedCompareExchange(&vcpu->LaunchStage,
                                               LaunchStageGuestActive,
@@ -112,12 +130,13 @@ ULONG_PTR StopHvCallback(ULONG_PTR Context) {
             LogNativeTeardownSelectors(vcpu, id);
             return 0;
         }
-        if (InterlockedCompareExchange(&vcpu->TeardownRequest, 0, 0) != 0) {
-            KNHV_VERBOSE_PRINT("[KNHV] CPU %u stop returned without teardown "
-                             "authorization consumption; retaining state\n",
-                             id);
+        if (returned != knhv::NativeStopReturnDisposition::Native) {
+            KNHV_VERBOSE_PRINT("[KNHV] CPU %u stop return unresolved: request=%ld "
+                             "vmcs=%ld vmxe=%u; retaining state\n",
+                             id, returnedRequest, returnedVmcs, visibleVmxe ? 1U : 0U);
             return 0;
         }
+        if (!knhv::ConfirmNativeHandoffReturn(vcpu->NativeHandoff, handoff)) return 0;
         MemoryBarrier();
         InterlockedExchange(&vcpu->TeardownQuiesced, 1);
         MemoryBarrier();

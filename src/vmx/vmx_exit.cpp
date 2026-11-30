@@ -4,6 +4,9 @@
 #include "knhv_nested.h"
 #include "knhv_vmx_arch.h"
 #include "knhv_hypervisor_cpuid.h"
+#include "knhv_native_l2_transition.h"
+#include "knhv_native_vmx_msrs.h"
+#include "knhv_native_retirement.h"
 
 extern "C" PDRIVER_OBJECT g_HvDriverObject;
 // ensure controls respect the msr fixed bits
@@ -522,10 +525,9 @@ bool SetMsrBitmapIntercept(void* bitmap, u32 msr,
 bool ConfigureMsrBitmap(VcpuContext* vcpu) {
     if (!vcpu || !vcpu->MsrBitmapVirt) return false;
 
-    // Keep ordinary MSRs native. IA32_XSS is the one guarded selector because
-    // the VM-exit XSAVES frame has an immutable supervisor-component mask.
+    // capability queries and protected selectors use explicit guest state
     RtlZeroMemory(vcpu->MsrBitmapVirt, PAGE_SIZE);
-    return SetMsrBitmapIntercept(vcpu->MsrBitmapVirt, MSR_IA32_XSS, true, true);
+    return SetMsrBitmapIntercept(vcpu->MsrBitmapVirt, MSR_IA32_XSS, true, true) && ConfigureNativeVmxMsrBitmap(*vcpu);
 }
 
 u32 ControlMsr(u64 vmxBasic, u32 legacyMsr, u32 trueMsr) {
@@ -890,6 +892,14 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
         Ctx->HaltVm = 1;
         return;
     }
+    if (!ObserveNativeNmiTransferHost01(*vcpu, *Ctx) || !ObserveNativeNmiKickHost01(*vcpu, *Ctx) ||
+        !ObserveNativeRootNmiExit(*vcpu, *Ctx)) {
+        Ctx->AbortVm = 0;
+        Ctx->HaltVm = 1;
+        return;
+    }
+    if (CapturePendingNativeNestedExit(vcpu, Ctx)) return;
+    InvalidateNativeMsrLive01(*vcpu);
     u64 rawReasonValue = 0;
     u64 exitLen = 0;
     if (!VmReadChecked(VM_EXIT_REASON, &rawReasonValue)) {
@@ -901,9 +911,9 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
     const u32 rawExitReason = static_cast<u32>(rawReasonValue);
     const u32 basicExitReason = rawExitReason & 0xFFFFU;
     const bool entryFailure = (rawExitReason & 0x80000000U) != 0;
-    // Intel leaves VM_EXIT_INSTRUCTION_LEN unmodified for VM-entry failure;
-    // only read it for a normal guest exit where this field is defined
-    if (!entryFailure && !VmReadChecked(VM_EXIT_INSTRUCTION_LEN, &exitLen)) {
+    // asynchronous NMI boundaries have no instruction to retire
+    const bool instructionLengthDefined = !entryFailure && !knhv::IsNativeRootAsyncExit(rawExitReason);
+    if (instructionLengthDefined && !VmReadChecked(VM_EXIT_INSTRUCTION_LEN, &exitLen)) {
         FailFirstExitProbeAtFatalBoundary(vcpu, cpuId);
         Ctx->AbortVm = 0;
         Ctx->HaltVm = 1;
@@ -937,11 +947,10 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
     vcpu->LastExitMsrIndex = exitMsrIndex;
     vcpu->LastExitMsrReserved = 0;
     vcpu->LastExitMsrValue = exitMsrValue;
-    vcpu->LastExitInstructionLength = entryFailure ? 0 : exitLen;
+    vcpu->LastExitInstructionLength = instructionLengthDefined ? exitLen : 0;
     SetVmcsDiagnosticValidity(vcpu, HvVmcsValidityExitReason);
     if (!entryFailure) {
-        SetVmcsDiagnosticValidity(vcpu,
-                                  HvVmcsValidityExitInstructionLength);
+        if (instructionLengthDefined) SetVmcsDiagnosticValidity(vcpu, HvVmcsValidityExitInstructionLength);
         // Record the boundary before optional event-state reads. If one of
         // those reads fails, the trace still proves that hardware reached the
         // VM-exit handler and preserves the raw reason for postmortem work.
@@ -972,6 +981,12 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
                      rawExitReason, basicExitReason);
         vcpu->LastExitAction = kExitActionHalt;
         FailFirstExitProbeAtFatalBoundary(vcpu, cpuId);
+        Ctx->AbortVm = 0;
+        Ctx->HaltVm = 1;
+        return;
+    }
+
+    if (!RefreshNativeReflectionPerf(*vcpu)) {
         Ctx->AbortVm = 0;
         Ctx->HaltVm = 1;
         return;
@@ -1038,6 +1053,24 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
     MemoryBarrier();
     InterlockedExchange(&vcpu->LastEventSnapshotValid, 1);
     SetVmcsDiagnosticValidity(vcpu, HvVmcsValidityEventState);
+    const bool physicalNmi = knhv::IsNativeRootPhysicalNmi(rawExitReason, static_cast<u32>(exitIntrInfo));
+    if ((physicalNmi || basicExitReason == VM_EXIT_REASON_NMI_WINDOW) &&
+        !QueueNativeRootNmiExit(*vcpu, *Ctx, rawExitReason, static_cast<u32>(exitIntrInfo))) {
+        Ctx->AbortVm = 0;
+        Ctx->HaltVm = 1;
+        return;
+    }
+    if (InterlockedCompareExchange(&vcpu->NativeL2NmiPending, 0, 0) != 0) {
+        if (!knhv::IsNativeL2NmiHandoffAcknowledged(rawExitReason,
+                                                   static_cast<u32>(idtVectoringInfo))) {
+            Ctx->AbortVm = 0;
+            Ctx->HaltVm = 1;
+            vcpu->LastExitAction = kExitActionHalt;
+            FailFirstExitProbeAtFatalBoundary(vcpu, cpuId);
+            return;
+        }
+        InterlockedExchange(&vcpu->NativeL2NmiPending, 0);
+    }
     const long exitCount = InterlockedIncrement(&vcpu->VmExitCount);
     if (exitCount == 1) {
         // The first non-entry exit is the first proof that GuestStartThunk
@@ -1047,11 +1080,8 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
         InterlockedIncrement(&g_HvLaunchGuestStarted);
         InterlockedIncrement(&g_HvLaunchFirstVmExitEntered);
     }
-    // This monitor has no pending-event queue or interrupt-window state
-    // machine. Never clear an in-flight IDT delivery and resume as if it had
-    // completed, because that can turn one lost exception into a fault chain.
-    // Keep the published snapshot intact so the fatal path and KD can inspect
-    // the exact vectoring fields that stopped this vCPU.
+    // IDT vectoring still needs its own continuation transaction; keep the
+    // complete snapshot rather than treating an interrupted delivery as done
     if ((idtVectoringInfo & VM_ENTRY_INTR_INFO_VALID) != 0) {
         WriteHvTrace(vcpu, cpuId, HvTraceEventFatalVmexit,
                      rawExitReason, idtVectoringInfo, idtVectoringError,
@@ -1174,6 +1204,12 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
     vcpu->GuestGsBase = Ctx->GuestGsBase;
     vcpu->GuestKernelGsBase = Ctx->GuestKernelGsBase;
 
+    if (!RefreshNativeMsrLive01(*vcpu, *Ctx, basicExitReason)) {
+        Ctx->AbortVm = 0;
+        Ctx->HaltVm = 1;
+        return;
+    }
+
     if (ShouldInjectFault(cpuId, HvFaultLateVmEntry) ||
         ShouldInjectFault(cpuId, HvFaultFirstVmexit)) {
         WriteHvTrace(vcpu, cpuId, HvTraceEventVmEntryFailure,
@@ -1221,6 +1257,16 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
     }
 
     bool AdvanceRip = true;
+    bool completedNestedVmx = false;
+    const auto* ordinaryControl = NativeEntryControl(*vcpu);
+    // this stack snapshot is consumed synchronously by this exit and never retained across VM entry
+    const knhv::NativeRetirementSnapshot ordinarySnapshot{
+        {reinterpret_cast<u64>(vcpu), vcpu->VmcsPhys, reinterpret_cast<u64>(Ctx),
+            ordinaryControl != nullptr ? ordinaryControl->sequence : 0, cpuId, basicExitReason, static_cast<u32>(exitCount)},
+        {Ctx->GuestRip, Ctx->GuestRsp, Ctx->Rflags, guestInterruptibility, pendingDebug, true}, guestCsAr,
+        ordinaryControl != nullptr && ordinaryControl->phase == knhv::NativeVmEntryPhase::Root01 &&
+            knhv::IsNativeVmEntryControlValid(*ordinaryControl, reinterpret_cast<u64>(vcpu), vcpu->VmcsPhys) &&
+            vcpu->LastEventSnapshotValid != 0};
 
     switch (ExitReason) {
         case VM_EXIT_REASON_CPUID: // CPUID
@@ -1287,11 +1333,17 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
             break;
 
         case VM_EXIT_REASON_RDMSR: // RDMSR
-            AdvanceRip = HandleMsrRead(Ctx);
+            if (knhv::IsNativeVmxMsr(static_cast<u32>(Ctx->Rcx))) {
+                completedNestedVmx = HandleNativeVmxMsr(vcpu, Ctx, static_cast<u32>(ExitLen), false);
+                AdvanceRip = false;
+            } else AdvanceRip = HandleMsrRead(Ctx);
             break;
 
         case VM_EXIT_REASON_WRMSR: // WRMSR
-            AdvanceRip = HandleMsrWrite(Ctx);
+            if (knhv::IsNativeVmxMsr(static_cast<u32>(Ctx->Rcx))) {
+                completedNestedVmx = HandleNativeVmxMsr(vcpu, Ctx, static_cast<u32>(ExitLen), true);
+                AdvanceRip = false;
+            } else AdvanceRip = HandleMsrWrite(Ctx);
             break;
 
         case VM_EXIT_REASON_CR_ACCESS: // control-register access
@@ -1328,9 +1380,10 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
         case VM_EXIT_REASON_VMRESUME:
         case VM_EXIT_REASON_VMXOFF:
         case VM_EXIT_REASON_VMXON:
-            AdvanceRip = HandleNativeNestedVmexit(
+            completedNestedVmx = HandleNativeNestedVmexit(
                 vcpu, Ctx, static_cast<u32>(ExitReason),
                 static_cast<u32>(ExitLen));
+            AdvanceRip = false;
             break;
 
         case VM_EXIT_REASON_XSETBV:
@@ -1371,6 +1424,10 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
             break;
 
         case 0: // exception or NMI
+            if (physicalNmi) {
+                AdvanceRip = false;
+                break;
+            }
             // The setup path exits on guest #DF before hardware attempts a
             // third fault. Keep the full event snapshot and halt on the
             // private VMX stack instead of attempting native continuation.
@@ -1393,6 +1450,9 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
             Ctx->HaltVm = 1;
             AdvanceRip = false;
             break;
+        case VM_EXIT_REASON_NMI_WINDOW:
+            AdvanceRip = false;
+            break;
     }
 
     // WRMSR handlers may have changed either half of the guest GS pair.  Do
@@ -1411,7 +1471,22 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
         AdvanceRip = false;
     }
 
-    if (AdvanceRip && ExitLen != 0 && IsCanonical(Ctx->GuestRip)) {
+    const auto* retirementControl = NativeEntryControl(*vcpu);
+    const knhv::NativeRetirementRequest retirement{AdvanceRip, completedNestedVmx, Ctx->HaltVm != 0,
+        Ctx->AbortVm != 0, basicExitReason, retirementControl != nullptr ? retirementControl->phase :
+            knhv::NativeVmEntryPhase::Aborted02};
+    const auto retirementAction = knhv::SelectNativeRetirement(retirement);
+    if (retirementAction == knhv::NativeRetirementAction::Invalid ||
+        (retirementAction == knhv::NativeRetirementAction::Vmcs01 &&
+         !CompleteNativeOrdinaryInstruction(*vcpu, *Ctx, static_cast<u32>(ExitLen), ordinarySnapshot))) {
+        Ctx->AbortVm = 0;
+        Ctx->HaltVm = 1;
+        vcpu->LastExitAction = kExitActionHalt;
+        FailFirstExitProbeAtFatalBoundary(vcpu, cpuId);
+        return;
+    }
+    // native handoff consumes the authenticated VMCALL without adding a VM-entry debug trap
+    if (retirementAction == knhv::NativeRetirementAction::NativeUnload && ExitLen != 0 && IsCanonical(Ctx->GuestRip)) {
         const u64 nextRip = Ctx->GuestRip + ExitLen;
         if (!IsCanonical(nextRip) || nextRip < Ctx->GuestRip) {
             Ctx->AbortVm = 0;
@@ -1447,7 +1522,7 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
         vcpu->LastExitAction = kExitActionHalt;
     } else if (Ctx->AbortVm) {
         vcpu->LastExitAction = kExitActionAbort;
-    } else if (AdvanceRip) {
+    } else if (AdvanceRip || completedNestedVmx) {
         vcpu->LastExitAction = kExitActionResume;
     } else {
         vcpu->LastExitAction = kExitActionInject;
@@ -1462,6 +1537,20 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
     }
     if (Ctx->HaltVm || Ctx->AbortVm) {
         FailFirstExitProbeAtFatalBoundary(vcpu, cpuId);
+    }
+    const auto* entryControl = NativeEntryControl(*vcpu);
+    if (completedNestedVmx && entryControl != nullptr && entryControl->phase == knhv::NativeVmEntryPhase::Pending02) {
+        if (Ctx->HaltVm || Ctx->AbortVm || !ValidateNativeEntryStartTail(*vcpu)) {
+            Ctx->AbortVm = 0;
+            Ctx->HaltVm = 1;
+            vcpu->LastExitAction = kExitActionHalt;
+            FailFirstExitProbeAtFatalBoundary(vcpu, cpuId);
+        } else InterlockedIncrement(&vcpu->VmResumeAttempts);
+        return;
+    }
+    if (!Ctx->HaltVm && !Ctx->AbortVm) {
+        RunNativeHostMemoryAfterFirstExit(*vcpu, cpuId, rawExitReason);
+        RunNativeL2ProbeAfterFirstExit(*vcpu, cpuId, rawExitReason);
     }
     CompleteFirstExitProbe(vcpu, cpuId);
     if (!Ctx->HaltVm && !Ctx->AbortVm) {

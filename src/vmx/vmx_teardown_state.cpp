@@ -70,6 +70,7 @@ extern "C" bool HvClearCurrentVmcsAndRecord() {
 // active, park this processor, and stop before VMXOFF or resource reclamation
 extern "C" __declspec(noreturn) void HvFailVmcsClear() {
     _disable();
+    RestoreNativeSystemCr3ForFatal();
     HvCaptureFatalSnapshotPreVmxoff(nullptr);
     MarkCurrentVcpuParked();
     HvFatalBugCheck(nullptr);
@@ -347,7 +348,10 @@ extern "C" void MarkCurrentVcpuRunning() {
 }
 
 bool IsNativeProcessorStopConfirmed(VcpuContext& vcpu) {
-    return knhv::IsNativeStopCompletionConfirmed({
+    const auto& handoff = vcpu.NativeHandoff;
+    return knhv::IsNativeHandoffReturned(handoff,
+        MakeNativeHandoffBinding(vcpu, handoff.cpu, handoff.sequence, handoff.attempt)) &&
+        knhv::IsNativeStopCompletionConfirmed({
         InterlockedCompareExchange(&vcpu.State, 0, 0) == VcpuStopped,
         InterlockedCompareExchange(&vcpu.LaunchStage, 0, 0) == LaunchStageStopped,
         InterlockedCompareExchange(&vcpu.TeardownQuiesced, 0, 0) == 1,
@@ -395,7 +399,8 @@ extern "C" bool MarkCurrentVcpuTearingDown() {
     // StopHvCallback owns both lifecycle transitions.  This assembly marker
     // only consumes the one-shot authorization published by that callback;
     // it must never turn an unsolicited VMCALL into a native IRET path.
-    if (InterlockedCompareExchange(&vcpu->TeardownRequest, 0, 0) != 1 ||
+    if (!CanReleaseNativeNestedEntry(*vcpu) ||
+        InterlockedCompareExchange(&vcpu->TeardownRequest, 0, 0) != 1 ||
         InterlockedCompareExchange(&vcpu->State, 0, 0) !=
             VcpuTearingDown ||
         InterlockedCompareExchange(&vcpu->LaunchStage, 0, 0) !=

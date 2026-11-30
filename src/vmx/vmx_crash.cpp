@@ -579,7 +579,7 @@ extern "C" void HvCaptureFatalSnapshotPreVmxoff(GuestContext* c) {
     }
     const u64 priorValidity = ReadVmcsDiagnosticValidity(vcpu);
     const bool priorEntryFailure = vcpu->LastExitEntryFailure != 0;
-    // VMRESUME returns in VMX root without creating a new VM-exit record. The
+    // a failed VM-entry returns in root without creating a new VM-exit record
     // VMCS exit fields are therefore only a last-known image at that boundary.
     // Keep the immediate VMfailValid error, but invalidate the old exit image.
     const bool resumeFailureBoundary = vcpu->LastVmResumeFlags != 0;
@@ -600,7 +600,7 @@ extern "C" void HvCaptureFatalSnapshotPreVmxoff(GuestContext* c) {
     u64 value = 0;
     bool entryFailure = false;
     bool reasonValid = false;
-    // A VMRESUME failure has no current VM-exit information. Do not turn the
+    // a failed VM-entry has no current VM-exit information. Do not turn the
     // preceding exit reason or qualification into false evidence.
     if (!resumeFailureBoundary && VmReadChecked(VM_EXIT_REASON, &value)) {
         reasonValid = true;
@@ -716,6 +716,7 @@ fatalSnapshotCommit:
 // pointer or stack. Fail fast with a debugger-visible dump instead of waiting
 // for CLOCK_WATCHDOG_TIMEOUT to obscure the original VMX failure.
 extern "C" __declspec(noreturn) void HvFatalBugCheck(GuestContext* c) {
+    RestoreNativeSystemCr3ForFatal();
     // VMXOFF may have invalidated the transition frame.  Do not dereference it
     // or call the trace path here; the pre-VMXOFF snapshot is the only trusted
     // source for bugcheck parameters after the processor leaves VMX operation.
@@ -741,6 +742,7 @@ extern "C" __declspec(noreturn) void HvFatalBugCheck(GuestContext* c) {
 }
 
 extern "C" __declspec(noreturn) void HvHostExceptionBugCheck() {
+    RestoreNativeSystemCr3ForFatal();
     // The assembly stub has already committed the architectural prefix using
     // only flat-address writes. Everything below is best-effort enrichment;
     // even a recursive fault leaves the first vector/RIP/CR2 tuple intact.

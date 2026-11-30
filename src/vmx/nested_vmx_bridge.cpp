@@ -1,5 +1,6 @@
 #include "nested_vmx_internal.h"
 #include "knhv_vmx_arch.h"
+#include "knhv_native_nested_release.h"
 
 namespace {
 
@@ -103,8 +104,7 @@ void RecordNestedResult(VcpuContext* vcpu,
     vcpu->NestedLastInstructionError = result.instruction_error;
     vcpu->NestedLastRflags = result.rflags;
     vcpu->NestedLastOperand = decoded.model.linear_operand;
-    if (decoded.model.opcode == knhv::VmxOpcode::Vmlaunch ||
-        decoded.model.opcode == knhv::VmxOpcode::Vmresume) {
+    if (knhv::ShouldCountNativeEntryBlocked(decoded.model.opcode, result)) {
         InterlockedIncrement(&vcpu->NestedEntryBlockedCount);
     }
 }
@@ -134,19 +134,101 @@ bool InjectUndefinedOrAbort(GuestContext* context, u32 instruction_length) {
 
 }  // namespace
 
+bool AllocateNativeNestedEntry(VcpuContext& vcpu) {
+    if (vcpu.NestedState == nullptr) return false;
+    void* storage = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(knhv_native::EntryState), TAG_HV00);
+    if (storage == nullptr) return false;
+    vcpu.NativeEntry = new (storage) knhv_native::EntryState{};
+    vcpu.NativeEntry->saved_l1 = static_cast<GuestContext*>(
+        ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(GuestContext), TAG_HV00));
+    if constexpr (KNHV_NATIVE_HOST_MEMORY) {
+        vcpu.NativeEntry->merged_msr_bitmap = AllocContiguous(PAGE_SIZE, &vcpu.NativeEntry->merged_msr_bitmap_frame);
+        if (vcpu.NativeEntry->merged_msr_bitmap == nullptr) return false;
+        RtlZeroMemory(vcpu.NativeEntry->merged_msr_bitmap, PAGE_SIZE);
+        vcpu.NativeEntry->entry_msr_shadow_buffer = static_cast<knhv::NativeMsrListEntry*>(
+            AllocContiguous(knhv::kNativeEntryMsrShadowBytes, &vcpu.NativeEntry->entry_msr_shadow_frame));
+        if (vcpu.NativeEntry->entry_msr_shadow_buffer == nullptr) return false;
+    }
+    return vcpu.NativeEntry->saved_l1 != nullptr;
+}
+
+namespace {
+knhv::NativeNestedReleaseInput NativeNestedReleaseSnapshot(const VcpuContext& vcpu) {
+    knhv::NativeNestedReleaseInput state{vcpu.NestedState,
+        vcpu.NativeEntry != nullptr ? &vcpu.NativeEntry->coordinator : nullptr, vcpu.NestedCapabilitySample.logical_index};
+    if (vcpu.NativeEntry != nullptr) {
+        state.abort_released = knhv::CanReleaseNativeVmxAbort(vcpu.NativeEntry->vmx_abort);
+        state.msr_binding_released = knhv::CanReleaseNativeEntryMsrBinding(vcpu.NativeEntry->entry_msr_binding);
+        state.continuation = vcpu.NativeEntry->continuation_valid;
+        state.memory_active = vcpu.NativeEntry->memory.active;
+        state.vmcs02_active = vcpu.NativeEntry->vmcs02_active;
+        state.physical_launched = vcpu.NativeEntry->physical_launched;
+    }
+    return state;
+}
+}  // namespace
+
+knhv::NativeNestedReleaseDisposition ClassifyNativeNestedExecution(const VcpuContext& vcpu) {
+    using Disposition = knhv::NativeNestedReleaseDisposition;
+    const auto* control = NativeEntryControl(vcpu);
+    if (control == nullptr || knhv::IsVirginNativeVmEntryControl(*control)) {
+        if (vcpu.NativeEntry != nullptr && vcpu.NativeEntry->coordinator.vcpu != nullptr) return Disposition::Invalid;
+    } else if (control->phase != knhv::NativeVmEntryPhase::Root01 ||
+        !knhv::IsNativeVmEntryControlValid(*control, reinterpret_cast<u64>(&vcpu), vcpu.VmcsPhys)) {
+        return Disposition::Invalid;
+    }
+    return knhv::ClassifyNativeNestedRelease(NativeNestedReleaseSnapshot(vcpu));
+}
+
+bool CanReleaseNativeNestedExecution(const VcpuContext& vcpu) {
+    return ClassifyNativeNestedExecution(vcpu) == knhv::NativeNestedReleaseDisposition::Released;
+}
+
+bool CanReleaseNativeNestedEntry(const VcpuContext& vcpu) {
+    return CanReleaseNativeRootNmi(vcpu) && CanReleaseNativeNestedExecution(vcpu);
+}
+
+void ReleaseNativeNestedEntry(VcpuContext& vcpu) {
+    if (vcpu.NativeEntry == nullptr) return;
+    if (!CanReleaseNativeNestedEntry(vcpu)) HvFailVmcsClear();
+    if (vcpu.NativeEntry->saved_l1 != nullptr) ExFreePoolWithTag(vcpu.NativeEntry->saved_l1, TAG_HV00);
+    if (vcpu.NativeEntry->merged_msr_bitmap != nullptr) MmFreeContiguousMemory(vcpu.NativeEntry->merged_msr_bitmap);
+    if (vcpu.NativeEntry->entry_msr_shadow_buffer != nullptr) MmFreeContiguousMemory(vcpu.NativeEntry->entry_msr_shadow_buffer);
+    vcpu.NativeEntry->~EntryState();
+    ExFreePoolWithTag(vcpu.NativeEntry, TAG_HV00);
+    vcpu.NativeEntry = nullptr;
+}
+
 bool InitializeNativeNestedVcpu(VcpuContext* vcpu) {
-    if (vcpu == nullptr || vcpu->NestedState == nullptr ||
-        !knhv::IsVmxCapabilitySampleUsable(&vcpu->NestedCapabilitySample)) {
+    if (vcpu == nullptr) return false;
+    // refusing a reset must leave a live L1 able to execute its own VMXOFF
+    if (!CanReleaseNativeNestedEntry(*vcpu)) return false;
+    if (vcpu->NestedState == nullptr || vcpu->NativeEntry == nullptr ||
+        !knhv::IsVmxCapabilitySampleUsable(&vcpu->NestedCapabilitySample) || !HasNativeVmxMsrData(*vcpu)) {
         if (vcpu != nullptr) InterlockedExchange(&vcpu->NestedStateReady, 0);
         return false;
     }
     knhv::NestedCapabilities capabilities = {};
-    if (!BuildCapabilities(vcpu->NestedCapabilitySample, &capabilities)) {
+    if (!BuildCapabilities(vcpu->NativeEntry->vmx_msrs.capabilities, &capabilities)) {
         InterlockedExchange(&vcpu->NestedStateReady, 0);
         return false;
     }
-    // memory operands must fail until the vCPU has owned, resident backing
+    // native dispatch uses a private typed interface; the synthetic memory ABI stays unbound
     knhv::InitializeNestedVcpu(vcpu->NestedState, &capabilities, nullptr);
+    auto& coordinator = vcpu->NativeEntry->coordinator;
+    u64 epoch = vcpu->NestedCapabilitySample.generation;
+    if (coordinator.vcpu != nullptr && epoch <= coordinator.epoch) {
+        if (coordinator.epoch == ~u64{0}) {
+            InterlockedExchange(&vcpu->NestedStateReady, 0);
+            return false;
+        }
+        epoch = coordinator.epoch + 1;
+    }
+    if (!knhv::BindNestedEntryCoordinator(coordinator, *vcpu->NestedState, epoch,
+                                          vcpu->NestedCapabilitySample.logical_index)) {
+        InterlockedExchange(&vcpu->NestedStateReady, 0);
+        return false;
+    }
     const u64 features = knhv::GetVmxCapabilityFeatureFlags(
         &vcpu->NestedCapabilitySample);
     knhv::NestedAdmissionDecision admission = {};
@@ -175,9 +257,31 @@ bool InitializeNativeNestedVcpu(VcpuContext* vcpu) {
 
 void ResetNativeNestedVcpu(VcpuContext* vcpu) {
     if (vcpu == nullptr) return;
+    if (!CanReleaseNativeNestedEntry(*vcpu)) return;
     InterlockedExchange(&vcpu->NestedStateReady, 0);
-    if (vcpu->NestedState != nullptr) {
-        RtlZeroMemory(vcpu->NestedState, sizeof(*vcpu->NestedState));
+    if (vcpu->NestedState != nullptr &&
+        !knhv::ResetReleasedNativeNestedModel(*vcpu->NestedState, NativeNestedReleaseSnapshot(*vcpu))) return;
+    if (vcpu->NativeEntry != nullptr) {
+        vcpu->NativeEntry->live01 = {};
+        vcpu->NativeEntry->live02 = {};
+        vcpu->NativeEntry->exit_store = {};
+        vcpu->NativeEntry->exit_store_source = {};
+        vcpu->NativeEntry->exit_assembly = {};
+        vcpu->NativeEntry->host_runtime01 = {};
+        vcpu->NativeEntry->exit_load = {};
+        vcpu->NativeEntry->exit_load_source = {};
+        vcpu->NativeEntry->exit_load_target = 0;
+        vcpu->NativeEntry->entry_msr_shadow = {};
+        vcpu->NativeEntry->exit_msr_hardware = {};
+        vcpu->NativeEntry->entry_start = {};
+        vcpu->NativeEntry->physical_failure = {};
+        vcpu->NativeEntry->tsc_aux_commit = {};
+        vcpu->NativeEntry->entry_msr_binding = {};
+        vcpu->NativeEntry->entry_msr_failure = {};
+        vcpu->NativeEntry->vmx_abort = {};
+        vcpu->NativeEntry->live01_serial = 0;
+        vcpu->NativeEntry->live02_serial = 0;
+        vcpu->NativeEntry->track_live01 = false;
     }
     vcpu->NestedLastInstructionError = 0;
     vcpu->NestedLastRflags = 0;
@@ -193,7 +297,7 @@ bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
                               u32 exit_reason, u32 instruction_length) {
     if (vcpu == nullptr || context == nullptr ||
         InterlockedCompareExchange(&vcpu->NestedStateReady, 0, 0) == 0 ||
-        vcpu->NestedState == nullptr) {
+        vcpu->NestedState == nullptr || vcpu->NativeEntry == nullptr) {
         return InjectUndefinedOrAbort(context, instruction_length);
     }
 
@@ -233,10 +337,9 @@ bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
         }
         return InjectUndefinedOrAbort(context, instruction_length);
     }
-    const auto& memory = vcpu->NestedState->memory;
-    if (memory.translate == nullptr || memory.read == nullptr ||
-        memory.write == nullptr) {
-        // unbound backing makes the interface unavailable before operand access
+    auto& entry = *vcpu->NativeEntry;
+    if (!knhv_native::BeginNativeOperand(*vcpu, *context, decoded, virtual_cr4)) {
+        if (context->HaltVm != 0) return false;
         knhv::NestedResult unavailable = {};
         unavailable.status = knhv::HvStatus::NestedUnavailable;
         unavailable.action = knhv::NestedAction::InjectUndefinedInstruction;
@@ -244,8 +347,16 @@ bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
         InjectGuestException(context, 6, false);
         return false;
     }
-    knhv::NestedResult result = knhv::DispatchNestedInstruction(
-        vcpu->NestedState, &decoded.model);
+    knhv::NestedResult result = knhv::nested_internal::DispatchNestedPreparedWithOperands(
+        entry.coordinator, &decoded.model, entry.ticket, &entry.memory.callbacks);
+    const bool operand_failed = entry.memory.callbacks.failed;
+    knhv_native::EndNativeOperand(entry);
+    if (operand_failed) {
+        RecordNestedResult(vcpu, decoded, result);
+        if (entry.coordinator.pending) { context->HaltVm = 1; return false; }
+        knhv_native::ApplyNativeOperandFailure(*vcpu, *context);
+        return false;
+    }
     const bool management_entry_blocked =
         (decoded.model.opcode == knhv::VmxOpcode::Vmlaunch ||
          decoded.model.opcode == knhv::VmxOpcode::Vmresume) &&
@@ -254,8 +365,22 @@ bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
 
     if (result.action == knhv::NestedAction::EnterL2 ||
         result.action == knhv::NestedAction::ReflectVmexit) {
-        // the management bridge deliberately has no VMCS02 transition yet
-        vcpu->NestedState->l2_running = 0;
+        if (result.action == knhv::NestedAction::EnterL2 && entry.coordinator.pending) {
+            entry.plan_status = knhv_native::StageNativeNestedVmcs02(*vcpu, *context, instruction_length);
+            if (entry.plan_status == knhv::NativeVmcs02Status::Success) {
+                RecordNestedResult(vcpu, decoded, result);
+                return true;
+            }
+            if (entry.vmcs02_active && !knhv_native::RestoreNativeNestedVmcs01(*vcpu)) context->HaltVm = 1;
+        }
+        if (entry.coordinator.pending &&
+            !knhv::CompleteNestedEntry(entry.coordinator, entry.ticket,
+                                         knhv::NestedEntryCompletion::Cancelled)) {
+            context->AbortVm = 0;
+            context->HaltVm = 1;
+            return false;
+        }
+        if (context->HaltVm != 0) return false;
         result.status = knhv::HvStatus::NestedUnavailable;
         result.action = knhv::NestedAction::VirtualUnsupported;
         result.rflags = knhv::kRflagsCarry;
@@ -283,14 +408,16 @@ bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
     if (result.action == knhv::NestedAction::InjectUndefinedInstruction) {
         return InjectUndefinedOrAbort(context, instruction_length);
     }
+    if (result.action == knhv::NestedAction::QuarantineSession) {
+        InterlockedExchange(&vcpu->NestedStateReady, 0);
+        context->AbortVm = 0;
+        context->HaltVm = 1;
+        return false;
+    }
     if (result.status == knhv::HvStatus::InvalidParameter ||
         result.status == knhv::HvStatus::Busy ||
         result.status == knhv::HvStatus::ArchUnsupported) {
         return InjectUndefinedOrAbort(context, instruction_length);
-    }
-    if (result.action == knhv::NestedAction::QuarantineSession) {
-        InterlockedExchange(&vcpu->NestedStateReady, 0);
-        return SkipAndAbort(context, instruction_length);
     }
 
     if (decoded.writes_register && result.status == knhv::HvStatus::Success &&
@@ -298,16 +425,7 @@ bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
                           result.value)) {
         return InjectUndefinedOrAbort(context, instruction_length);
     }
-    context->Rflags = knhv::MergeVmxStatusFlags(context->Rflags, result.rflags);
-    if (!VmWriteChecked(GUEST_RFLAGS, context->Rflags)) {
-        // VMX status flags are architectural guest state.  Returning with
-        // only the software frame updated would let L1 observe stale CF/ZF
-        // and retry the same transition indefinitely.
-        context->AbortVm = 0;
-        context->HaltVm = 1;
-        return false;
-    }
     vcpu->NestedLastRflags = result.rflags;
     vcpu->LastVmInstructionError = result.instruction_error;
-    return true;
+    return knhv_native::CompleteNativeVmxInstruction(*vcpu, *context, instruction_length, result.rflags);
 }

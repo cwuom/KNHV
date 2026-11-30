@@ -16,6 +16,7 @@ constexpr u32 kGuestIa32eControl = 1U << 9;
 constexpr u32 kHostAddressSpaceSizeControl = 1U << 9;
 constexpr u32 kEntryLoadGuestEfer = 1U << 15;
 constexpr u32 kExitLoadHostEfer = 1U << 21;
+constexpr u32 kDebugControls = 1U << 2;
 constexpr u32 kCpuidNx = 1U << 20;
 constexpr u32 kCpuidVmx = 1U << 5;
 constexpr u32 kCpuidMsr = 1U << 5;
@@ -33,8 +34,8 @@ constexpr VmxControlSet kProbeControls{
     sizeof(VmxControlSet), kVmxCapabilityContractVersion,
     kPinExternalInterruptExiting | kPinNmiExiting | kVmxPinActivatePreemptionTimer,
     kVmxPrimaryActivateSecondary | kPrimaryHltExiting | kPrimaryUnconditionalIoExiting,
-    kVmxSecondaryEnableEpt, kHostAddressSpaceSizeControl | kExitLoadHostEfer,
-    kGuestIa32eControl | kEntryLoadGuestEfer, 0};
+    kVmxSecondaryEnableEpt, kHostAddressSpaceSizeControl | kExitLoadHostEfer | kDebugControls,
+    kGuestIa32eControl | kEntryLoadGuestEfer | kDebugControls, 0};
 
 // Intel SDM tables 27-5, 27-6, 27-14 and 27-17 identify the reserved default-one bits
 // the active CR3 and debug controls are excluded from these masks

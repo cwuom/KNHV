@@ -27,6 +27,26 @@ void CheckNativeStopCompletion(TestState& state) {
     }
 }
 
+void CheckNativeStopReturn(TestState& state) {
+    using Disposition = knhv::NativeStopReturnDisposition;
+    struct Case { const char* name; knhv::NativeStopReturn source; Disposition expected; };
+    constexpr Case cases[] = {
+        {"a deferred owner remains retryable with the original Windows VMXE zero view", {1, true, false, false, true}, Disposition::Deferred},
+        {"a deferred owner remains retryable with a guest VMXE one view", {1, true, false, true, true}, Disposition::Deferred},
+        {"cleared VMCS and visible VMXE zero cannot prove successful VMXOFF", {0, false, true, false, true}, Disposition::Unresolved},
+        {"a consumed request with active VMCS is unresolved even if visible VMXE is zero", {0, true, false, false, true}, Disposition::Unresolved},
+        {"a cleared VMCS cannot compensate for an unconsumed request", {1, false, true, false, true}, Disposition::Unresolved},
+        {"a native candidate with physical VMXE still set is unresolved", {0, false, true, true, true}, Disposition::Unresolved},
+        {"a deferred result from another stop owner cannot roll lifecycle back", {1, true, false, false, false}, Disposition::Unresolved},
+        {"a native result from another stop owner cannot publish quiescence", {0, false, true, false, false}, Disposition::Unresolved},
+        {"conflicting VMCS ownership flags cannot confirm either return path", {0, true, true, false, true}, Disposition::Unresolved},
+        {"a clearing or unknown VMCS state cannot confirm native return", {0, false, false, false, true}, Disposition::Unresolved},
+        {"an invalid authorization value is retained as unresolved", {2, true, false, false, true}, Disposition::Unresolved},
+        {"an empty return record cannot confirm stopped execution", {}, Disposition::Unresolved},
+    };
+    for (const auto& test : cases) Check(state, test.name, knhv::ClassifyNativeStopReturn(test.source) == test.expected);
+}
+
 void CheckNativeLaunchRelease(TestState& state) {
     using knhv::IsNativeLaunchReleaseConfirmed;
     Check(state, "a never-started CPU with no VMX ownership is available",
@@ -108,6 +128,7 @@ void CheckTargetWorkTimeout(TestState& state) {
 
 void RunNativeRestoreContract(TestState& state) {
     CheckNativeStopCompletion(state);
+    CheckNativeStopReturn(state);
     CheckNativeLaunchRelease(state);
     CheckLaunchDpcTimeout(state);
     CheckTargetWorkTimeout(state);

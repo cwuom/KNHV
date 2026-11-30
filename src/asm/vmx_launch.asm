@@ -1,5 +1,6 @@
 ; VMX launch transition and VMCALL bridge
 include vmx_asm.inc
+include native_call.inc
 
 .code
 
@@ -7,6 +8,10 @@ PUBLIC HvLaunchGuest
 PUBLIC GuestStartThunk
 PUBLIC EnableHvCallback
 PUBLIC HvCall
+PUBLIC HvNativeCallMappingBegin
+PUBLIC HvNativeCallMappingEnd
+PUBLIC HvNativeCallInstruction
+PUBLIC HvNativeCallContinuation
 
 HvLaunchGuest proc frame
     ; Keep a private failure stack so a VMfailValid/VMfailInvalid return cannot
@@ -214,17 +219,16 @@ EnableHvCallback endp
 
 ; HvCall (VMCALL Wrapper)
 ; RCX = Magic, RDX = Command, R8 = Arg1, R9 = Arg2
-HvCall proc
-    ; Reserve a private continuation area for the unload VMCALL.  HvRestore
-    ; builds its IRET frame and spill below the guest RSP; placing that RSP at
-    ; the top of this 0x200-byte allocation prevents the restore path from
-    ; overwriting StopHvCallback's caller frame or shadow space.
-    sub rsp, 200h
-    add rsp, 1E0h
+HvCall proc frame
+HvNativeCallMappingBegin::
+    ; own the native return frame until the VMCALL continuation has finished
+    NATIVE_CALL_PROLOG
+HvNativeCallInstruction::
     vmcall
+HvNativeCallContinuation::
     xor rax, rax
-    add rsp, 20h
-    ret
+    NATIVE_CALL_EPILOG HvNativeCallReturn
+HvNativeCallMappingEnd::
 HvCall endp
 
 end

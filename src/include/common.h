@@ -6,6 +6,7 @@
 #include "knhv_vmx_probe_preflight.h"
 #include "knhv_native_selector_snapshot.h"
 #include "knhv_native_restore.h"
+#include "knhv_native_handoff.h"
 
 using u64 = unsigned __int64;
 using u32 = unsigned __int32;
@@ -14,6 +15,10 @@ using u8  = unsigned __int8;
 
 namespace knhv {
 struct NestedVcpu;
+struct NativeL2Probe;
+}
+namespace knhv_native {
+struct EntryState;
 }
 
 // constants
@@ -182,8 +187,7 @@ enum VcpuState : long {
     VcpuLaunched      = 3,
     VcpuStopped       = 4,
     VcpuFailed        = 5,
-    // Fatal VM-exit/restore path parked this processor after VMXOFF.  Its
-    // host stack and the driver image must remain resident.
+    // parked processors may still own VMX root and retain their stack and image
     VcpuParked        = 6,
     // native teardown has left the guest path and is completing VMXOFF
     VcpuTearingDown   = 7,
@@ -318,6 +322,9 @@ enum HvNativeTeardownReject : u32 {
     HvNativeTeardownRejectVmcsRead = 1U << 14,
     HvNativeTeardownRejectDescriptorContract = 1U << 15,
     HvNativeTeardownRejectDataCache = 1U << 16,
+    HvNativeTeardownRejectMapping = 1U << 17,
+    HvNativeTeardownRejectNestedOwner = 1U << 18,
+    HvNativeTeardownRejectNestedState = 1U << 19,
 };
 
 struct __declspec(align(64)) GuestContext {
@@ -699,6 +706,7 @@ struct VcpuContext {
     knhv::NativeSelectorSnapshot NativeSelectorSnapshot;
     u32 NativeDataCacheRejectMask;
     knhv::NativeRestoreImage NativeRestoreState;
+    knhv::NativeHandoffState NativeHandoff;
 
     // this region belongs to one logical CPU for the entire native launch
     void* NativeVmcs02Virt;
@@ -706,8 +714,19 @@ struct VcpuContext {
     volatile long NativeVmcs02Verified;
     u32 NativeVmcs02Failure;
     u32 NativeVmcs02RecoveryFailure;
+    u32 NativeVmcs02FailureField;
+    u32 NativeVmcs02FieldsVerified;
+    knhv::NativeL2Probe* NativeL2;
+    volatile long NativeL2NmiPending;
+    volatile long NativeL2ProbeStatus;
+    u32 NativeL2ProbeExits;
+    u32 NativeL2ProbeFailure;
+    knhv_native::EntryState* NativeEntry;
 };
 
+static_assert(offsetof(VcpuContext, NativeHandoff) ==
+              offsetof(VcpuContext, NativeRestoreState) + sizeof(knhv::NativeRestoreImage),
+              "native handoff must follow the unchanged restore image");
 static_assert((offsetof(VcpuContext, NativeSelectorSnapshotValid) % alignof(long)) == 0,
               "selector snapshot validity must be naturally aligned");
 static_assert((offsetof(VcpuContext, NativeSelectorSnapshot) % alignof(u64)) == 0,

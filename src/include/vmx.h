@@ -206,6 +206,7 @@
     (1UL << VMX_EXCEPTION_VECTOR_DOUBLE_FAULT)
 #define VM_EXIT_REASON_EXTERNAL_INTERRUPT       1
 #define VM_EXIT_REASON_TRIPLE_FAULT              2
+#define VM_EXIT_REASON_NMI_WINDOW                8
 #define VM_EXIT_REASON_CPUID                    10
 #define VM_EXIT_REASON_GETSEC                   11
 #define VM_EXIT_REASON_HLT                      12

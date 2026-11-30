@@ -2,7 +2,11 @@
 
 #include "knhv_abi.h"
 
+knhv::u64 GetCr4GuestHostMask();
+
 namespace knhv {
+
+constexpr u64 kCr4Vmxe = 1ULL << 13;
 
 enum class VmxManagementPermission : u32 {
     Allowed,
@@ -24,6 +28,8 @@ bool IsVirtualCr4WriteAllowed(bool vmxon_active, u64 requested);
 constexpr u64 ResolveVirtualCr4(u64 actual, u64 mask, u64 shadow) {
     return (actual & ~mask) | (shadow & mask);
 }
+
+inline u64 NativeCr4ReadShadow(u64 requested) { return requested & GetCr4GuestHostMask(); }
 
 constexpr u64 kVmcsGuestBlockBySti = 1ULL << 0U;
 constexpr u64 kVmcsGuestBlockByMovSs = 1ULL << 1U;

@@ -40,6 +40,7 @@ knhv::NestedRuntimeProfile g_NestedRuntimeProfile = {};
 extern "C" {
 __declspec(align(64)) HvHostFaultRecord g_HvHostFaultRecord = {};
 __declspec(align(64)) volatile LONG64 g_HvRootNmiCount = 0;
+__declspec(align(64)) volatile LONG64 g_HvRootNmiCaptureFailures = 0;
 volatile u8 g_LinearAddressBits = 48;
 volatile u8 g_CetVmcsEnabled = 0;
 volatile u8 g_XsavesEnabled = 0;

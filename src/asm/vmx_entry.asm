@@ -1,5 +1,13 @@
 ; VMX entry, root exception and restore paths
 include vmx_asm.inc
+include native_vm_entry.inc
+include native_root_msr.inc
+include native_root_nmi.inc
+include native_nmi_kick.inc
+include native_teardown.inc
+include native_call.inc
+include native_handoff.inc
+include native_nmi_guard.inc
 
 extern g_HvVmxOffFailureFlagsAsm:qword
 
@@ -23,6 +31,8 @@ PUBLIC HvHostException19
 PUBLIC HvHostException21
 PUBLIC HvVmExitEntryPoint
 PUBLIC HvRestoreStateAndReturn
+PUBLIC HvNativeRestoreMappingBegin
+PUBLIC HvNativeRestoreMappingEnd
 
 ; VMX-root exception evidence offsets. Keep these synchronized with the
 ; static_asserts on HvHostFaultRecord in common.h. The assembly path writes
@@ -39,20 +49,41 @@ HOST_FAULT_CR4    equ 038h
 HOST_FAULT_TSC    equ 040h
 
 ; error-code and no-error stubs normalize the no-IST root stack to:
-;   vector, error, RIP, CS, RFLAGS
-; the interrupted RSP is therefore the address immediately above RFLAGS.
+;   vector, error, RIP, CS, RFLAGS, old RSP, old SS
+; hardware saves the original RSP before aligning the interrupt stack
 ; Debug and breakpoint vectors deliberately keep the Windows handlers so KD
 ; remains usable while the VMX-root diagnostic IDT is active.
 
-; VMX-root NMI isolation stub.  Guest NMIs still execute natively because
-; pin-based NMI exiting is disabled.  This handler runs only when an NMI lands
-; during the short VMX-root window.  Do not call C/C++, touch VMCS state, or
-; use a scratch GPR here: a locked memory increment plus IRETQ keeps the
-; interrupted root context byte-for-byte intact while proving whether the
-; Windows NMI entry path is the reset trigger.
+; preserve root-window events until a checked guest or native handoff owns them
 HvHostNmi2 proc
     lock inc qword ptr [g_HvRootNmiCount]
+    NATIVE_SAVE_ROOT_NMI_GPRS
+    sub rsp, 10h
+    sidt fword ptr [rsp]
+    mov rax, [rsp + 2]
+    add rax, NATIVE_ROOT_NMI_OFFSET
+    NATIVE_LATCH_ROOT_NMI rootNmiCaptureFailed, rootNmiCaptured
+rootNmiCaptured:
+    sub rax, 40h
+    NATIVE_OBSERVE_GUARD_NMI rootNmiGuardIdle, rootNmiReturn, rootNmiCaptureFailed
+rootNmiGuardIdle:
+    lea r13, [rsp + 88h]
+    NATIVE_CHECK_LATE_NMI rootNmiReturn, rootNmiCaptureFailed, rootNmiLateDispatchBegin, rootNmiLateDispatchEnd, rootNmiLateResumeBegin, rootNmiLateResumeEnd, rootNmiLateLaunchBegin, rootNmiLateLaunchEnd
+    vmptrst qword ptr [rsp + 08h]
+    jc rootNmiCaptureFailed
+    jz rootNmiCaptureFailed
+    mov r8, [rsp + 08h]
+    NATIVE_ARM_NMI_ENTRY rootNmiCaptureFailed, rootNmiReturn, r12
+rootNmiReturn:
+    add rsp, 10h
+    NATIVE_RESTORE_ROOT_NMI_GPRS
     iretq
+rootNmiCaptureFailed:
+    lock inc qword ptr [g_HvRootNmiCaptureFailures]
+    cli
+rootNmiCapturePark:
+    hlt
+    jmp rootNmiCapturePark
 HvHostNmi2 endp
 
 HvHostException0 proc
@@ -101,8 +132,25 @@ HvHostException12 proc
 HvHostException12 endp
 
 HvHostException13 proc
+    NATIVE_RECOVER_ROOT_RDMSR hvHostGpAux, hvHostMsrRecovered
+hvHostGpAux:
+    NATIVE_RECOVER_ROOT_TSC_AUX hvHostGpFatal, hvHostMsrRecovered
+hvHostGpFatal:
+    NATIVE_POISON_GUARD_GP hvHostGpFatalReady, hvHostGpGuardBlocked
+hvHostGpFatalReady:
     push 13
     jmp HvHostExceptionCommon
+hvHostMsrRecovered:
+    NATIVE_POISON_GUARD_GP hvHostMsrGuardReady, hvHostGpGuardBlocked
+hvHostMsrGuardReady:
+    add rsp, 8
+    iretq
+hvHostGpGuardBlocked:
+    lock inc qword ptr [g_HvRootNmiCaptureFailures]
+    cli
+hvHostGpGuardBlockedLoop:
+    hlt
+    jmp hvHostGpGuardBlockedLoop
 HvHostException13 endp
 
 HvHostException14 proc
@@ -155,7 +203,7 @@ HvHostExceptionCommon:
     mov qword ptr [g_HvHostFaultRecord + HOST_FAULT_ERROR], rax
     mov rax, qword ptr [rsp + 10h]
     mov qword ptr [g_HvHostFaultRecord + HOST_FAULT_RIP], rax
-    lea rax, [rsp + 28h]
+    mov rax, qword ptr [rsp + 28h]
     mov qword ptr [g_HvHostFaultRecord + HOST_FAULT_RSP], rax
     mov rax, qword ptr [rsp + 20h]
     mov qword ptr [g_HvHostFaultRecord + HOST_FAULT_RFLAGS], rax
@@ -177,6 +225,7 @@ HvHostExceptionCommon:
     ; evidence or race a second bugcheck path against the original failure.
     and rsp, 0FFFFFFFFFFFFFFF0h
     sub rsp, 20h
+    call RestoreNativeSystemCr3ForFatal
     call HvHostExceptionBugCheck
 
 hvHostFaultAlreadyCommitted:
@@ -381,6 +430,26 @@ vmxHostMasksReady:
     call VmExitHandler
     add rsp, 20h
 
+    cmp qword ptr [rsp + CTX_HALT_VM], 0
+    je vmxAbortParkChecked
+    mov rcx, rsp
+    sub rsp, 20h
+    call PrepareNativeVmxAbortPark
+    add rsp, 20h
+    test rax, rax
+    jz vmxAbortParkChecked
+    sub rsp, 20h
+    vmptrst qword ptr [rsp + 10h]
+    jc vmxAbortParkControlFailure
+    jz vmxAbortParkControlFailure
+    mov r8, [rsp + 10h]
+    add rsp, 20h
+    NATIVE_DISPATCH_ABORT_PARK vmxHalt, vmxNestedAbortPark
+vmxAbortParkControlFailure:
+    add rsp, 20h
+    jmp vmxHalt
+vmxAbortParkChecked:
+
     ; Record the resume boundary while the host XSTATE/GPR contract is still
     ; active.  No C++ call may occur after the final guest restore because a
     ; normal Win64 callee may clobber every volatile guest register and XMM
@@ -394,6 +463,12 @@ vmxHostMasksReady:
     call HvTraceCurrentVcpuEvent
     add rsp, 20h
 vmxPreVmresumeTraceDone:
+HvResumeDeferredTeardown::
+
+    mov rcx, rsp
+    sub rsp, 20h
+    call PrepareNativeRootNmiEntry
+    add rsp, 20h
 
 vmxGuestStateCommit:
     ; The handler ran with the host XCR0/XSS contract. Restore the complete
@@ -492,31 +567,61 @@ vmExitDebugHoldDone:
     mov ecx, MSR_KERNEL_GS_BASE
     wrmsr
 
-    mov rax, [rsp + 1000h]
-    mov rcx, [rsp + 1008h]
-    mov rdx, [rsp + 1010h]
-    mov rbx, [rsp + 1018h]
-    mov rbp, [rsp + 1020h]
-    mov rsi, [rsp + 1028h]
-    mov rdi, [rsp + 1030h]
-    mov r8,  [rsp + 1038h]
-    mov r9,  [rsp + 1040h]
-    mov r10, [rsp + 1048h]
-    mov r11, [rsp + 1050h]
-    mov r12, [rsp + 1058h]
-    mov r13, [rsp + 1060h]
-    mov r14, [rsp + 1068h]
-    mov r15, [rsp + 1070h]
+    ; the private IDT owns entry control independently of guest registers
+    sub rsp, 20h
+    sidt fword ptr [rsp]
+    mov rax, [rsp + 2]
+    add rax, NATIVE_ENTRY_OFFSET
+    vmptrst qword ptr [rsp + 10h]
+    jc vmxEntryControlFailure
+    jz vmxEntryControlFailure
+    mov r8, [rsp + 10h]
+    add rsp, 20h
+rootNmiLateDispatchBegin::
+    NATIVE_ARM_NMI_ENTRY vmxNmiArmFailure, vmxNmiArmComplete
+vmxNmiArmComplete:
+    NATIVE_DISPATCH_ENTRY vmxHalt, vmxResumeGuest, vmxLaunchNestedGuest
+rootNmiLateDispatchEnd::
+
+vmxEntryControlFailure:
+    add rsp, 20h
+    jmp vmxHalt
+
+vmxLaunchNestedGuest:
+rootNmiLateLaunchBegin::
+    NATIVE_RESTORE_GPRS
+    vmlaunch
+rootNmiLateLaunchEnd::
+    jc vmxLaunchFailure
+    jz vmxLaunchFailure
+    jmp vmxLaunchFailure
+
+vmxResumeGuest:
+rootNmiLateResumeBegin::
+    NATIVE_RESTORE_GPRS
 
     ; Keep rsp at the GuestContext until VMRESUME has definitively succeeded.
     ; A failed VMRESUME returns in VMX root with the same stack pointer. This
     ; commit tail must remain free of calls after guest XSTATE/GPR restoration.
     vmresume
+rootNmiLateResumeEnd::
     jc vmxResumeFailure
     jz vmxResumeFailure
     ; Intel specifies CF/ZF for a VMRESUME failure.  Treat any unexpected
     ; return as failure as well; executing an arbitrary RET here is unsafe.
     jmp vmxResumeFailure
+
+vmxNmiArmFailure:
+    lock inc qword ptr [g_HvRootNmiCaptureFailures]
+    mov qword ptr [rsp + CTX_HALT_VM], 1
+    jmp vmxHalt
+
+vmxNestedAbortPark:
+    ; keep the virtual CPU stopped while root retains its private resources
+    cli
+vmxNestedAbortParkLoop:
+    hlt
+    jmp vmxNestedAbortParkLoop
 
 vmxAbort:
     test byte ptr [rsp + CTX_GUEST_CS], 3
@@ -556,6 +661,9 @@ vmxHaltHostMasksReady:
     shr rdx, 20h
     mov ecx, MSR_KERNEL_GS_BASE
     wrmsr
+    sub rsp, 20h
+    call RestoreNativeSystemCr3ForFatal
+    add rsp, 20h
     mov ecx, HV_TRACE_PRE_VMXOFF
     sub rsp, 20h
     call HvTraceCurrentVcpuEvent
@@ -638,6 +746,13 @@ vmxResumeFailure:
     ; choosing native teardown; only an invalid frame falls through to park.
     pushfq
     pop rbx                         ; preserve VMRESUME CF/ZF flags
+    xor r12d, r12d
+    jmp vmxEntryFailureHostState
+vmxLaunchFailure:
+    pushfq
+    pop rbx
+    mov r12d, 1
+vmxEntryFailureHostState:
     cmp byte ptr [g_XstateMode], XSTATE_SAVE_FXSAVE
     je vmxResumeFailureHostMasksReady
     mov rax, [rsp + HOST_XCR0_FRAME_SLOT]
@@ -660,8 +775,9 @@ vmxResumeFailureHostMasksReady:
     wrmsr
     mov rcx, rsp
     mov rdx, rbx
+    mov r8, r12
     sub rsp, 20h
-    call HandleVmResumeFailure
+    call HandleNativeVmEntryFailure
     add rsp, 20h
     mov ecx, HV_TRACE_VMRESUME_FAIL
     sub rsp, 20h
@@ -678,6 +794,7 @@ HvVmExitEntryPoint endp
 ; Called while tearing down a temporary guest handoff or an unload request.
 ; RCX = Pointer to GuestContext
 HvRestoreStateAndReturn proc
+HvNativeRestoreMappingBegin::
     ; The C++ handler calls this routine without returning when VMX is being
     ; torn down.  Copy every value needed after CR3 is changed into a spill
     ; area below the guest return frame.  The VM-exit context lives on the host
@@ -717,10 +834,14 @@ teardownHostMasksReady:
     cmp qword ptr [rbx + CTX_NATIVE_RESTORE], 0
     je restoreInvalid
     sub rsp, 20h
-    call MarkCurrentVcpuTearingDown
+    mov rcx, rbx
+    call PrepareCurrentVcpuTeardown
     add rsp, 20h
-    test al, al
-    jnz teardownMarkerAuthorized
+    NATIVE_DISPATCH_TEARDOWN_MARKER teardownMarkerInvalid, teardownMarkerAuthorized, teardownMarkerDeferred
+teardownMarkerDeferred:
+    NATIVE_RESTORE_DEFERRED_STACK
+    jmp HvResumeDeferredTeardown
+teardownMarkerInvalid:
     ; An authenticated VMCALL is not enough by itself.  If the stop
     ; rendezvous did not publish the one-shot owner token, leave through the
     ; diagnostic park path instead of manufacturing a native IRET frame.
@@ -781,10 +902,6 @@ restoreRipCanonicalCompare:
     and ecx, 3
     cmp eax, ecx
     jne restoreInvalid
-    ; The frame/spill calculations below subtract from GuestRsp.  Reject a
-    ; low value before selecting the ring-specific frame layout.
-    cmp r11, 128h
-    jb restoreInvalid
     cmp eax, 0
     je restoreRing0
     ; The native teardown callback always runs at CPL0.  There is no safe
@@ -796,52 +913,11 @@ restoreRipCanonicalCompare:
     ; and SS, even when returning to CPL0. Build the complete five-qword frame
     ; so the native VMCALL continuation receives its original stack pointer.
 restoreRing0:
-    lea r8, [r11 - 28h]                   ; complete 64-bit IRETQ frame
-    lea r9, [r8 - 100h]                   ; guest stack spill area
-
-    ; Subtracting from a canonical RSP can cross the sign boundary or wrap.
-    ; Validate both derived addresses and their ordering before the first
-    ; guest-stack store. Canonicality does not prove page presence; the
-    ; teardown contract must keep this kernel stack mapped under both CR3s.
-    mov rax, r8
-    mov rdx, rax
     movzx ecx, byte ptr [g_LinearAddressBits]
-    cmp ecx, 57
-    je restoreFrameCanonical57
-    shl rdx, 10h
-    sar rdx, 10h
-    jmp short restoreFrameCanonicalCompare
-restoreFrameCanonical57:
-    shl rdx, 7
-    sar rdx, 7
-restoreFrameCanonicalCompare:
-    cmp rdx, rax
-    jne restoreInvalid
-    mov rax, r9
-    mov rdx, rax
-    movzx ecx, byte ptr [g_LinearAddressBits]
-    cmp ecx, 57
-    je restoreSpillCanonical57
-    shl rdx, 10h
-    sar rdx, 10h
-    jmp short restoreSpillCanonicalCompare
-restoreSpillCanonical57:
-    shl rdx, 7
-    sar rdx, 7
-restoreSpillCanonicalCompare:
-    cmp rdx, rax
-    jne restoreInvalid
-    cmp r8, r11
-    ja restoreInvalid
-    cmp r9, r8
-    ja restoreInvalid
+    NATIVE_CALL_DERIVE_AREAS restoreInvalid, ecx
 
 restoreFrameReady:
-    mov [r8 + 00h], r14                   ; RIP
-    mov [r8 + 08h], r12                   ; CS
-    mov [r8 + 10h], r15                   ; RFLAGS
-    mov [r8 + 18h], r11                   ; RSP
-    mov [r8 + 20h], r13                   ; SS (may be null at CPL0)
+    NATIVE_CALL_WRITE_IRET
 
     mov rax, [r10 + CTX_RAX]
     mov [r9 + RST_RAX], rax
@@ -876,8 +952,6 @@ restoreFrameReady:
 
     mov rax, [r10 + CTX_GUEST_CR3]
     mov [r9 + RST_CR3], rax
-    mov rax, [r10 + CTX_GUEST_CR4]
-    mov [r9 + RST_CR4], rax
     mov rax, [r10 + CTX_GUEST_CR0]
     mov [r9 + RST_CR0], rax
     mov [r9 + RST_GUEST_RSP], r11
@@ -897,6 +971,9 @@ restoreFrameReady:
     mov word ptr [r9 + RST_GDTR_LIMIT], dx
     mov rdx, [rax + NATIVE_DATA_SELECTORS]
     mov [r9 + RST_DATA_SELECTORS], rdx
+    lea r12, [rax + NATIVE_HANDOFF_AFTER_IMAGE]
+    NATIVE_LOAD_SEALED_HANDOFF r12, r13, r10, restoreInvalid
+    mov [r9 + RST_CR4], rax
     mov rsi, r8
     mov rbp, r9
 
@@ -911,8 +988,7 @@ restoreFrameReady:
     test al, al
     jz teardownVmclearFailed
     vmxoff
-    jc teardownVmxoffFailed
-    jz teardownVmxoffFailed
+    NATIVE_RECORD_VMXOFF r12, r13, teardownVmxoffFailed, teardownReceiptFailed
     mov r10, rbx
     mov ecx, HV_TRACE_POST_VMXOFF
     sub rsp, 20h
@@ -1072,15 +1148,26 @@ restoreGuestCetDone:
     mov rax, [r9 + RST_CR0]
     mov cr0, rax
     mov rax, [r9 + RST_CR4]
-    btr rax, 0Dh
     mov cr4, rax
+    mov rdx, cr4
+    NATIVE_RECORD_CR4_RESTORE r12, r13, rdx, rax, teardownReceiptFailed
+IF KNHV_NATIVE_HOST_MEMORY
+    ; use the opposite PGE value until CR3 is installed so the final transition flushes all PCIDs
+    btc rax, 7
+    mov cr4, rax
+ENDIF
     mov rax, [r9 + RST_CR3]
     mov cr3, rax
+IF KNHV_NATIVE_HOST_MEMORY
+    mov rax, cr4
+    btc rax, 7
+    mov cr4, rax
+ENDIF
 
     ; Never dereference r10/r9 after CR3 changes.  r8 still points to the
     ; guest frame and is therefore used to derive the guest spill pointer.
     mov rsp, r8
-    lea r11, [rsp - 100h]
+    NATIVE_CALL_SPILL_FROM_FRAME r11, rsp
 
     mov rax, [r11 + RST_RAX]
     mov rcx, [r11 + RST_RCX]
@@ -1098,6 +1185,14 @@ restoreGuestCetDone:
     mov r15, [r11 + RST_R15]
     mov r11, [r11 + RST_R11]
     iretq
+
+teardownReceiptFailed:
+    ; VMXOFF already succeeded, so this path must not touch VMCS or retry VMXOFF
+    cli
+    NATIVE_FAIL_HANDOFF r12
+teardownReceiptFailedLoop:
+    hlt
+    jmp teardownReceiptFailedLoop
 
 teardownVmxoffFailed:
     ; VMXOFF failed, so VMX root and the host stack are still authoritative.
@@ -1241,6 +1336,7 @@ restoreInvalidBugCheck:
 restoreInvalidLoop:
     hlt
     jmp restoreInvalidLoop
+HvNativeRestoreMappingEnd::
 HvRestoreStateAndReturn endp
 
 end

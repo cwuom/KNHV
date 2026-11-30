@@ -1,9 +1,29 @@
 #pragma once
 
 #include "knhv_nested.h"
+#include "knhv_native_invalidation.h"
 
 namespace knhv {
+struct NestedEntryCoordinator;
+struct NestedEntryTicket;
 namespace nested_internal {
+
+enum class NativeEntryDecision : u32 { Ready, InvalidControl, InvalidHost, Unsupported, Failure };
+
+struct NativeOperandContext {
+    // one fresh context keeps operand faults separate from the synthetic completion ABI
+    void* context = nullptr;
+    bool (*read_linear)(void*, u64, void*, u32) = nullptr;
+    bool (*write_linear_u64)(void*, u64, u64) = nullptr;
+    bool (*read_region)(void*, u64, u32*) = nullptr;
+    bool failed = false;
+    NativeEntryDecision (*validate_entry)(void*, const NestedVcpu&, const NestedVmcs12&) = nullptr;
+    bool (*read_entry_interruptibility)(void*, u64&) = nullptr;
+    NativeInvalidationDisposition (*invalidate)(void*, const NativeInvalidationRequest&) = nullptr;
+};
+
+NestedResult DispatchNestedPreparedWithOperands(NestedEntryCoordinator& owner,
+    const VmxInstruction* instruction, NestedEntryTicket& ticket, NativeOperandContext* operands);
 
 struct FieldRule {
     u32 encoding;
@@ -33,6 +53,10 @@ bool IsAlignedPage(u64 value);
 bool ReadLinear(const NestedMemory& memory, u64 linear, void* buffer,
                 u32 length, u32 access);
 bool WriteLinearU64(const NestedMemory& memory, u64 linear, u64 value);
+bool ReadOperandLinear(const NestedVcpu& vcpu, u64 linear, void* buffer,
+                       u32 length, NativeOperandContext* operands);
+bool WriteOperandU64(const NestedVcpu& vcpu, u64 linear, u64 value, NativeOperandContext* operands);
+bool ReadOperandRegion(NativeOperandContext& operands, u64 physical, u32* revision);
 bool TranslateLinear(const NestedMemory& memory, u64 linear, u32 access,
                      u64* guest_physical);
 
@@ -47,6 +71,8 @@ NestedResult MakeVmfailByCurrentVmcs(NestedVcpu* vcpu,
                                      u32 instruction_error,
                                      u32 instruction_length);
 bool AdvanceNestedGeneration(NestedVcpu* vcpu);
+NestedResult DispatchNestedInstructionWithoutEntryCommit(
+    NestedVcpu* vcpu, const VmxInstruction* instruction, NativeOperandContext* operands = nullptr);
 NestedResult GenerationExhausted(NestedVcpu* vcpu, u32 instruction_length);
 
 enum class VmxRegionStatus : u32 {
@@ -54,6 +80,7 @@ enum class VmxRegionStatus : u32 {
     InvalidAddress,
     InvalidRevision,
     VmxonPointer,
+    OperandFault,
 };
 
 enum class EntryValidationStatus : u32 {
@@ -64,7 +91,7 @@ enum class EntryValidationStatus : u32 {
 };
 
 VmxRegionStatus CheckVmxRegion(NestedVcpu* vcpu, u64 operand_linear,
-                               u64* region_gpa, bool check_revision);
+                               u64* region_gpa, bool check_revision, NativeOperandContext* operands = nullptr);
 
 NestedVmcs12* FindVmcs(NestedVcpu* vcpu, u64 region_gpa);
 const NestedVmcs12* FindVmcs(const NestedVcpu* vcpu, u64 region_gpa);

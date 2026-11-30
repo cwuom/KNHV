@@ -296,8 +296,8 @@ void CheckProbeControlPlan(TestState& state) {
               plan.controls.primary_controls == (kVmxPrimaryActivateSecondary |
                   (1U << 6U) | (1U << 7U) | (1U << 24U)) &&
               plan.controls.secondary_controls == kVmxSecondaryEnableEpt &&
-              plan.controls.entry_controls == ((1U << 9U) | (1U << 12U) | (1U << 15U)) &&
-              plan.controls.exit_controls == ((1U << 8U) | (1U << 9U) | (1U << 21U)) &&
+              plan.controls.entry_controls == ((1U << 2U) | (1U << 9U) | (1U << 12U) | (1U << 15U)) &&
+              plan.controls.exit_controls == ((1U << 2U) | (1U << 8U) | (1U << 9U) | (1U << 21U)) &&
               plan.controls.tertiary_controls == 0);
     const auto previous = plan;
     const auto rejects = [&](const VmxCapabilitySample& capability, u64 generation, u32 cpu) {
@@ -322,8 +322,13 @@ void CheckProbeControlPlan(TestState& state) {
           rejects(forced, 9, 3));
     forced = sample;
     forced.entry_controls.mandatory_one |= 1U << 2U;
-    Check(state, "legacy default-one debug loading is active and needs its own state",
-          rejects(forced, 9, 3));
+    Check(state, "legacy default-one debug loading uses the explicit probe debug state",
+          BuildVmxProbeControlPlan(forced, 9, 3, plan) &&
+              (plan.controls.entry_controls & (1U << 2U)) != 0);
+    unavailable = sample;
+    unavailable.entry_controls.allowed_one &= ~(1U << 2U);
+    Check(state, "hardware probe requires explicit guest debug-state loading",
+          rejects(unavailable, 9, 3));
 }
 
 void CheckSampleContract(TestState& state) {

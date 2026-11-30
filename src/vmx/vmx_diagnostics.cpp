@@ -1,6 +1,9 @@
 // VMCS diagnostics and first-exit proof helpers
 
 #include "vmm_internal.h"
+#include "nested_vmx_internal.h"
+#include "knhv_debugctl_capability.h"
+#include "knhv_native_nested_release.h"
 
 extern "C" PDRIVER_OBJECT g_HvDriverObject;
 bool VmxOk(u64 rflags) {
@@ -229,14 +232,6 @@ bool IsFixedCrValueValid(u64 value, u32 fixed0Msr,
            (value & fixed0) == fixed0 && (value & ~fixed1) == 0;
 }
 
-u64 GetCr4GuestHostMask() {
-    // A live Windows kernel has already committed its CR4 contract before
-    // this driver loads. Keeping both guest and host masks at zero avoids
-    // trapping ordinary CR4 updates or synthesizing a view
-    // that differs from the native coordinator processor.
-    return 0;
-}
-
 bool IsCanonical(u64 value) {
     // Windows normally uses 48-bit virtual addresses, but recent Intel
     // systems can enable LA57.  Use the architectural linear-address width
@@ -298,6 +293,11 @@ bool PrepareVmxHostIdt(VcpuContext* vcpu, u64 nativeIdtBase,
     if (!vcpu || !vcpu->VmxHostIdt || !IsCanonical(nativeIdtBase)) {
         return false;
     }
+    if (!knhv::IsNativeVmEntryControlValid(*NativeEntryControl(*vcpu),
+            reinterpret_cast<u64>(vcpu), vcpu->VmcsPhys)) return false;
+    if (!knhv::IsNativeRootNmiControlValid(*NativeRootNmiControl(*vcpu),
+            reinterpret_cast<u64>(vcpu), vcpu->VmxHostIdtBase, cpuId)) return false;
+    if (!knhv::IsNativeNmiGuardIdle(*NativeNmiGuardState(*vcpu), MakeNativeNmiGuardBase(*vcpu, cpuId))) return false;
 
     constexpr SIZE_T kMinimumExceptionIdtBytes = 32 * sizeof(HvIdtGate64);
     SIZE_T copyBytes = static_cast<SIZE_T>(nativeIdtLimit) + 1;
@@ -313,12 +313,7 @@ bool PrepareVmxHostIdt(VcpuContext* vcpu, u64 nativeIdtBase,
     // synchronous exception targets that can hide a VMX-root failure behind a
     // reset or a recursive kernel exception on the private host stack.
     SetVmxHostIdtHandler(&idt[0], HvHostException0);
-    // a VMX-root NMI must not fall straight into the Windows NMI entry path.
-    // Consume only NMIs that arrive
-    // while this processor is already in VMX root, count them, and return.
-    // Guest NMIs are unaffected because NMI exiting remains disabled. Once
-    // this proves or disproves the root-NMI hypothesis, the diagnostic sink
-    // can be replaced with proper guest NMI reinjection.
+    // keep root events in the owning LP record until guest or native handoff
     SetVmxHostIdtHandler(&idt[2], HvHostNmi2);
     SetVmxHostIdtHandler(&idt[5], HvHostException5);
     SetVmxHostIdtHandler(&idt[6], HvHostException6);
@@ -375,17 +370,12 @@ bool IsValidDebugctl(u64 value) {
 }
 
 u64 GetDebugctlCapabilityMask() {
-    u64 mask = kDebugctlArchitecturalMask;
-    int regs[4] = {};
-    __cpuid(regs, 0);
-    if (static_cast<u32>(regs[0]) < 7) {
-        return mask & ~IA32_DEBUGCTL_BUS_LOCK_DETECT;
-    }
-    __cpuidex(regs, 7, 0);
-    if ((static_cast<u32>(regs[3]) & (1U << 24)) == 0) {
-        mask &= ~IA32_DEBUGCTL_BUS_LOCK_DETECT;
-    }
-    return mask;
+    auto cpuid = [](u32 leaf, u32 subleaf, u32 (&registers)[4]) {
+        int raw[4]{};
+        __cpuidex(raw, static_cast<int>(leaf), static_cast<int>(subleaf));
+        for (u32 index = 0; index < 4; ++index) registers[index] = static_cast<u32>(raw[index]);
+    };
+    return knhv::CaptureNativeDebugctlMask(cpuid, kDebugctlArchitecturalMask);
 }
 
 bool IsValidCr3(u64 value, u64 cr4 = __readcr4()) {
@@ -482,10 +472,8 @@ bool IsValidGuestState(const GuestContext* c) {
         return false;
     }
 
-    // The restore path writes the complete five-word 64-bit IRETQ frame and
-    // its private spill below RSP. Reject values that would underflow it or point
-    // at the low, unmapped portion of the address space. A kernel-mode Windows
-    // stack is always well above this floor; this is intentionally conservative.
+    // keep native control flow out of low memory; the marker separately binds
+    // the exact call site and checks its complete fixed stack allocation
     if (c->GuestRsp < 0x200 || c->GuestRip < 0x10000) return false;
 
     // CR3 may carry a PCID in bits 11:0 when CR4.PCIDE is set (Windows uses
@@ -938,12 +926,15 @@ void RequestAuthenticatedUnload(GuestContext* c,
     if (!guestStateValid) {
         rejectMask |= HvNativeTeardownRejectGuestState;
     }
+    const auto nestedRelease = vcpu != nullptr ? ClassifyNativeNestedExecution(*vcpu) : knhv::NativeNestedReleaseDisposition::Invalid;
+    if (nestedRelease == knhv::NativeNestedReleaseDisposition::Active) rejectMask |= HvNativeTeardownRejectNestedOwner;
+    else if (nestedRelease != knhv::NativeNestedReleaseDisposition::Released) rejectMask |= HvNativeTeardownRejectNestedState;
     if (vcpu) {
         InterlockedExchange(&vcpu->NativeTeardownRejectMask,
                             static_cast<LONG>(rejectMask));
     }
     if (authenticatedUnload && descriptorContractSafe && noPendingEvent &&
-        guestStateValid) {
+        guestStateValid && nestedRelease == knhv::NativeNestedReleaseDisposition::Released) {
         *reinterpret_cast<u64*>(reinterpret_cast<u8*>(c) +
             VMEXIT_NATIVE_RESTORE_OFFSET) =
                 reinterpret_cast<u64>(&vcpu->NativeRestoreState);
@@ -954,7 +945,8 @@ void RequestAuthenticatedUnload(GuestContext* c,
             static_cast<u32>(HvNativeTeardownRejectVmcsRead) |
             static_cast<u32>(HvNativeTeardownRejectGuestState) |
             static_cast<u32>(HvNativeTeardownRejectCpl) |
-            static_cast<u32>(HvNativeTeardownRejectParameters);
+            static_cast<u32>(HvNativeTeardownRejectParameters) |
+            static_cast<u32>(HvNativeTeardownRejectNestedState);
         // A normal stop request can arrive while the guest has a transient
         // interruptibility, event-delivery, or descriptor state that cannot be
         // reproduced by the native IRET handoff. Resume and retry those cases.
@@ -1019,5 +1011,61 @@ extern "C" ULONG HandleVmResumeFailure(GuestContext* c, u64 resumeFlags) {
     // first VMCS image while VMX is still active and let the assembly fatal
     // path leave VMX without manufacturing an IRETQ return.
     HvCaptureFatalSnapshotPreVmxoff(c);
+    return 0;
+}
+
+namespace {
+struct NativePhysicalFailureOps {
+    VcpuContext& cpu;
+    u64 kind;
+
+    bool Identity() const {
+        const auto& entry = *cpu.NativeEntry;
+        const auto* control = NativeEntryControl(cpu);
+        return entry.coordinator.vcpu == cpu.NestedState && HasNativeVmxMsrData(cpu) &&
+            entry.coordinator.logical_index == CurrentProcessorIndex() && entry.vmcs02_active &&
+            entry.continuation_valid && entry.programming.Succeeded() && entry.physical_launched == (kind == 0) &&
+            knhv::ValidatePreparedNestedEntry(entry.coordinator, entry.ticket) &&
+            control != nullptr && control->sequence == entry.ticket.sequence &&
+            control->original_vmcs == cpu.VmcsPhys && control->expected_vmcs == cpu.NativeVmcs02Phys;
+    }
+    bool ReadCurrent(u64& frame) const { return VmxOk(HvVmPtrSt(&frame)); }
+    bool ReadField(u32 field, u64& value) const { return VmReadChecked(field, &value); }
+};
+}  // namespace
+
+extern "C" ULONG HandleNativeVmEntryFailure(GuestContext* context, u64 flags, u64 entryKind) {
+    const u32 cpu = CurrentProcessorIndex();
+    if (!g_VcpuData || cpu >= g_ProcessorCount) {
+        if (context) { context->AbortVm = 0; context->HaltVm = 1; }
+        return 0;
+    }
+    auto& vcpu = g_VcpuData[cpu];
+    const auto* control = NativeEntryControl(vcpu);
+    u64 current = 0;
+    if (entryKind == 0 && control != nullptr && VmxOk(HvVmPtrSt(&current)) &&
+        knhv::IsNativeVmEntryControlValid(*control, reinterpret_cast<u64>(&vcpu), current) &&
+        control->phase == knhv::NativeVmEntryPhase::Root01) {
+        return HandleVmResumeFailure(context, flags);
+    }
+    // physical L0 entry errors must not become fabricated L1 instruction errors
+    vcpu.LastVmResumeFlags = flags;
+    vcpu.LastVmInstructionRflags = flags;
+    vcpu.LastVmInstructionError = 0;
+    ClearVmcsDiagnosticValidity(&vcpu, HvVmcsValidityVmInstructionError);
+    if (vcpu.NativeEntry != nullptr && control != nullptr) {
+        auto& entry = *vcpu.NativeEntry;
+        NativePhysicalFailureOps ops{vcpu, entryKind};
+        entry.physical_failure = knhv::CaptureNativePhysicalEntryFailure(ops, *control, reinterpret_cast<u64>(&vcpu), flags, entryKind);
+        if (entry.physical_failure.status == knhv::NativePhysicalFailureStatus::Captured && entry.physical_failure.error_read) {
+            vcpu.LastVmInstructionError = entry.physical_failure.instruction_error;
+            SetVmcsDiagnosticValidity(&vcpu, HvVmcsValidityVmInstructionError);
+        }
+        entry.coordinator.quarantined = true;
+    }
+    vcpu.LastExitAction = kExitActionHalt;
+    if (context) { context->AbortVm = 0; context->HaltVm = 1; }
+    FailFirstExitProbeAtFatalBoundary(&vcpu, cpu);
+    HvCaptureFatalSnapshotPreVmxoff(context);
     return 0;
 }

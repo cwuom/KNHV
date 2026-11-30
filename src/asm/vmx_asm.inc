@@ -1,7 +1,10 @@
 ; shared MASM declarations and architectural offsets
 ; keep this file free of procedures so every assembly module can include it
 
+IFNDEF KNHV_ASM_NO_RUNTIME_EXTERNS
 extern VmExitHandler:proc
+extern PrepareNativeRootNmiEntry:proc
+extern PrepareNativeVmxAbortPark:proc
 extern PrepareHvCallback:proc
 extern g_HvLaunchAssemblyEntered:dword
 extern g_HvLaunchGuestEntered:dword
@@ -18,17 +21,22 @@ extern HvFailVmcsClear:proc
 extern MarkCurrentVcpuLaunched:proc
 extern MarkCurrentVcpuParked:proc
 extern MarkCurrentVcpuTearingDown:proc
+extern PrepareCurrentVcpuTeardown:proc
 extern MarkCurrentVcpuStopped:proc
 extern HandleVmResumeFailure:proc
+extern HandleNativeVmEntryFailure:proc
 extern HvFatalBugCheck:proc
 extern HvHostExceptionBugCheck:proc
+extern RestoreNativeSystemCr3ForFatal:proc
 extern g_HvHostFaultRecord:byte
 extern g_HvRootNmiCount:qword
+extern g_HvRootNmiCaptureFailures:qword
 extern g_LinearAddressBits:byte
 extern g_CetVmcsEnabled:byte
 extern g_XsavesEnabled:byte
 extern g_XstateMode:byte
 extern g_XsavesMask:qword
+ENDIF
 
 MSR_FS_BASE     equ 0C0000100h
 MSR_GS_BASE     equ 0C0000101h
@@ -123,10 +131,8 @@ HOST_XSS_FRAME_SLOT   equ 01170h
 HOST_DR7_FRAME_SLOT   equ 01158h
 HOST_DEBUGCTL_FRAME_SLOT equ 01160h
 
-; HvRestoreStateAndReturn stages state in a 100h-byte spill below the
-; five-qword 64-bit IRETQ frame so it cannot overlap the active guest stack.
-; The stack pointer itself remains the only address used after loading guest
-; CR3, so the host VM-exit stack is never dereferenced there
+; the fixed VMCALL allocation owns the return frame below its register spill
+; after CR3 changes the frame stack pointer alone locates the saved registers
 RST_RAX         equ 000h
 RST_RCX         equ 008h
 RST_RDX         equ 010h

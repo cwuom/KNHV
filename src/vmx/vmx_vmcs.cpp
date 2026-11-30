@@ -1,6 +1,8 @@
 // VMCS construction and architectural state validation
 
 #include "vmm_internal.h"
+#include "knhv_native_host_state.h"
+#include "knhv_vmx_arch.h"
 
 extern "C" PDRIVER_OBJECT g_HvDriverObject;
 // VMCS Setup
@@ -97,9 +99,10 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
     const u16 fsSelector = GetFs();
     const u16 gsSelector = GetGs();
     const u64 hostCr0 = __readcr0();
-    const u64 hostCr4 = __readcr4();
+    const u64 sourceCr4 = __readcr4();
+    const u64 hostCr4 = knhv::SelectNativeRootCr4(sourceCr4, KNHV_NATIVE_HOST_MEMORY != 0);
     const u64 guestCr0 = AdjustCr0(hostCr0);
-    const u64 guestCr4 = AdjustCr4(hostCr4);
+    const u64 guestCr4 = AdjustCr4(sourceCr4);
     const u64 rawHostCr3 = Vcpu->HostCr3;
     const u64 rawGuestCr3 = __readcr3();
     const u64 hostCr3 = NormalizeCr3(rawHostCr3, hostCr4);
@@ -167,9 +170,7 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
                            hostEfer, pat);
         return false;
     }
-    // capture CET state once on the owning processor and reuse it for both
-    // VMCS sides. This keeps the host and initial guest state coherent while
-    // reuse the per-processor snapshot for both sides of the VMCS.
+    // the Windows snapshot stays intact while owned root uses an independent CET state
     u64 hostSCet = 0;
     u64 hostSsp = 0;
     u64 hostPl1Ssp = 0;
@@ -200,6 +201,19 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
                                hostSCet, hostSsp);
             return false;
         }
+    }
+    knhv::NativeCetStatePair cetState{};
+    const knhv::NativeCetState sourceCet{sourceCr4, hostSCet, hostSsp, hostInterruptSspTable};
+    u64 cr4Fixed0 = 0;
+    u64 cr4Fixed1 = 0;
+    // the optional nested diagnostic sample cannot gate baseline VMCS setup
+    if (((sourceCr4 & CR4_CET) != 0 && !g_CetVmcsEnabled) ||
+        !ReadMsrSafe(MSR_IA32_VMX_CR4_FIXED0, &cr4Fixed0) ||
+        !ReadMsrSafe(MSR_IA32_VMX_CR4_FIXED1, &cr4Fixed1) ||
+        !knhv::BuildNativeCetStatePair(sourceCet, KNHV_NATIVE_HOST_MEMORY != 0,
+            cr4Fixed0, cr4Fixed1, cetState)) {
+        PublishVmcsFailure(mutableVcpu, HvVmcsFailureControlPolicy, sourceCr4, hostCr4);
+        return false;
     }
     const u64 guestEfer = hostEfer;
     const u64 guestPat = pat;
@@ -353,6 +367,8 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
     mutableVcpu->HostCsAr = csAr;
     mutableVcpu->HostSsAr = ssAr;
     InterlockedExchange(&mutableVcpu->NativeTeardownSafe, 1);
+    if (!ConfigureNativeHostMemoryCpu(*mutableVcpu, cpuId, hostCr0, hostCr3,
+                                     hostCr4, pat, gsBase)) return false;
 
     // Host State Configuration
     SetVmcsSetupPhase(mutableVcpu, VmcsSetupPhaseHostState);
@@ -392,12 +408,11 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
     }
 
     // CET supervisor state is loaded by VM-exit/VM-entry controls rather than
-    // by XSAVES. Keep the host and initial guest copies identical; later
-    // guest WRMSR operations update the guest VMCS fields in the exit handler.
+    // by XSAVES; owned root uses its own CET state while guest keeps Windows state
     if (g_CetVmcsEnabled) {
-        if (!VmWriteChecked(HOST_S_CET, hostSCet) ||
-            !VmWriteChecked(HOST_SSP, hostSsp) ||
-            !VmWriteChecked(HOST_INTR_SSP_TABLE, hostInterruptSspTable)) {
+        if (!VmWriteChecked(HOST_S_CET, cetState.root.s_cet) ||
+            !VmWriteChecked(HOST_SSP, cetState.root.ssp) ||
+            !VmWriteChecked(HOST_INTR_SSP_TABLE, cetState.root.interrupt_ssp_table)) {
             return false;
         }
     }
@@ -474,9 +489,9 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
     VmWriteChecked(GUEST_PAT, guestPat);
     VmWriteChecked(HOST_PAT, pat);
 
-    const u64 guestSCet = hostSCet;
-    const u64 guestSsp = hostSsp;
-    const u64 guestInterruptSspTable = hostInterruptSspTable;
+    const u64 guestSCet = cetState.guest.s_cet;
+    const u64 guestSsp = cetState.guest.ssp;
+    const u64 guestInterruptSspTable = cetState.guest.interrupt_ssp_table;
     if (g_CetVmcsEnabled) {
         if (!VmWriteChecked(GUEST_S_CET, guestSCet) ||
             !VmWriteChecked(GUEST_SSP, guestSsp) ||
@@ -591,19 +606,11 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
     }
     mutableVcpu->PrimaryControlsCapability = primaryControlsCapability;
 
-    u32 pinCtl = AdjustControls(0, pinCtlMsr);
-    // Intel requires a few reserved pin bits to be one (normally 0x16).
-    // Only reject controls that cause exits or require interrupt injection;
-    // rejecting the mandatory mask would make VMX fail on mainstream CPUs.
-    constexpr u32 pinExitControls = PIN_BASED_EXTERNAL_INTERRUPT_EXITING |
-                                     PIN_BASED_NMI_EXITING |
-                                     PIN_BASED_VIRTUAL_NMIS |
-                                     PIN_BASED_PREEMPTION_TIMER |
-                                     PIN_BASED_POSTED_INTERRUPTS;
+    u64 pinControlsCapability = 0;
+    u32 pinCtl = 0;
     const u32 pinMandatoryOn = ControlMandatoryOn(pinCtlMsr);
-    if ((pinMandatoryOn & ~VMX_PINBASED_MANDATORY_ON) != 0 ||
-        (pinCtl & pinExitControls) != 0 ||
-        (pinCtl & ~VMX_PINBASED_MANDATORY_ON) != 0) {
+    if (!ReadMsrSafe(pinCtlMsr, &pinControlsCapability) ||
+        !knhv::BuildNativeRootNmiPins(pinControlsCapability, primaryControlsCapability, pinCtl)) {
         PublishVmcsFailure(mutableVcpu, HvVmcsFailureControlPolicy,
                            pinCtl, pinMandatoryOn);
         return false;
@@ -862,8 +869,7 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
     }
     if (!VmWriteChecked(CONTROL_VM_ENTRY_CONTROLS, entryCtl)) return false;
 
-    // Preserve the live Windows CR contract. With both masks zero, the
-    // read-shadow fields are inactive and no CR0/CR4 write is synthesized.
+    // root retains physical VMXE while Windows keeps its original virtual value
     VmWriteChecked(GUEST_CR0, guestCr0);
     VmWriteChecked(GUEST_CR4, guestCr4);
 
@@ -871,7 +877,7 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
     VmWriteChecked(CONTROL_CR0_READ_SHADOW, 0ULL);
 
     const u64 cr4GuestHostMask = GetCr4GuestHostMask();
-    const u64 cr4ReadShadow = 0;
+    const u64 cr4ReadShadow = knhv::NativeCr4ReadShadow(Vcpu->OriginalCr4);
     VmWriteChecked(CONTROL_CR4_GUEST_HOST_MASK, cr4GuestHostMask);
     VmWriteChecked(CONTROL_CR4_READ_SHADOW, cr4ReadShadow);
 
@@ -1198,12 +1204,12 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
                 success = false;
             } else {
                 valuesMatch &= VmcsValueMatches(
-                    mutableVcpu, HOST_S_CET, vmcsHostSCet, hostSCet, ~0ULL);
+                    mutableVcpu, HOST_S_CET, vmcsHostSCet, cetState.root.s_cet, ~0ULL);
                 valuesMatch &= VmcsValueMatches(
-                    mutableVcpu, HOST_SSP, vmcsHostSsp, hostSsp, ~0ULL);
+                    mutableVcpu, HOST_SSP, vmcsHostSsp, cetState.root.ssp, ~0ULL);
                 valuesMatch &= VmcsValueMatches(
                     mutableVcpu, HOST_INTR_SSP_TABLE,
-                    vmcsHostInterruptSspTable, hostInterruptSspTable, ~0ULL);
+                    vmcsHostInterruptSspTable, cetState.root.interrupt_ssp_table, ~0ULL);
                 valuesMatch &= VmcsValueMatches(mutableVcpu, GUEST_S_CET,
                                                  vmcsGuestSCet, guestSCet,
                                                  ~0ULL);
@@ -1220,6 +1226,13 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
     if (readbackComplete) {
         SetVmcsDiagnosticValidity(mutableVcpu,
                                   HvVmcsValidityVmcsReadback);
+    }
+    if (success) {
+        auto* nmi = NativeNmiDeliveryState(*Vcpu);
+        const auto binding = MakeNativeNmiBinding(*Vcpu, cpuId, 0);
+        success = nmi != nullptr && knhv::SealNativeNmiWindowCapabilities(
+            *nmi, binding, pinControlsCapability, primaryControlsCapability);
+        if (!success) PublishVmcsFailure(mutableVcpu, HvVmcsFailureControlPolicy, pinCtl, procCtl);
     }
     KNHV_VERBOSE_PRINT("[KNHV] CPU %u VMCS setup %s: guest_cr3=0x%llX "
                      "guest_rsp=0x%llX guest_rip=0x%llX guest_rflags=0x%llX "

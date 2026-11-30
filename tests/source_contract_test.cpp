@@ -411,9 +411,9 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               Contains(instructions, "kVmxFeatureInvept") &&
               Contains(instructions, "kNestedInvvpidAllContexts") &&
               Contains(nested_model_test, "masks EPT invalidation"));
-    Check(state, "native nested bridge publishes VMX status flags",
-          Contains(native_bridge, "VmWriteChecked(GUEST_RFLAGS,") &&
-              Contains(native_bridge, "context->Rflags") &&
+    Check(state, "native nested bridge publishes verified VMX completion and status flags",
+          Contains(native_bridge, "return knhv_native::CompleteNativeVmxInstruction(") &&
+              Contains(native_bridge, "vcpu->NestedLastRflags = result.rflags;") &&
               Contains(native_bridge, "context->HaltVm = 1"));
     Check(state, "native nested bridge does not use host mappings as guest backing",
           !Contains(native_bridge, "MmGetPhysicalAddress(") &&
@@ -421,11 +421,10 @@ void CheckNestedImplementation(const fs::path& root, TestState& state) {
               !Contains(native_bridge, "MmIsAddressValid("));
     Check(state, "native nested bridge rejects absent backing before dispatch",
           ContainsInOrder(native_bridge,
-              {"DecodeInstruction(", "memory.translate == nullptr",
-               "memory.read == nullptr", "memory.write == nullptr",
+              {"DecodeInstruction(", "BeginNativeOperand(",
                "HvStatus::NestedUnavailable", "RecordNestedResult(",
                "InjectGuestException(context, 6, false);", "return false;",
-               "DispatchNestedInstruction("}));
+               "DispatchNestedPreparedWithOperands("}));
     Check(state, "nested EPT paths validate the complete EPTP encoding",
           Contains(instructions, "DecodeEptPointer") &&
               Contains(arch_rules, "DecodeEptPointer") &&

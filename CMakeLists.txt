@@ -127,6 +127,10 @@ option(KNHV_BUILD_EVIDENCE_TOOL
        "Build the host-only target evidence package tool" ON)
 option(KNHV_FAULT_INJECTION
        "Enable deterministic launch fault injection for isolated tests" OFF)
+option(KNHV_RUN_NATIVE_L2_PROBE
+       "Run the private hardware L2 probe after the first VMCS01 CPUID exit" OFF)
+option(KNHV_NATIVE_HOST_MEMORY
+       "Use owned host page tables and per-CPU physical windows on an isolated target" OFF)
 set(KNHV_TEST_FAIL_CPU "-1" CACHE STRING
     "Logical processor index used by fault injection (-1 disables it)")
 set(KNHV_TEST_FAIL_STAGE "0" CACHE STRING
@@ -182,6 +186,11 @@ set(SOURCES
         src/vmx/vmx_vmcs.cpp
         src/vmx/vmx_launch.cpp
         src/vmx/native_vmcs_switch.cpp
+        src/vmx/native_l2_backing.cpp
+        src/vmx/native_l2_probe.cpp
+        src/vmx/native_host_memory.cpp
+        src/vmx/native_host_bootstrap.cpp
+        src/vmx/native_physical_window.cpp
         src/vmx/vmx_stop.cpp
         src/vmx/vmx_capability_model.cpp
         src/vmx/vmx_probe_preflight.cpp
@@ -191,11 +200,55 @@ set(SOURCES
         src/vmx/nested_vmx_decoder.cpp
         src/vmx/vmx_decode_model.cpp
         src/vmx/nested_vmx_bridge.cpp
+        src/vmx/native_operand_binding.cpp
+        src/vmx/native_invalidation.cpp
+        src/vmx/native_teardown.cpp
+        src/vmx/native_handoff_mapping.cpp
+        src/vmx/native_nested_entry.cpp
+        src/vmx/native_entry_start.cpp
+        src/vmx/native_nmi_delivery.cpp
+        src/vmx/native_nmi_kick.cpp
+        src/vmx/native_nested_exit.cpp
+        src/vmx/native_private_stop.cpp
+        src/vmx/native_vmx_completion.cpp
+        src/vmx/native_vmx_msr_handler.cpp
+        src/vmx/native_msr_list_binding.cpp
+        src/vmx/native_msr_live_capture.cpp
+        src/vmx/native_msr_exit_store.cpp
+        src/vmx/native_msr_exit_load.cpp
+        src/vmx/native_msr_entry_binding.cpp
+        src/vmx/native_msr_exit_binding.cpp
+        src/vmx/native_vmx_abort.cpp
+        src/vmx/native_host_capability_capture.cpp
         src/nested/nested_vmcs.cpp
+        src/nested/native_l2_guest.cpp
+        src/nested/native_l2_continue.cpp
+        src/nested/native_l2_continue_commit.cpp
+        src/nested/vmx_probe_guest.cpp
+        src/nested/vmx_probe_payload.cpp
         src/nested/vmx_arch_rules.cpp
         src/nested/nested_memory.cpp
         src/nested/guest_memory_walk.cpp
         src/nested/nested_instructions.cpp
+        src/nested/nested_entry.cpp
+        src/nested/native_guest_memory.cpp
+        src/nested/native_vmcs02.cpp
+        src/nested/native_entry_event.cpp
+        src/nested/native_msr_lists.cpp
+        src/nested/native_msr_transfer.cpp
+        src/nested/native_msr_live.cpp
+        src/nested/native_msr_host_runtime.cpp
+        src/nested/native_msr_entry_shadow.cpp
+        src/nested/native_msr_entry_binding.cpp
+        src/nested/native_msr_entry_failure.cpp
+        src/nested/native_msr_exit_binding.cpp
+        src/nested/native_vmx_abort.cpp
+        src/nested/native_vmx_msrs.cpp
+        src/nested/native_vmexit.cpp
+        src/nested/native_reflection.cpp
+        src/nested/native_reflection_commit.cpp
+        src/nested/native_host12.cpp
+        src/nested/native_host_capabilities.cpp
         src/ept/ept_model.cpp
         src/ept/vmx_probe_ept.cpp
         src/ept/ept_cpu_ack.cpp
@@ -205,6 +258,13 @@ set(SOURCES
         src/asm/vmx_entry.asm
         src/asm/vmx_instructions.asm
         src/asm/vmx_launch.asm
+        src/asm/native_l2_entry.asm
+        src/asm/native_msr_access.asm
+        src/asm/native_root_msr.inc
+        src/asm/native_root_nmi.inc
+        src/asm/native_nmi_kick.inc
+        src/asm/native_nmi_ack.inc
+        src/asm/native_l2_asm.inc
         src/asm/vmx_asm.inc
         src/include/common.h
         src/include/knhv_logging.h
@@ -227,7 +287,38 @@ set_source_files_properties(
         src/asm/vmx_entry.asm
         src/asm/vmx_instructions.asm
         src/asm/vmx_launch.asm
+        src/asm/native_l2_entry.asm
+        tests/native_root_nmi_asm.asm
+        tests/native_nmi_kick_asm.asm
         PROPERTIES OBJECT_DEPENDS "${_knhv_asm_contract}")
+set_property(SOURCE src/asm/native_l2_entry.asm APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_l2_asm.inc")
+set_property(SOURCE src/asm/vmx_entry.asm tests/native_vm_entry_asm.asm tests/native_root_nmi_asm.asm tests/native_nmi_kick_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_vm_entry.inc")
+set_property(SOURCE src/asm/vmx_entry.asm tests/native_root_msr_asm.asm tests/native_nmi_guard_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_root_msr.inc")
+set_property(SOURCE src/asm/vmx_entry.asm tests/native_root_nmi_asm.asm tests/native_nmi_kick_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_root_nmi.inc")
+set_property(SOURCE src/asm/vmx_entry.asm tests/native_nmi_kick_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_nmi_kick.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_nmi_ack.inc")
+set_property(SOURCE src/asm/vmx_launch.asm src/asm/vmx_entry.asm tests/native_call_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_call.inc")
+set_property(SOURCE src/asm/vmx_entry.asm tests/native_teardown_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_handoff.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_teardown.inc")
+set_property(SOURCE src/asm/vmx_entry.asm tests/native_nmi_guard_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/vmx_asm.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_nmi_guard.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_root_nmi.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_vm_entry.inc")
 
 # The MSVC toolchain may populate these variables with user-mode CRT libraries.
 # Capture them for the contract test, but keep them empty while the WDK driver
@@ -268,7 +359,9 @@ target_compile_options(KNHV PRIVATE
         "$<$<COMPILE_LANGUAGE:C,CXX>:/std:c++17>"
 )
 target_compile_definitions(KNHV PRIVATE
-        KNHV_BUILD_ID=${KNHV_BUILD_ID})
+        KNHV_BUILD_ID=${KNHV_BUILD_ID}
+        KNHV_RUN_NATIVE_L2_PROBE=$<BOOL:${KNHV_RUN_NATIVE_L2_PROBE}>
+        KNHV_NATIVE_HOST_MEMORY=$<BOOL:${KNHV_NATIVE_HOST_MEMORY}>)
 if(KNHV_FAULT_INJECTION)
     target_compile_definitions(KNHV PRIVATE
             KNHV_TEST_FAIL_CPU=${KNHV_TEST_FAIL_CPU}
@@ -474,6 +567,74 @@ if(KNHV_BUILD_TESTS)
             tests/vmx_arch_semantics_test.cpp
             tests/native_selector_snapshot_test.cpp
             tests/native_vmcs_switch_test.cpp
+            tests/native_vmcs_state_test.cpp
+            tests/native_vmcs02_test.cpp
+            tests/native_vmexit_test.cpp
+            tests/native_reflection_test.cpp
+            tests/native_reflection_commit_test.cpp
+            tests/native_host12_test.cpp
+            tests/native_host_capabilities_test.cpp
+            tests/native_entry_validation_test.cpp
+            tests/native_entry_event_test.cpp
+            tests/native_vmx_msrs_test.cpp
+            tests/native_msr_fault_test.cpp
+            tests/native_msr_lists_test.cpp
+            tests/native_msr_preflight_test.cpp
+            tests/native_msr_transfer_test.cpp
+            tests/native_msr_live_test.cpp
+            tests/native_msr_store_memory_test.cpp
+            tests/native_msr_host_runtime_test.cpp
+            tests/native_tsc_aux_test.cpp
+            tests/native_debugctl_capability_test.cpp
+            tests/native_msr_entry_shadow_test.cpp
+            tests/native_msr_entry_binding_test.cpp
+            tests/native_msr_entry_failure_test.cpp
+            tests/native_msr_exit_binding_test.cpp
+            tests/native_vmx_abort_test.cpp
+            tests/native_root_msr_test.cpp
+            tests/native_root_nmi_test.cpp
+            tests/native_nmi_delivery_test.cpp
+            tests/native_nmi_window_test.cpp
+            tests/native_nmi_kick_test.cpp
+            tests/native_nmi_kick_asm_test.cpp
+            tests/native_nmi_step_test.cpp
+            tests/native_nmi_injection_test.cpp
+            tests/native_nmi_transfer_test.cpp
+            tests/native_nmi_injection_asm_test.cpp
+            tests/native_retirement_test.cpp
+            tests/native_vmx_completion_test.cpp
+            tests/native_vmxe_test.cpp
+            tests/native_l2_guest_test.cpp
+            tests/native_l2_continue_test.cpp
+            tests/native_l2_continue_commit_test.cpp
+            tests/native_l2_transition_test.cpp
+            tests/native_l2_execution_test.cpp
+            tests/native_l2_root_test.cpp
+            tests/native_vm_entry_test.cpp
+            tests/native_entry_start_test.cpp
+            tests/native_host_paging_test.cpp
+            tests/native_host_state_test.cpp
+            tests/native_memory_test.cpp
+            tests/native_guest_memory_test.cpp
+            tests/native_operand_dispatch_test.cpp
+            tests/native_invalidation_test.cpp
+            tests/native_invalidation_asm.asm
+            tests/native_teardown_test.cpp
+            tests/native_handoff_test.cpp
+            tests/native_nmi_guard_test.cpp
+            tests/native_private_stop_test.cpp
+            tests/native_nmi_guard_asm.asm
+            tests/native_handoff_mapping_test.cpp
+            tests/native_call_layout_test.cpp
+            tests/native_nested_release_test.cpp
+            tests/native_call_asm.asm
+            tests/native_teardown_asm.asm
+            tests/native_vm_entry_asm.asm
+            tests/native_root_msr_asm.asm
+            tests/native_root_nmi_asm.asm
+            tests/native_nmi_kick_asm.asm
+            src/asm/native_msr_access.asm
+            src/asm/native_l2_entry.asm
             tests/native_restore_test.cpp
             tests/launch_rejection_test.cpp
             tests/nested_admission_test.cpp
@@ -503,6 +664,7 @@ if(KNHV_BUILD_TESTS)
             tests/whp_model_test.cpp
             tests/interrupt_model_test.cpp
             tests/nested_execution_test.cpp
+            tests/nested_entry_test.cpp
             tests/nested_reflection_test.cpp
             tests/nested_exit_test.cpp
             src/provider/provider_selection.cpp
@@ -531,6 +693,7 @@ if(KNHV_BUILD_TESTS)
             src/time/vmx_probe_timer.cpp
             src/vmx/vmx_probe_preflight.cpp
             src/nested/vmcs02_model.cpp
+            src/nested/native_l2_guest.cpp
             src/nested/vmcs_shadow_model.cpp
             src/iommu/iommu_model.cpp
             src/exit/exit_model.cpp
@@ -547,10 +710,31 @@ if(KNHV_BUILD_TESTS)
             src/nested/vmx_arch_rules.cpp
             src/nested/nested_memory.cpp
             src/nested/guest_memory_walk.cpp
+            src/nested/native_guest_memory.cpp
+            src/nested/native_l2_continue.cpp
+            src/nested/native_l2_continue_commit.cpp
+            src/nested/native_vmcs02.cpp
+            src/nested/native_entry_event.cpp
+            src/nested/native_msr_lists.cpp
+            src/nested/native_msr_transfer.cpp
+            src/nested/native_msr_live.cpp
+            src/nested/native_msr_host_runtime.cpp
+            src/nested/native_msr_entry_shadow.cpp
+            src/nested/native_msr_entry_binding.cpp
+            src/nested/native_msr_entry_failure.cpp
+            src/nested/native_msr_exit_binding.cpp
+            src/nested/native_vmx_abort.cpp
+            src/nested/native_vmx_msrs.cpp
+            src/nested/native_vmexit.cpp
+            src/nested/native_reflection.cpp
+            src/nested/native_reflection_commit.cpp
+            src/nested/native_host12.cpp
+            src/nested/native_host_capabilities.cpp
             src/nested/vmx_probe_guest.cpp
             src/nested/vmx_probe_payload.cpp
             src/control/synthetic_guest_backing.cpp
             src/nested/nested_instructions.cpp
+            src/nested/nested_entry.cpp
             src/nested/nested_execution.cpp
             src/nested/nested_execution_vpid.cpp
             src/nested/nested_exit.cpp
@@ -565,6 +749,7 @@ if(KNHV_BUILD_TESTS)
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/include"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/control"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/nested"
+                               "${CMAKE_CURRENT_SOURCE_DIR}/src/asm"
                                "${CMAKE_CURRENT_SOURCE_DIR}/HV_PROBE_TESTER"
                                "${CMAKE_CURRENT_SOURCE_DIR}/preflight"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/boot")
@@ -575,7 +760,7 @@ if(KNHV_BUILD_TESTS)
     target_compile_definitions(KNHV_ContractTests PRIVATE
             KNHV_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_options(KNHV_ContractTests PRIVATE
-            /W4 /WX /EHsc /GR /GS /permissive- /std:c++17)
+            "$<$<COMPILE_LANGUAGE:CXX>:/W4;/WX;/EHsc;/GR;/GS;/permissive-;/std:c++17>")
     if(MSVC)
         # keep the host test independent of machine-installed CRT DLLs
         set_property(TARGET KNHV_ContractTests PROPERTY

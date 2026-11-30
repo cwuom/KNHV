@@ -20,6 +20,10 @@ enum class NativeVmcsSwitchStep : u32 {
     RestoreOriginal,
     ReadRestored,
     VerifyRestored,
+    ReadSourceField,
+    WriteProbeField,
+    ReadProbeField,
+    VerifyProbeField,
 };
 
 struct NativeVmcsSwitchResult {
@@ -37,6 +41,24 @@ struct NativeVmcsSwitchResult {
 };
 
 namespace native_vmcs_switch_detail {
+
+template <typename Ops>
+NativeVmcsSwitchResult RecoverOriginalVmcs(Ops& ops, u64 original, u64 probe,
+                                          NativeVmcsSwitchStep failure) {
+    using Step = NativeVmcsSwitchStep;
+    u64 current = 0;
+    // attempt every recovery operation before deciding what the owner can reuse
+    const bool released = ops.Clear(probe);
+    const bool restored = ops.Load(original);
+    const bool read_restored = ops.ReadCurrent(current);
+    const bool original_current = read_restored && current == original;
+    Step recovery_failure = Step::None;
+    if (!released) recovery_failure = Step::ClearProbeAfterUse;
+    else if (!restored) recovery_failure = Step::RestoreOriginal;
+    else if (!read_restored) recovery_failure = Step::ReadRestored;
+    else if (!original_current) recovery_failure = Step::VerifyRestored;
+    return {failure, recovery_failure, original_current, released};
+}
 
 template <typename Ops>
 NativeVmcsSwitchStep CheckProbeVmcs(Ops& ops, u64 probe) {
@@ -72,19 +94,7 @@ NativeVmcsSwitchResult RunNativeVmcsSwitch(Ops& ops, u64 original, u64 probe) {
     if (current != original) return {Step::VerifyOriginal, Step::None, false, false};
 
     const auto failure = native_vmcs_switch_detail::CheckProbeVmcs(ops, probe);
-
-    // attempt every recovery operation before deciding what the owner can reuse
-    const bool released = ops.Clear(probe);
-    const bool restored = ops.Load(original);
-    const bool read_restored = ops.ReadCurrent(current);
-    const bool original_current = read_restored && current == original;
-    Step recovery_failure = Step::None;
-    if (!released) recovery_failure = Step::ClearProbeAfterUse;
-    else if (!restored) recovery_failure = Step::RestoreOriginal;
-    else if (!read_restored) recovery_failure = Step::ReadRestored;
-    else if (!original_current) recovery_failure = Step::VerifyRestored;
-
-    return {failure, recovery_failure, original_current, released};
+    return native_vmcs_switch_detail::RecoverOriginalVmcs(ops, original, probe, failure);
 }
 
 }  // namespace knhv

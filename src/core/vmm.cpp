@@ -192,12 +192,32 @@ extern "C" NTSTATUS StartHypervisor() {
             g_VcpuData[i].HostStackTop =
                 stackLastByte & ~(kVmxHostStackAlignment - 1);
         }
+        bool entryControlReady = false;
+        bool nmiControlReady = false;
+        bool nmiDeliveryReady = false;
+        bool nmiKickReady = false;
+        bool nmiInjectionReady = false;
+        bool nmiGuardReady = false;
         g_VcpuData[i].VmxHostIdt = ExAllocatePool2(
-            POOL_FLAG_NON_PAGED, PAGE_SIZE, TAG_HVID);
+            POOL_FLAG_NON_PAGED, knhv::kNativeHostIdtBytes, TAG_HVID);
         if (g_VcpuData[i].VmxHostIdt) {
-            RtlZeroMemory(g_VcpuData[i].VmxHostIdt, PAGE_SIZE);
+            RtlZeroMemory(g_VcpuData[i].VmxHostIdt, knhv::kNativeHostIdtBytes);
             g_VcpuData[i].VmxHostIdtBase =
                 reinterpret_cast<u64>(g_VcpuData[i].VmxHostIdt);
+            auto* control = new (NativeEntryControl(g_VcpuData[i])) knhv::NativeVmEntryControl{};
+            entryControlReady = knhv::InitializeNativeVmEntryControl(*control,
+                reinterpret_cast<u64>(&g_VcpuData[i]), g_VcpuData[i].VmcsPhys);
+            auto* nmi = new (NativeRootNmiControl(g_VcpuData[i])) knhv::NativeRootNmiControl{};
+            nmiControlReady = knhv::InitializeNativeRootNmiControl(*nmi,
+                reinterpret_cast<u64>(&g_VcpuData[i]), g_VcpuData[i].VmxHostIdtBase, i);
+            auto* delivery = new (NativeNmiDeliveryState(g_VcpuData[i])) knhv::NativeNmiDelivery{};
+            nmiDeliveryReady = knhv::InitializeNativeNmiDelivery(*delivery, MakeNativeNmiBinding(g_VcpuData[i], i, 0));
+            auto* kick = new (NativeNmiKickState(g_VcpuData[i])) knhv::NativeNmiKick{};
+            nmiKickReady = knhv::InitializeNativeNmiKick(*kick, MakeNativeNmiKickBase(g_VcpuData[i], i));
+            auto* injection = new (NativeNmiInjectionState(g_VcpuData[i])) knhv::NativeNmiInjection{};
+            nmiInjectionReady = knhv::InitializeNativeNmiInjection(*injection, MakeNativeNmiKickBase(g_VcpuData[i], i));
+            auto* guard = new (NativeNmiGuardState(g_VcpuData[i])) knhv::NativeNmiGuard{};
+            nmiGuardReady = knhv::InitializeNativeNmiGuard(*guard, MakeNativeNmiGuardBase(g_VcpuData[i], i));
         }
         g_VcpuData[i].TraceCapacity = HV_TRACE_RECORDS_PER_CPU;
         g_VcpuData[i].TraceRing = static_cast<HvTraceRecord*>(ExAllocatePool2(
@@ -215,10 +235,15 @@ extern "C" NTSTATUS StartHypervisor() {
                           sizeof(knhv::NestedVcpu));
         }
 
+        const bool probeAllocated = AllocateNativeL2Probe(g_VcpuData[i]);
+        const bool entryAllocated = AllocateNativeNestedEntry(g_VcpuData[i]);
+
         if (!g_VcpuData[i].VmxOnVirt || !g_VcpuData[i].VmcsVirt ||
             !g_VcpuData[i].MsrBitmapVirt || !g_VcpuData[i].HostStack ||
-            !g_VcpuData[i].VmxHostIdt || !g_VcpuData[i].TraceRing ||
-            !g_VcpuData[i].NestedState) {
+            !g_VcpuData[i].VmxHostIdt || !entryControlReady || !nmiControlReady || !nmiDeliveryReady || !nmiKickReady ||
+            !nmiInjectionReady || !nmiGuardReady || !g_VcpuData[i].TraceRing ||
+            !g_VcpuData[i].NestedState || !probeAllocated || !entryAllocated ||
+            (KNHV_RUN_NATIVE_L2_PROBE && !g_VcpuData[i].NativeVmcs02Virt)) {
             KNHV_PASSIVE_PRINT("[KNHV] CPU %u allocation failed: vmxon=%u vmcs=%u "
                           "msr_bitmap=%u host_stack=%u host_idt=%u trace_ring=%u "
                           "nested_state=%u\n", i,
@@ -234,6 +259,10 @@ extern "C" NTSTATUS StartHypervisor() {
         }
     }
     KNHV_PASSIVE_PRINT("[KNHV] allocations complete: processors=%u\n", g_ProcessorCount);
+    if (!PrepareNativeHostMemory()) {
+        KNHV_PASSIVE_PRINT("[KNHV] owned host memory preparation failed\n");
+        return rejectStart(STATUS_NOT_SUPPORTED);
+    }
 
     // VMXON, the live Windows snapshot, guest XSS installation, and VMLAUNCH
     // remain in one callback per CPU. The save frame stays owned by the
@@ -459,6 +488,11 @@ extern "C" NTSTATUS StartHypervisor() {
             debugCpu, kCoordinatorCpuIndex,
             static_cast<ULONG>(watchdogStatus));
 
+        if (!VerifyNativeHostMemoryProbes()) {
+            StopHypervisorInternal(true);
+            ReleaseCoordinatorAffinity(&coordinatorAffinity, &coordinatorBound);
+            return STATUS_NOT_SUPPORTED;
+        }
         InterlockedExchange(&g_HvLifecycle, kHvLifecycleRunning);
         ReleaseCoordinatorAffinity(&coordinatorAffinity,
                                     &coordinatorBound);
@@ -904,6 +938,8 @@ extern "C" NTSTATUS StartHypervisor() {
 
     u32 ok = 0;
     u32 vmcs02Verified = 0;
+    u32 vmcs02FieldsMin = ~0U;
+    u32 vmcs02FieldsMax = 0;
 
     for (u32 i = 0; i < g_ProcessorCount; i++) {
         const long state = InterlockedCompareExchange(
@@ -912,10 +948,16 @@ extern "C" NTSTATUS StartHypervisor() {
             ok++;
             if (InterlockedCompareExchange(&g_VcpuData[i].NativeVmcs02Verified, 0, 0) == 1) {
                 ++vmcs02Verified;
+                const u32 fields = g_VcpuData[i].NativeVmcs02FieldsVerified;
+                if (fields < vmcs02FieldsMin) vmcs02FieldsMin = fields;
+                if (fields > vmcs02FieldsMax) vmcs02FieldsMax = fields;
             } else {
-                KNHV_PASSIVE_PRINT("[KNHV] CPU %u VMCS02 selection unavailable: step=0x%X recovery=0x%X\n",
+                KNHV_PASSIVE_PRINT("[KNHV] CPU %u VMCS02 selection unavailable: "
+                                   "step=0x%X recovery=0x%X field=0x%X verified=%u\n",
                                    i, g_VcpuData[i].NativeVmcs02Failure,
-                                   g_VcpuData[i].NativeVmcs02RecoveryFailure);
+                                   g_VcpuData[i].NativeVmcs02RecoveryFailure,
+                                   g_VcpuData[i].NativeVmcs02FailureField,
+                                   g_VcpuData[i].NativeVmcs02FieldsVerified);
             }
         }
         if (LaunchResultNeedsDetail(i, g_VcpuData[i])) {
@@ -936,6 +978,20 @@ extern "C" NTSTATUS StartHypervisor() {
 
     KNHV_PASSIVE_PRINT("[KNHV] native VMCS02 selection and VMCS01 restore: %u/%u\n",
                        vmcs02Verified, expected);
+    KNHV_PASSIVE_PRINT("[KNHV] native VMCS02 state readback: "
+                       "verified=%u/%u fields_min=%u fields_max=%u\n",
+                       vmcs02Verified, expected,
+                       vmcs02Verified != 0 ? vmcs02FieldsMin : 0, vmcs02FieldsMax);
+
+    if constexpr (KNHV_RUN_NATIVE_L2_PROBE) {
+        for (u32 i = 0; i < g_ProcessorCount; ++i) {
+            const auto& vcpu = g_VcpuData[i];
+            KNHV_PASSIVE_PRINT("[KNHV] CPU %u isolated hardware L2 probe: "
+                               "status=%ld exits=%u failure=%u nmi_pending=%ld\n",
+                               i, vcpu.NativeL2ProbeStatus, vcpu.NativeL2ProbeExits,
+                               vcpu.NativeL2ProbeFailure, vcpu.NativeL2NmiPending);
+        }
+    }
 
     // The synchronized launch completed on every logical processor.
     // Publish the reduced profile only after that point, so guest CPUID never
@@ -951,6 +1007,7 @@ extern "C" NTSTATUS StartHypervisor() {
 
     // capability observation can take time, so verify the count again before publishing
     if (!IsStartupProcessorCountStable()) return rejectTopologyChange();
+    if (!VerifyNativeHostMemoryProbes()) return rejectTopologyChange();
     InterlockedExchange(&g_HvLifecycle, kHvLifecycleRunning);
     if constexpr (!kUseBroadcastLaunch) {
         KNHV_PASSIVE_PRINT(
@@ -1042,6 +1099,7 @@ static bool StopUnreleasedProcessors() {
 }
 
 static void CompleteNativeStop() {
+    ReleaseNativeHostMemory();
     g_ProcessorCount = 0;
     g_HostCr3 = 0;
     g_VmxBasic = 0;
@@ -1094,11 +1152,26 @@ void StopHypervisorInternal(bool startRollback) {
         return;
     }
 
+    for (u32 i = 0; i < g_ProcessorCount; ++i) {
+        if (!CanReleaseNativeL2Probe(g_VcpuData[i]) || !CanReleaseNativeNestedEntry(g_VcpuData[i])) {
+            PinImageForParkedCpu();
+            InterlockedExchange(&g_HvLifecycle, kHvLifecycleQuarantined);
+            return;
+        }
+    }
+    if (!CanReleaseNativeHostMemory()) {
+        PinImageForParkedCpu();
+        InterlockedExchange(&g_HvLifecycle, kHvLifecycleQuarantined);
+        return;
+    }
+
     // a bug check freezes the stop owner, so unpublish the array before freeing any backing
     auto* releasedVcpus = static_cast<VcpuContext*>(InterlockedExchangePointer(
         reinterpret_cast<PVOID volatile*>(&g_VcpuData), nullptr));
     for (u32 i = 0; i < g_ProcessorCount; ++i) {
         auto& vcpu = releasedVcpus[i];
+        ReleaseNativeL2Probe(vcpu);
+        ReleaseNativeNestedEntry(vcpu);
         if (startRollback) {
             WriteHvTrace(&vcpu, i, HvTraceEventRollbackDone);
         }

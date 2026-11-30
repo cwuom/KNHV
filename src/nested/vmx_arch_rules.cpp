@@ -229,7 +229,9 @@ VmxManagementPermission CheckVmxManagementPermission(
 }
 
 bool IsVirtualCr4WriteAllowed(bool vmxon_active, u64 requested) {
-    return !vmxon_active || (requested & (1ULL << 13)) != 0;
+    return !vmxon_active || (requested & kCr4Vmxe) != 0;
 }
 
 }  // namespace knhv
+
+knhv::u64 GetCr4GuestHostMask() { return knhv::kCr4Vmxe; }

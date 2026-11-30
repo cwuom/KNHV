@@ -233,10 +233,13 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
     vcpu->LastExitMsrValue = 0;
     vcpu->LastGuestPendingDbgExceptions = 0;
 
-    // Collect the physical VMX contract before VMXON. The sample is
-    // diagnostic evidence only and cannot change the native launch policy.
+    // seal capability query data before any VMX state becomes active
     CaptureNestedCapabilitySample(vcpu);
     ResetNativeNestedVcpu(vcpu);
+    if (!HasNativeVmxMsrData(*vcpu)) {
+        InterlockedExchange(&vcpu->State, VcpuFailed);
+        return 0;
+    }
     if (!InitializeNativeNestedVcpu(vcpu)) {
         KNHV_VERBOSE_PRINT(
             "[KNHV] CPU %u nested management bridge unavailable; "
@@ -766,7 +769,7 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
 
         vcpu->OriginalCr0 = localCr0;
         vcpu->OriginalCr4 = localCr4;
-        vcpu->HostCr3 = g_HostCr3;
+        vcpu->HostCr3 = SelectNativeHostCr3(g_HostCr3);
         if ((vcpu->HostCr3 & ~static_cast<u64>(PAGE_SIZE - 1)) == 0) {
             InterlockedExchange(&vcpu->State, VcpuFailed);
             return 0;

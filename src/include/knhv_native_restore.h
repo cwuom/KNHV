@@ -40,6 +40,24 @@ constexpr bool IsNativeStopCompletionConfirmed(const NativeStopCompletion& compl
            completion.Quiesced && completion.RequestConsumed && completion.VmcsCleared;
 }
 
+enum class NativeStopReturnDisposition { Deferred, Native, Unresolved };
+struct NativeStopReturn {
+    std::uint32_t Request = 0;
+    bool VmcsActive = false;
+    bool VmcsCleared = false;
+    bool VisibleVmxe = false;
+    bool Owned = false;
+};
+
+constexpr NativeStopReturnDisposition ClassifyNativeStopReturn(const NativeStopReturn& returned,
+    bool vmxoff_confirmed = false) {
+    using Disposition = NativeStopReturnDisposition;
+    if (!returned.Owned || returned.VmcsActive == returned.VmcsCleared) return Disposition::Unresolved;
+    if (returned.Request == 1 && returned.VmcsActive && !vmxoff_confirmed) return Disposition::Deferred;
+    if (returned.Request == 0 && returned.VmcsCleared && vmxoff_confirmed) return Disposition::Native;
+    return Disposition::Unresolved;
+}
+
 struct NativeLaunchRelease {
     bool NeverStarted;
     bool FailedInReleaseStage;

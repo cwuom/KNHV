@@ -13,9 +13,25 @@
 #include "vmx_contract.h"
 #include "knhv_nested_runtime.h"
 #include "knhv_launch_rejection.h"
+#include "knhv_native_vm_entry.h"
+#include "knhv_native_msr_access.h"
+#include "knhv_native_root_nmi.h"
+#include "knhv_native_nmi_delivery.h"
+#include "knhv_native_nmi_window.h"
+#include "knhv_native_nmi_kick.h"
+#include "knhv_native_nmi_injection.h"
+#include "knhv_native_nmi_guard.h"
 
 #ifndef KNHV_BUILD_ID
 #define KNHV_BUILD_ID 0
+#endif
+
+#ifndef KNHV_RUN_NATIVE_L2_PROBE
+#define KNHV_RUN_NATIVE_L2_PROBE 0
+#endif
+
+#ifndef KNHV_NATIVE_HOST_MEMORY
+#define KNHV_NATIVE_HOST_MEMORY 0
 #endif
 
 // Assembly entry points and the fixed-frame callbacks use C linkage because
@@ -28,11 +44,16 @@ u64 HvVmPtrSt(u64* physical_address);
 u64 HvVmPtrLd(u64* physical_address);
 u64 HvVmWrite(u64 field, u64 value);
 u64 HvVmReadChecked(u64 field, u64* value);
+u64 HvInveptSingleContext(const u64* descriptor);
+u64 HvInvept(u64 type, const u64* descriptor);
 
 u64 HvLaunchGuest();
 void HvRestoreStateAndReturn(GuestContext* context);
 void GuestStartThunk();
 void HvCall(u64 magic, u64 command, u64 arg1, u64 arg2);
+extern const u8 HvNativeRestoreMappingBegin[], HvNativeRestoreMappingEnd[];
+extern const u8 HvNativeCallMappingBegin[], HvNativeCallMappingEnd[];
+extern const u8 HvNativeCallInstruction[], HvNativeCallContinuation[];
 void HvVmExitEntryPoint();
 
 void HvHostException0();
@@ -83,11 +104,14 @@ bool MarkCurrentVcpuLaunched();
 void MarkCurrentVcpuRunning();
 void MarkCurrentVcpuParked();
 bool MarkCurrentVcpuTearingDown();
+u64 PrepareCurrentVcpuTeardown(GuestContext* context);
 void MarkCurrentVcpuStopped();
 ULONG HandleVmResumeFailure(GuestContext* context, u64 resume_flags);
+ULONG HandleNativeVmEntryFailure(GuestContext* context, u64 entry_flags, u64 entry_kind);
 __declspec(noreturn) void HvFatalBugCheck(GuestContext* context);
 __declspec(noreturn) void HvHostExceptionBugCheck();
 void VmExitHandler(GuestContext* context);
+knhv::NativeVmEntryControl* PrepareNativeVmxAbortPark(GuestContext* context);
 
 extern volatile LONG g_HvLaunchTelemetrySignature;
 extern volatile LONG g_HvLaunchExpectedProcessors;
@@ -432,6 +456,7 @@ extern volatile LONG g_HvLifecycle;
 extern volatile LONG g_HvImagePinned;
 extern "C" HvHostFaultRecord g_HvHostFaultRecord;
 extern "C" volatile LONG64 g_HvRootNmiCount;
+extern "C" volatile LONG64 g_HvRootNmiCaptureFailures;
 extern TargetCpuWork* g_HvTargetCpuWork;
 extern TargetLaunchDpcWork* g_HvTargetLaunchDpcWork;
 extern volatile LONG g_HvTargetWorkGeneration;
@@ -521,8 +546,81 @@ bool IsCanonical(u64 value);
 bool ReadMsrSafe(u32 msr, u64* value);
 bool WriteMsrSafe(u32 msr, u64 value);
 void CaptureNestedCapabilitySample(VcpuContext* vcpu);
+void CaptureNativeNestedHostCapabilities(VcpuContext& vcpu, u64 generation);
 bool InitializeNativeNestedVcpu(VcpuContext* vcpu);
+namespace knhv { struct NativeRetirementSnapshot; }
+bool CompleteNativeOrdinaryInstruction(VcpuContext& vcpu, GuestContext& context, u32 length,
+    const knhv::NativeRetirementSnapshot& snapshot);
+bool AllocateNativeNestedEntry(VcpuContext& vcpu);
+bool CanReleaseNativeNestedEntry(const VcpuContext& vcpu);
+bool CanReleaseNativeNestedExecution(const VcpuContext& vcpu);
+namespace knhv { enum class NativeNestedReleaseDisposition : u32; }
+knhv::NativeNestedReleaseDisposition ClassifyNativeNestedExecution(const VcpuContext& vcpu);
+void ReleaseNativeNestedEntry(VcpuContext& vcpu);
+inline knhv::NativeVmEntryControl* NativeEntryControl(const VcpuContext& vcpu) {
+    return vcpu.VmxHostIdt == nullptr ? nullptr : reinterpret_cast<knhv::NativeVmEntryControl*>(
+        static_cast<u8*>(vcpu.VmxHostIdt) + knhv::kNativeVmEntryOffset);
+}
+inline knhv::NativeHandoffBinding MakeNativeHandoffBinding(const VcpuContext& vcpu, u32 cpu, u64 sequence, u64 attempt) {
+    return {reinterpret_cast<u64>(&vcpu),
+        vcpu.HostStackTop >= VMEXIT_FRAME_SIZE ? vcpu.HostStackTop - VMEXIT_FRAME_SIZE : 0,
+        vcpu.VmcsPhys, sequence, attempt, cpu};
+}
+inline knhv::NativeRootNmiControl* NativeRootNmiControl(const VcpuContext& vcpu) {
+    return vcpu.VmxHostIdt == nullptr ? nullptr : reinterpret_cast<knhv::NativeRootNmiControl*>(
+        static_cast<u8*>(vcpu.VmxHostIdt) + knhv::kNativeRootNmiOffset);
+}
+inline knhv::NativeNmiDelivery* NativeNmiDeliveryState(const VcpuContext& vcpu) {
+    return vcpu.VmxHostIdt == nullptr ? nullptr : reinterpret_cast<knhv::NativeNmiDelivery*>(
+        static_cast<u8*>(vcpu.VmxHostIdt) + knhv::kNativeNmiDeliveryOffset);
+}
+inline knhv::NativeNmiBinding MakeNativeNmiBinding(const VcpuContext& vcpu, u32 cpu, u64 sequence) {
+    return {reinterpret_cast<u64>(&vcpu), vcpu.VmxHostIdtBase, vcpu.VmcsPhys,
+        vcpu.HostStackTop >= VMEXIT_FRAME_SIZE ? vcpu.HostStackTop - VMEXIT_FRAME_SIZE : 0, cpu, sequence};
+}
+inline knhv::NativeNmiKick* NativeNmiKickState(const VcpuContext& vcpu) {
+    return vcpu.VmxHostIdt == nullptr ? nullptr : reinterpret_cast<knhv::NativeNmiKick*>(
+        static_cast<u8*>(vcpu.VmxHostIdt) + knhv::kNativeNmiKickOffset);
+}
+inline knhv::NativeNmiInjection* NativeNmiInjectionState(const VcpuContext& vcpu) {
+    return vcpu.VmxHostIdt == nullptr ? nullptr : reinterpret_cast<knhv::NativeNmiInjection*>(
+        static_cast<u8*>(vcpu.VmxHostIdt) + knhv::kNativeNmiInjectionOffset);
+}
+inline knhv::NativeNmiKickBinding MakeNativeNmiKickBase(const VcpuContext& vcpu, u32 cpu) {
+    return {reinterpret_cast<u64>(&vcpu), vcpu.VmxHostIdtBase,
+        vcpu.HostStackTop >= VMEXIT_FRAME_SIZE ? vcpu.HostStackTop - VMEXIT_FRAME_SIZE : 0,
+        vcpu.VmcsPhys, vcpu.NativeVmcs02Phys, 0, 0, 0, cpu, 0};
+}
+inline knhv::NativeNmiGuard* NativeNmiGuardState(const VcpuContext& vcpu) {
+    return vcpu.VmxHostIdt == nullptr ? nullptr : reinterpret_cast<knhv::NativeNmiGuard*>(
+        static_cast<u8*>(vcpu.VmxHostIdt) + knhv::kNativeNmiGuardOffset);
+}
+inline knhv::NativeNmiGuardBinding MakeNativeNmiGuardBase(const VcpuContext& vcpu, u32 cpu) {
+    return {reinterpret_cast<u64>(&vcpu), vcpu.VmxHostIdtBase,
+        vcpu.HostStackTop >= VMEXIT_FRAME_SIZE ? vcpu.HostStackTop - VMEXIT_FRAME_SIZE : 0, vcpu.VmcsPhys, cpu};
+}
+inline bool CanReleaseNativeRootNmi(const VcpuContext& vcpu) {
+    if (InterlockedCompareExchange64(&g_HvRootNmiCaptureFailures, 0, 0) != 0) return false;
+    const auto* control = NativeRootNmiControl(vcpu);
+    if (control == nullptr) return true;
+    return knhv::CanReleaseNativeRootNmiControl(*control, reinterpret_cast<u64>(&vcpu), vcpu.VmxHostIdtBase, control->cpu) &&
+        knhv::CanReleaseNativeNmiDelivery(*NativeNmiDeliveryState(vcpu), MakeNativeNmiBinding(vcpu, control->cpu, 0)) &&
+        knhv::CanReleaseNativeNmiKick(*NativeNmiKickState(vcpu), MakeNativeNmiKickBase(vcpu, control->cpu)) &&
+        knhv::CanReleaseNativeNmiInjection(*NativeNmiInjectionState(vcpu), MakeNativeNmiKickBase(vcpu, control->cpu)) &&
+        knhv::CanReleaseNativeNmiGuard(*NativeNmiGuardState(vcpu), MakeNativeNmiGuardBase(vcpu, control->cpu));
+}
+bool ObserveNativeRootNmiExit(VcpuContext& vcpu, GuestContext& context);
+bool QueueNativeRootNmiExit(VcpuContext& vcpu, GuestContext& context, u32 reason, u32 interruption);
+bool PrepareNativeNmiKick02(VcpuContext& vcpu, GuestContext& context);
+bool ObserveNativeNmiKickHost01(VcpuContext& vcpu, GuestContext& context);
+bool ObserveNativeNmiTransferHost01(VcpuContext& vcpu, GuestContext& context);
+extern "C" void PrepareNativeRootNmiEntry(GuestContext* context);
 void ResetNativeNestedVcpu(VcpuContext* vcpu);
+bool CapturePendingNativeNestedExit(VcpuContext* vcpu, GuestContext* context);
+bool ValidateNativeEntryStartTail(VcpuContext& vcpu);
+bool RefreshNativeReflectionPerf(VcpuContext& vcpu);
+void InvalidateNativeMsrLive01(VcpuContext& vcpu);
+bool RefreshNativeMsrLive01(VcpuContext& vcpu, const GuestContext& context, u32 reason);
 bool HandleNativeNestedVmexit(VcpuContext* vcpu, GuestContext* context,
                               u32 exit_reason, u32 instruction_length);
 void BeginNestedCapabilityObservation();
@@ -530,6 +628,8 @@ void ResetNestedCapabilityObservation();
 bool PublishNestedCapabilityObservation();
 u64 GetDebugctlCapabilityMask();
 bool UpdateNativeTeardownContract(VcpuContext* vcpu);
+namespace knhv { enum class NativeHandoffMappingDisposition : u32; }
+knhv::NativeHandoffMappingDisposition ValidateNativeTeardownMappings(VcpuContext& vcpu, const GuestContext& context);
 bool ShouldLaunchOnThisProcessor(u32 id);
 bool ShouldReportLaunchResult(u32 processor_index);
 u32 ExpectedLaunchProcessorCount();
@@ -556,6 +656,10 @@ bool IsGdtSelectorUsable(u64 gdt_base, u16 gdt_limit, u16 selector,
 bool IsGuestTrSelectorUsable(u64 gdt_base, u16 gdt_limit, u16 selector);
 bool VmxOk(u64 rflags);
 void CheckNativeVmcs02OnOwnerCpu(VcpuContext& vcpu, u32 cpu);
+bool AllocateNativeL2Probe(VcpuContext& vcpu);
+bool CanReleaseNativeL2Probe(const VcpuContext& vcpu);
+void ReleaseNativeL2Probe(VcpuContext& vcpu);
+void RunNativeL2ProbeAfterFirstExit(VcpuContext& vcpu, u32 cpu, u32 reason);
 bool IsVmEntryFailureQualificationDefined(u32 raw_reason);
 void SetVmcsSetupPhase(VcpuContext* vcpu, VmcsSetupPhase phase);
 long ReadVmcsFailureCommitState(const VcpuContext* vcpu);
@@ -638,12 +742,25 @@ u32 AdjustControls(u32 ctl, u32 msr);
 u64 AdjustCr0(u64 cr0);
 u64 AdjustCr4(u64 cr4);
 void* AllocContiguous(SIZE_T size, u64* physical_address);
+bool PrepareNativeHostMemory();
+u64 SelectNativeHostCr3(u64 original);
+bool ConfigureNativeHostMemoryCpu(VcpuContext& vcpu, u32 cpu, u64 cr0,
+                                 u64 cr3, u64 cr4, u64 pat, u64 gs_base);
+bool CanReleaseNativeHostMemory();
+void ReleaseNativeHostMemory();
+bool VerifyNativeHostMemoryProbes();
+void RunNativeHostMemoryAfterFirstExit(VcpuContext& vcpu, u32 cpu, u32 reason);
+extern "C" void RestoreNativeSystemCr3ForFatal();
 bool HandleVmCall(GuestContext* context);
 bool HandleMsrRead(GuestContext* context);
 bool HandleMsrWrite(GuestContext* context);
 void InjectGuestException(GuestContext* context, u8 vector, bool has_error_code,
                           u32 error_code = 0);
 bool ConfigureMsrBitmap(VcpuContext* vcpu);
+bool SetMsrBitmapIntercept(void* bitmap, u32 msr, bool intercept_read, bool intercept_write);
+bool HasNativeVmxMsrData(const VcpuContext& vcpu);
+bool ConfigureNativeVmxMsrBitmap(VcpuContext& vcpu);
+bool HandleNativeVmxMsr(VcpuContext* vcpu, GuestContext* context, u32 length, bool writing);
 u32 ControlMandatoryOn(u32 msr);
 void RecordLaunchBoundary(volatile LONG* counter,
                           volatile LONG* last_processor);
