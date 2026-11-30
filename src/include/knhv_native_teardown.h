@@ -3,10 +3,29 @@
 #include "knhv_native_nmi_injection.h"
 #include "knhv_native_retirement.h"
 #include "knhv_native_handoff_mapping.h"
+#include "knhv_native_handoff.h"
 
 namespace knhv {
 enum class NativeTeardownDecision : u64 { Invalid, Proceed, Defer };
 enum class NativeTeardownReadiness : u32 { Ready, Pending, Invalid };
+
+template <typename Ops>
+NativeTeardownDecision CommitNativeSealedTeardownDeferral(Ops& ops,
+    NativeHandoffState& state, const NativeHandoffBinding& supplied) {
+    const auto id = supplied;
+    const auto sealed = [&]() { return native_handoff_detail::CanDeferSealed(state, id); };
+    using Decision = NativeTeardownDecision;
+    if (!sealed() || !ops.Identity(true, false) || !ops.CancelledBeforeEntry() ||
+        !ops.ExecutionReady()) return Decision::Invalid;
+    // cancellation must be proven before restoring the ordinary VMCS and source frame
+    if (!ops.RestoreOrdinaryVmcsAndContext() || !sealed() || !ops.Identity(true, false) ||
+        !ops.CancelledBeforeEntry() || !ops.ExecutionReady() ||
+        ops.Readiness() == NativeTeardownReadiness::Invalid || !ops.RestoreRequest()) return Decision::Invalid;
+    if (!sealed() || !ops.Identity(false, false) || !ops.Defer() || !sealed() ||
+        !ops.Identity(false, true) || !ops.ExecutionReady() ||
+        !native_handoff_detail::UnsealForDeferral(state, id)) return Decision::Invalid;
+    return Decision::Defer;
+}
 
 inline NativeTeardownReadiness InspectNativeTeardownNmi(const NativeRootNmiControl& capture,
     const NativeNmiDelivery& delivery, const NativeNmiKick& kick, const NativeNmiInjection& injection,

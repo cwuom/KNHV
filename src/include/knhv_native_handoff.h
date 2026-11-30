@@ -90,6 +90,20 @@ inline bool IsNativeCr4HandoffValid(const NativeHandoffState& state) {
     return (state.raw_cr4 & kCr4Vmxe) != 0 && state.mask == kCr4Vmxe &&
         state.target_cr4 == ResolveVirtualCr4(state.raw_cr4, state.mask, state.shadow);
 }
+namespace native_handoff_detail {
+inline bool CanDeferSealed(const NativeHandoffState& state, const NativeHandoffBinding& id) {
+    return IsNativeHandoffOwner(state, id) && state.phase == NativeHandoffPhase::Sealed &&
+        IsNativeCr4HandoffValid(state) && state.completed_attempt == 0 &&
+        state.vmxoff_flags == 0 && state.applied_cr4 == 0;
+}
+inline bool UnsealForDeferral(NativeHandoffState& state, const NativeHandoffBinding& id) {
+    if (!CanDeferSealed(state, id)) return false;
+    state.raw_cr4 = 0; state.mask = 0; state.shadow = 0; state.target_cr4 = 0;
+    state.applied_cr4 = 0;
+    state.phase = NativeHandoffPhase::Bound;
+    return true;
+}
+}  // namespace native_handoff_detail
 inline bool SealNativeHandoff(NativeHandoffState& state, const NativeHandoffBinding& id,
     u64 raw, u64 mask, u64 shadow, u64 expected_raw) {
     const bool owned = IsNativeHandoffOwner(state, id);

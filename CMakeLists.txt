@@ -201,6 +201,7 @@ set(SOURCES
         src/vmx/native_operand_binding.cpp
         src/vmx/native_invalidation.cpp
         src/vmx/native_teardown.cpp
+        src/vmx/native_cet_bootstrap.cpp
         src/vmx/native_handoff_mapping.cpp
         src/vmx/native_nested_entry.cpp
         src/vmx/native_nested_runtime.cpp
@@ -265,6 +266,7 @@ set(SOURCES
         src/asm/native_nmi_kick.inc
         src/asm/native_nmi_ack.inc
         src/asm/native_cet_handoff.inc
+        src/asm/native_ssp_bridge.inc
         src/asm/native_xstate_transfer.inc
         src/asm/native_l2_asm.inc
         src/asm/vmx_asm.inc
@@ -317,6 +319,12 @@ set_property(SOURCE src/asm/vmx_entry.asm tests/native_teardown_asm.asm
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_cet_handoff.inc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_handoff.inc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_teardown.inc")
+set_property(SOURCE src/asm/vmx_entry.asm tests/native_ssp_bridge_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/vmx_asm.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_ssp_bridge.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_vm_entry.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_root_nmi.inc")
 set_property(SOURCE src/asm/vmx_entry.asm tests/native_xstate_transfer_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/vmx_asm.inc"
@@ -497,6 +505,12 @@ if(KNHV_BUILD_TESTS)
             tests/native_invalidation_test.cpp
             tests/native_invalidation_asm.asm
             tests/native_teardown_test.cpp
+            tests/native_sealed_teardown_test.cpp
+            tests/native_cet_bootstrap_test.cpp
+            tests/native_ssp_program_test.cpp
+            tests/native_ssp_bridge_asm_test.cpp
+            tests/native_ssp_bridge_wiring_test.cpp
+            tests/native_ssp_bridge_asm.asm
             tests/native_handoff_test.cpp
             tests/native_nmi_guard_test.cpp
             tests/native_private_stop_test.cpp

@@ -10,6 +10,7 @@ include native_xstate_transfer.inc
 include native_call.inc
 include native_handoff.inc
 include native_nmi_guard.inc
+include native_ssp_bridge.inc
 
 extern g_HvVmxOffFailureFlagsAsm:qword
 
@@ -35,6 +36,8 @@ PUBLIC HvVmExitEntryPoint
 PUBLIC HvRestoreStateAndReturn
 PUBLIC HvNativeRestoreMappingBegin
 PUBLIC HvNativeRestoreMappingEnd
+PUBLIC HvNativeSspBridgeGuest
+PUBLIC HvNativeSspBridgeExit
 
 ; VMX-root exception evidence offsets. Keep these synchronized with the
 ; static_asserts on HvHostFaultRecord in common.h. The assembly path writes
@@ -67,9 +70,11 @@ HvHostNmi2 proc
     NATIVE_LATCH_ROOT_NMI rootNmiCaptureFailed, rootNmiCaptured
 rootNmiCaptured:
     sub rax, 40h
+    lea r13, [rsp + 88h]
+    NATIVE_OBSERVE_SSP_BRIDGE_NMI rootNmiSspIdle, rootNmiReturn, rootNmiCaptureFailed, rootSspCommitBegin, rootSspEarlyFailBegin, rootSspEarlyFailEnd, rootSspHostBegin, rootSspHostEnd, teardownSspCancelPre, teardownSspCancelEarly
+rootNmiSspIdle:
     NATIVE_OBSERVE_GUARD_NMI rootNmiGuardIdle, rootNmiReturn, rootNmiCaptureFailed
 rootNmiGuardIdle:
-    lea r13, [rsp + 88h]
     NATIVE_CHECK_LATE_NMI rootNmiReturn, rootNmiCaptureFailed, rootNmiLateDispatchBegin, rootNmiLateDispatchEnd, rootNmiLateResumeBegin, rootNmiLateResumeEnd, rootNmiLateLaunchBegin, rootNmiLateLaunchEnd
     vmptrst qword ptr [rsp + 08h]
     jc rootNmiCaptureFailed
@@ -845,6 +850,130 @@ restoreFrameReady:
     mov rsi, r8
     mov rbp, r9
 
+    cmp byte ptr [g_CetVmcsEnabled], 0
+    je teardownLegacyVmxoff
+    mov r15, rbx
+    mov rcx, r15
+    lea rdx, [r15 - NATIVE_SSP_COMMIT_BYTES]
+    sub rsp, 20h
+    call PrepareNativeSspHandoff
+    add rsp, 20h
+    mov edi, eax
+    lea rsp, [r15 - NATIVE_SSP_COMMIT_BYTES]
+    ; preserve the native spill independently of the bridge's guest registers
+    mov [rsp + NATIVE_SSP_SPILL_SLOT], rbp
+    mov [rsp + NATIVE_SSP_IRET_SLOT], rsi
+    sidt fword ptr [rsp]
+    mov r12, [rsp + 2]
+    add r12, NATIVE_SSP_BRIDGE_OFFSET
+    mov r14, [r12 + 48h]
+    cmp edi, 2
+    je teardownSspCancelPre
+    cmp edi, 1
+    jne teardownSspFailed
+rootSspCommitBegin::
+    NATIVE_SSP_ARM_COMMIT r12, r15, r14, teardownSspCancelPre
+    vmresume
+rootSspEarlyFailBegin::
+    setc dl
+    setz al
+    movzx edx, dl
+    movzx eax, al
+    mov dword ptr [r12 + 30h], 3
+rootSspEarlyFailEnd::
+    shl eax, 6
+    or eax, edx
+    mov [r12 + 78h], rax
+    jmp teardownSspCancelEarly
+
+rootSspHostBegin::
+HvNativeSspBridgeExit::
+    cli
+    sidt fword ptr [rsp]
+    mov r12, [rsp + 2]
+    add r12, NATIVE_SSP_BRIDGE_OFFSET
+    mov r15, rbx
+    mov r14, [r12 + 48h]
+    NATIVE_SSP_CONFIRM_EXIT r12, r15, r14, teardownSspFailed, teardownSspFailed
+    mov rbp, [rsp + NATIVE_SSP_SPILL_SLOT]
+    mov rsi, [rsp + NATIVE_SSP_IRET_SLOT]
+    mov rbx, r15
+    NATIVE_SSP_CLEAR_CURRENT r12, r15, r14, teardownSspFailed
+    ; the old handoff receipt remains independent of the SSP transaction
+    mov rdi, r12
+    mov r10, r15
+    mov rax, [r10 + CTX_NATIVE_RESTORE]
+    test rax, rax
+    jz teardownSspFailed
+    lea r12, [rax + NATIVE_HANDOFF_AFTER_IMAGE]
+    NATIVE_LOAD_SEALED_HANDOFF r12, r13, r15, teardownSspFailed
+    cmp r13, r14
+    jne teardownSspFailed
+    vmxoff
+    NATIVE_RECORD_VMXOFF r12, r13, teardownVmxoffFailed, teardownReceiptFailed
+    mov r10, rbx
+    mov r9, rbp
+    mov r8, rsi
+    jmp teardownNativeStateReady
+rootSspHostEnd::
+
+HvNativeSspBridgeGuest::
+    vmcall
+    ud2
+
+teardownSspCancelPre::
+    mov dword ptr [r12 + 3Ch], 2
+    mov rax, 100000000h
+    lock or qword ptr [r12 + 30h], rax
+    jmp teardownSspCancel
+teardownSspCancelEarly::
+    mov dword ptr [r12 + 30h], 3
+    cmp qword ptr [r12 + 78h], 1
+    je teardownSspEarlyReady
+    cmp qword ptr [r12 + 78h], 40h
+    jne teardownSspFailed
+teardownSspEarlyReady:
+    mov dword ptr [r12 + 3Ch], 3
+    mov rax, 100000000h
+    lock or qword ptr [r12 + 30h], rax
+teardownSspCancel:
+    NATIVE_RESTORE_HOST_XSTATE_SELECTORS r15, byte ptr [g_XstateMode], byte ptr [g_XsavesEnabled], xsetbv, wrmsr
+    mov rax, [r15 + HOST_KGS_FRAME_SLOT]
+    mov rdx, rax
+    shr rdx, 20h
+    mov ecx, MSR_KERNEL_GS_BASE
+    wrmsr
+    cld
+    mov rsp, r15
+    mov rcx, r15
+    sub rsp, 20h
+    call CancelNativeSspHandoff
+    add rsp, 20h
+    cmp rax, 2
+    jne teardownSspFailed
+    jmp HvResumeDeferredTeardown
+
+teardownSspFailed:
+    ; failed or unexpected entry never reaches ordinary clear and VMXOFF
+    mov r15, rbx
+    NATIVE_RESTORE_HOST_XSTATE_SELECTORS r15, byte ptr [g_XstateMode], byte ptr [g_XsavesEnabled], xsetbv, wrmsr
+    mov rax, [r15 + HOST_KGS_FRAME_SLOT]
+    mov rdx, rax
+    shr rdx, 20h
+    mov ecx, MSR_KERNEL_GS_BASE
+    wrmsr
+    cld
+    mov rsp, r15
+    mov rcx, r15
+    sub rsp, 20h
+    call FailNativeSspHandoff
+    add rsp, 20h
+teardownSspFailedLoop:
+    cli
+    hlt
+    jmp teardownSspFailedLoop
+
+teardownLegacyVmxoff:
     ; Leave VMX while all host MSRs and the host page table are still active.
     mov ecx, HV_TRACE_PRE_VMXOFF
     sub rsp, 20h
@@ -866,6 +995,7 @@ restoreFrameReady:
     mov r9, rbp
     mov r8, rsi
 
+teardownNativeStateReady:
     ; reload selector caches before the MSR bases they would overwrite
     ; the descriptor contract retains the native GDT and selector identities
     lgdt fword ptr [r9 + RST_GDTR_LIMIT]
@@ -933,7 +1063,7 @@ restoreFrameReady:
     ; consume the same fixed image before installing the native guest selectors
     NATIVE_RESTORE_XSTATE r10, byte ptr [g_XstateMode], byte ptr [g_XsavesEnabled], qword ptr [g_XsaveXcr0Mask], qword ptr [g_XsavesMask], xsetbv, wrmsr, xrstors64, xrstor64, fxrstor64
     ; restore the VMCS-managed CET MSRs before native handoff
-    ; live SSP still needs a separate architectural restoration path
+    ; the checked bridge has already installed the inactive guest's live SSP
     NATIVE_RESTORE_CET_MSRS r10, byte ptr [g_CetVmcsEnabled], wrmsr
     ; HOST_IDTR_BASE uses the private VMX-root table. Restore the exact native
     ; Windows IDTR immediately before the architectural handoff. Interrupts
@@ -948,6 +1078,16 @@ restoreFrameReady:
     mov cr4, rax
     mov rdx, cr4
     NATIVE_RECORD_CR4_RESTORE r12, r13, rdx, rax, teardownReceiptFailed
+    cmp byte ptr [g_CetVmcsEnabled], 0
+    je teardownSspRestored
+    cmp qword ptr [rdi + 30h], 6
+    jne teardownReceiptFailed
+    cmp [rdi + 20h], r10
+    jne teardownReceiptFailed
+    cmp [rdi + 48h], r13
+    jne teardownReceiptFailed
+    mov dword ptr [rdi + 30h], 7
+teardownSspRestored:
 IF KNHV_NATIVE_HOST_MEMORY
     ; use the opposite PGE value until CR3 is installed so the final transition flushes all PCIDs
     btc rax, 7

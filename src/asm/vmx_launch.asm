@@ -48,6 +48,15 @@ HvLaunchGuest endp
 ; DPC context and returns to the original caller without executing C++ code in
 ; VMX non-root mode.
 GuestStartThunk proc
+    cmp byte ptr [g_CetVmcsEnabled], 0
+    je guestCetBootstrapReady
+    mov eax, 04B4E5350h
+    xor ecx, ecx
+    cpuid
+    mov eax, 04B4E5350h
+    mov ecx, 1
+    cpuid
+guestCetBootstrapReady:
     ; Keep this thunk side-effect free under the guest CR3. The restore
     ; path only touches the launch frame before returning to Windows; the first
     ; real VM-exit records guest entry after host state is available.

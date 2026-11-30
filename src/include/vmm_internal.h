@@ -23,6 +23,7 @@
 #include "knhv_native_nmi_guard.h"
 #include "knhv_xstate_preservation.h"
 #include "knhv_native_startup_preparation.h"
+#include "knhv_native_cet_bootstrap.h"
 
 #ifndef KNHV_BUILD_ID
 #define KNHV_BUILD_ID 0
@@ -107,6 +108,11 @@ void MarkCurrentVcpuRunning();
 void MarkCurrentVcpuParked();
 bool MarkCurrentVcpuTearingDown();
 u64 PrepareCurrentVcpuTeardown(GuestContext* context);
+u64 PrepareNativeSspHandoff(GuestContext* context, u64 commit_rsp);
+u64 CancelNativeSspHandoff(GuestContext* context);
+void FailNativeSspHandoff(GuestContext* context);
+void HvNativeSspBridgeGuest();
+void HvNativeSspBridgeExit();
 void MarkCurrentVcpuStopped();
 ULONG HandleVmResumeFailure(GuestContext* context, u64 resume_flags);
 ULONG HandleNativeVmEntryFailure(GuestContext* context, u64 entry_flags, u64 entry_kind);
@@ -546,10 +552,17 @@ inline constexpr ULONG kHvFatalBugCheck = 0x48564D58UL;
 // Cross-unit helpers. Functions that are truly local stay private to their
 // implementation file; these declarations describe the stable internal ABI.
 u32 CurrentProcessorIndex();
+bool NativeCetBootstrapIsLive(const VcpuContext& vcpu);
+bool InitializeNativeSspBridgeState(VcpuContext& vcpu, u32 cpu);
+bool IsNativeSspBridgeOwner(const VcpuContext& vcpu, u32 cpu);
+bool ConfigureNativeCetBootstrap(VcpuContext& vcpu);
+bool ObserveNativeCetBootstrap(VcpuContext& vcpu, GuestContext& context);
+bool CanReleaseNativeSspBridge(const VcpuContext& vcpu);
 inline bool CanPrepareNativeStartupOnCpu(const VcpuContext& vcpu, u32 cpu, u32 reason) {
     static_assert(knhv::kNativeStartupCpuidExitReason == VM_EXIT_REASON_CPUID);
     if (reason != VM_EXIT_REASON_CPUID ||
-        InterlockedCompareExchange(&g_HvLifecycle, 0, 0) != kHvLifecycleStarting) return false;
+        InterlockedCompareExchange(&g_HvLifecycle, 0, 0) != kHvLifecycleStarting ||
+        !NativeCetBootstrapIsLive(vcpu)) return false;
     const bool owner = g_VcpuData != nullptr && cpu < g_ProcessorCount &&
         &g_VcpuData[cpu] == &vcpu && CurrentProcessorIndex() == cpu;
     return knhv::IsNativeStartupPreparationBoundary({reason,
@@ -616,6 +629,10 @@ inline knhv::NativeNmiGuard* NativeNmiGuardState(const VcpuContext& vcpu) {
     return vcpu.VmxHostIdt == nullptr ? nullptr : reinterpret_cast<knhv::NativeNmiGuard*>(
         static_cast<u8*>(vcpu.VmxHostIdt) + knhv::kNativeNmiGuardOffset);
 }
+inline knhv::NativeSspBridgeControl* NativeSspBridgeState(const VcpuContext& vcpu) {
+    return vcpu.VmxHostIdt == nullptr ? nullptr : reinterpret_cast<knhv::NativeSspBridgeControl*>(
+        static_cast<u8*>(vcpu.VmxHostIdt) + knhv::kNativeSspBridgeOffset);
+}
 inline knhv::NativeNmiGuardBinding MakeNativeNmiGuardBase(const VcpuContext& vcpu, u32 cpu) {
     return {reinterpret_cast<u64>(&vcpu), vcpu.VmxHostIdtBase,
         vcpu.HostStackTop >= VMEXIT_FRAME_SIZE ? vcpu.HostStackTop - VMEXIT_FRAME_SIZE : 0, vcpu.VmcsPhys, cpu};
@@ -624,7 +641,8 @@ inline bool CanReleaseNativeRootNmi(const VcpuContext& vcpu) {
     if (InterlockedCompareExchange64(&g_HvRootNmiCaptureFailures, 0, 0) != 0) return false;
     const auto* control = NativeRootNmiControl(vcpu);
     if (control == nullptr) return true;
-    return knhv::CanReleaseNativeRootNmiControl(*control, reinterpret_cast<u64>(&vcpu), vcpu.VmxHostIdtBase, control->cpu) &&
+    return CanReleaseNativeSspBridge(vcpu) &&
+        knhv::CanReleaseNativeRootNmiControl(*control, reinterpret_cast<u64>(&vcpu), vcpu.VmxHostIdtBase, control->cpu) &&
         knhv::CanReleaseNativeNmiDelivery(*NativeNmiDeliveryState(vcpu), MakeNativeNmiBinding(vcpu, control->cpu, 0)) &&
         knhv::CanReleaseNativeNmiKick(*NativeNmiKickState(vcpu), MakeNativeNmiKickBase(vcpu, control->cpu)) &&
         knhv::CanReleaseNativeNmiInjection(*NativeNmiInjectionState(vcpu), MakeNativeNmiKickBase(vcpu, control->cpu)) &&

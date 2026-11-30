@@ -105,6 +105,11 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeOperandDispatchContract(state);
     RunNativeInvalidationContract(options.root, state);
     RunNativeTeardownContract(options.root, state);
+    RunNativeSealedTeardownContract(state);
+    RunNativeCetBootstrapContract(state);
+    RunNativeSspProgramContract(state);
+    RunNativeSspBridgeAsmContract(state);
+    RunNativeSspBridgeWiringContract(options.root, state);
     RunNativeHandoffContract(options.root, state);
     RunNativeHandoffMappingContract(options.root, state);
     RunNativeCallLayoutContract(options.root, state);

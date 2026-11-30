@@ -22,6 +22,9 @@ extern MarkCurrentVcpuLaunched:proc
 extern MarkCurrentVcpuParked:proc
 extern MarkCurrentVcpuTearingDown:proc
 extern PrepareCurrentVcpuTeardown:proc
+extern PrepareNativeSspHandoff:proc
+extern CancelNativeSspHandoff:proc
+extern FailNativeSspHandoff:proc
 extern MarkCurrentVcpuStopped:proc
 extern HandleVmResumeFailure:proc
 extern HandleNativeVmEntryFailure:proc
@@ -61,6 +64,11 @@ CR4_VMXE        equ 02000h
 XSTATE_SAVE_FXSAVE equ 0
 XSTATE_SAVE_XSAVE  equ 1
 XSTATE_SAVE_XSAVES equ 2
+
+NATIVE_SSP_BRIDGE_OFFSET equ 1380h
+NATIVE_SSP_COMMIT_BYTES equ 40h
+NATIVE_SSP_SPILL_SLOT equ 10h
+NATIVE_SSP_IRET_SLOT equ 18h
 
 ; VMCS fields read by the VM-exit path.  The values are the architectural
 ; encodings from Intel SDM Vol. 3C, Table B-1.

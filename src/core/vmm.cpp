@@ -181,6 +181,7 @@ extern "C" NTSTATUS StartHypervisor() {
         bool nmiKickReady = false;
         bool nmiInjectionReady = false;
         bool nmiGuardReady = false;
+        bool sspBridgeReady = false;
         g_VcpuData[i].VmxHostIdt = ExAllocatePool2(
             POOL_FLAG_NON_PAGED, knhv::kNativeHostIdtBytes, TAG_HVID);
         if (g_VcpuData[i].VmxHostIdt) {
@@ -201,6 +202,7 @@ extern "C" NTSTATUS StartHypervisor() {
             nmiInjectionReady = knhv::InitializeNativeNmiInjection(*injection, MakeNativeNmiKickBase(g_VcpuData[i], i));
             auto* guard = new (NativeNmiGuardState(g_VcpuData[i])) knhv::NativeNmiGuard{};
             nmiGuardReady = knhv::InitializeNativeNmiGuard(*guard, MakeNativeNmiGuardBase(g_VcpuData[i], i));
+            sspBridgeReady = InitializeNativeSspBridgeState(g_VcpuData[i], i);
         }
         g_VcpuData[i].TraceCapacity = HV_TRACE_RECORDS_PER_CPU;
         g_VcpuData[i].TraceRing = static_cast<HvTraceRecord*>(ExAllocatePool2(
@@ -224,7 +226,7 @@ extern "C" NTSTATUS StartHypervisor() {
         if (!g_VcpuData[i].VmxOnVirt || !g_VcpuData[i].VmcsVirt ||
             !g_VcpuData[i].MsrBitmapVirt || !g_VcpuData[i].HostStack ||
             !g_VcpuData[i].VmxHostIdt || !entryControlReady || !nmiControlReady || !nmiDeliveryReady || !nmiKickReady ||
-            !nmiInjectionReady || !nmiGuardReady || !g_VcpuData[i].TraceRing ||
+            !nmiInjectionReady || !nmiGuardReady || !sspBridgeReady || !g_VcpuData[i].TraceRing ||
             !g_VcpuData[i].NestedState || !probeAllocated || !entryAllocated ||
             (KNHV_RUN_NATIVE_L2_PROBE && !g_VcpuData[i].NativeVmcs02Virt)) {
             KNHV_PASSIVE_PRINT("[KNHV] CPU %u allocation failed: vmxon=%u vmcs=%u "

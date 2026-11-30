@@ -1137,6 +1137,12 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
     vcpu->LastGuestSCet = Ctx->GuestSCet;
     vcpu->LastGuestSsp = Ctx->GuestSsp;
     vcpu->LastGuestInterruptSspTable = Ctx->GuestInterruptSspTable;
+    if (!ObserveNativeCetBootstrap(*vcpu, *Ctx)) {
+        Ctx->HaltVm = 1;
+        vcpu->LastExitAction = kExitActionHalt;
+        FailFirstExitProbeAtFatalBoundary(vcpu, cpuId);
+        return;
+    }
     // IA32_KERNEL_GS_BASE is not represented in the VMCS.  The VM-exit
     // assembly stub snapshots the guest value before restoring the host
     // per-CPU value; copy that snapshot into the teardown context so the

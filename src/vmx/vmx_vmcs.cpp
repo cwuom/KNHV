@@ -203,7 +203,8 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
         }
     }
     knhv::NativeCetStatePair cetState{};
-    const knhv::NativeCetState sourceCet{sourceCr4, hostSCet, hostSsp, hostInterruptSspTable};
+    // live SSP is captured by the first normal exit with both CET loads disabled
+    const knhv::NativeCetState sourceCet{sourceCr4, hostSCet, 0, hostInterruptSspTable};
     u64 cr4Fixed0 = 0;
     u64 cr4Fixed1 = 0;
     // the optional nested diagnostic sample cannot gate baseline VMCS setup
@@ -214,6 +215,15 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
             cr4Fixed0, cr4Fixed1, cetState)) {
         PublishVmcsFailure(mutableVcpu, HvVmcsFailureControlPolicy, sourceCr4, hostCr4);
         return false;
+    }
+    if (!ConfigureNativeCetBootstrap(*mutableVcpu)) {
+        PublishVmcsFailure(mutableVcpu, HvVmcsFailureControlPolicy, sourceCr4, hostCr4);
+        return false;
+    }
+    if (g_CetVmcsEnabled) {
+        cetState.root.s_cet = 0;
+        cetState.root.ssp = 0;
+        cetState.root.interrupt_ssp_table = 0;
     }
     const u64 guestEfer = hostEfer;
     const u64 guestPat = pat;
@@ -830,7 +840,6 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
                         VM_EXIT_LOAD_HOST_EFER |
                         VM_EXIT_SAVE_GUEST_PAT |
                         VM_EXIT_LOAD_HOST_PAT;
-    if (g_CetVmcsEnabled) requestedExit |= VM_EXIT_LOAD_CET_STATE;
     u32 exitCtl = AdjustControls(requestedExit, exitCtlMsr);
     if ((exitCtl & requestedExit) != requestedExit) {
         PublishVmcsFailure(mutableVcpu, HvVmcsFailureControlPolicy,
@@ -852,7 +861,6 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
                          VM_ENTRY_LOAD_DEBUG_CONTROLS |
                          VM_ENTRY_LOAD_GUEST_EFER |
                          VM_ENTRY_LOAD_GUEST_PAT;
-    if (g_CetVmcsEnabled) requestedEntry |= VM_ENTRY_LOAD_CET_STATE;
     u32 entryCtl = AdjustControls(requestedEntry, entryCtlMsr);
     if ((entryCtl & requestedEntry) != requestedEntry) {
         PublishVmcsFailure(mutableVcpu, HvVmcsFailureControlPolicy,
