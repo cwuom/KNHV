@@ -22,6 +22,7 @@
 #include "knhv_native_nmi_injection.h"
 #include "knhv_native_nmi_guard.h"
 #include "knhv_xstate_preservation.h"
+#include "knhv_native_startup_preparation.h"
 
 #ifndef KNHV_BUILD_ID
 #define KNHV_BUILD_ID 0
@@ -545,6 +546,16 @@ inline constexpr ULONG kHvFatalBugCheck = 0x48564D58UL;
 // Cross-unit helpers. Functions that are truly local stay private to their
 // implementation file; these declarations describe the stable internal ABI.
 u32 CurrentProcessorIndex();
+inline bool CanPrepareNativeStartupOnCpu(const VcpuContext& vcpu, u32 cpu, u32 reason) {
+    static_assert(knhv::kNativeStartupCpuidExitReason == VM_EXIT_REASON_CPUID);
+    if (reason != VM_EXIT_REASON_CPUID ||
+        InterlockedCompareExchange(&g_HvLifecycle, 0, 0) != kHvLifecycleStarting) return false;
+    const bool owner = g_VcpuData != nullptr && cpu < g_ProcessorCount &&
+        &g_VcpuData[cpu] == &vcpu && CurrentProcessorIndex() == cpu;
+    return knhv::IsNativeStartupPreparationBoundary({reason,
+        InterlockedCompareExchange(const_cast<volatile LONG*>(&vcpu.VmExitCount), 0, 0),
+        true, owner, InterlockedCompareExchange(const_cast<volatile LONG*>(&vcpu.State), 0, 0) == VcpuLaunched});
+}
 LONG CurrentProcessorTag();
 u32 ControlMsr(u64 vmx_basic, u32 legacy_msr, u32 true_msr);
 bool IsCanonical(u64 value);

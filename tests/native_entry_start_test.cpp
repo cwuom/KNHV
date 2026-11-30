@@ -369,7 +369,26 @@ void RunNativeEntryStartContract(const fs::path& root, TestState& state) {
     CheckHardwareRootProfile(state);
     CheckHardwareGrant(state);
     CheckCommit(state); CheckRejected(state); CheckFailures(state);
+    const auto startup = ReadText(root / "src/include/vmm_internal.h", state);
+    const auto window = ReadText(root / "src/vmx/native_physical_window.cpp", state);
+    const auto probe = ReadText(root / "src/vmx/native_l2_probe.cpp", state);
+    Check(state, "startup preparation derives lifecycle CPU owner and exit count before the shared boundary policy",
+        ContainsInOrder(startup, {"bool CanPrepareNativeStartupOnCpu(", "kHvLifecycleStarting",
+            "CurrentProcessorIndex() == cpu", "knhv::IsNativeStartupPreparationBoundary(",
+            "vcpu.VmExitCount", "vcpu.State"}));
+    Check(state, "owned window preparation retains its one shot claim after the retryable startup boundary",
+        ContainsInOrder(window, {"void RunNativeHostMemoryAfterFirstExit(", "CanPrepareNativeStartupOnCpu(",
+            "InterlockedCompareExchange(&window.probe_status, 1, 0)", "ExerciseWindow(window)"}));
+    Check(state, "fixed hardware probe defers busy NMI or event state before claiming its one shot status",
+        ContainsInOrder(probe, {"void RunNativeL2ProbeAfterFirstExit(", "CanPrepareNativeStartupOnCpu(",
+            "CanReleaseNativeNestedEntry(vcpu)", "ClassifyNativeStartupProbeBoundary(",
+            "NativeStartupProbeBoundary::Deferred", "NativeStartupProbeBoundary::ReadFailed",
+            "InterlockedCompareExchange(&vcpu.NativeL2ProbeStatus, 1, 0)", "ExecuteProbe(vcpu, cpu)"}));
     const auto publication = ReadText(root / "src/vmx/native_nested_runtime.cpp", state);
+    Check(state, "generic engine rechecks the owned CPUID boundary before validating complete resources",
+        ContainsInOrder(publication, {"void PrepareNativeNestedHardwareAfterFirstExit(",
+            "hardware_binding.ready", "CanPrepareNativeStartupOnCpu(vcpu, cpu, vcpu.LastExitReasonRaw)", "BuildEngineSource(",
+            "knhv::BindNativeNestedEngine(", "BindHardwareAdmission(", "hardware_binding.ready = true"}));
     Check(state, "hardware publication summarizes projected samples after complete raw and whole bank checks",
         ContainsInOrder(publication, {"bool PublishNativeNestedHardwareRuntime()",
             "knhv::IsVmxCapabilityMatrixValid(&g_NestedCapabilityMatrix)",

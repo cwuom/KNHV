@@ -204,8 +204,9 @@ void RunNativeHostMemoryAfterFirstExit(VcpuContext& vcpu, u32 cpu, u32 reason) {
     if constexpr (KNHV_NATIVE_HOST_MEMORY) {
         using namespace knhv_native;
         auto* memory = g_native_host_memory;
-        if (memory == nullptr || cpu >= memory->cpu_count || reason != VM_EXIT_REASON_CPUID ||
-            InterlockedCompareExchange(&vcpu.VmExitCount, 0, 0) != 1) return;
+        if (!CanPrepareNativeStartupOnCpu(vcpu, cpu, reason) || memory == nullptr ||
+            InterlockedCompareExchange(&memory->ready, 0, 0) != 1 || cpu >= memory->cpu_count ||
+            cpu >= kHostCpuCapacity || memory->windows[cpu] == nullptr) return;
         auto& window = *memory->windows[cpu];
         if (window.vcpu != &vcpu || InterlockedCompareExchange(&window.probe_status, 1, 0) != 0) return;
         window.probe_failure = ExerciseWindow(window);

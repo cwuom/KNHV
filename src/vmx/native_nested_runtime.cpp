@@ -267,14 +267,14 @@ bool BuildProjectedHardwareRuntimeProfile(u32 expected, knhv::NestedRuntimeProfi
 
 void PrepareNativeNestedHardwareAfterFirstExit(VcpuContext& vcpu, GuestContext& context) {
     if constexpr (KNHV_NATIVE_HOST_MEMORY) {
-        if (ReadState(vcpu.VmExitCount) != 1 || vcpu.NativeEntry == nullptr ||
-            vcpu.NativeEntry->hardware_binding.ready) return;
+        if (vcpu.NativeEntry == nullptr || vcpu.NativeEntry->hardware_binding.ready) return;
+        const u32 cpu = vcpu.NestedCapabilitySample.logical_index;
+        if (!CanPrepareNativeStartupOnCpu(vcpu, cpu, vcpu.LastExitReasonRaw)) return;
         auto& diagnostic = vcpu.NativeEntry->hardware_prepare;
         diagnostic.stage = knhv_native::HardwarePrepareStage::FirstExitGate;
         diagnostic.context = reinterpret_cast<u64>(&context);
         if (ReadState(g_HvLifecycle) != kHvLifecycleStarting || vcpu.NestedState == nullptr ||
             context.HaltVm != 0 || context.AbortVm != 0 || reinterpret_cast<u64>(&context) != OwnerFrame(vcpu)) return;
-        const u32 cpu = vcpu.NestedCapabilitySample.logical_index;
         auto* memory = knhv_native::g_native_host_memory;
         diagnostic.stage = knhv_native::HardwarePrepareStage::OwnerGate;
         if (!IsCurrentOwner(vcpu, cpu) || memory == nullptr || memory->cpu_count != g_ProcessorCount ||

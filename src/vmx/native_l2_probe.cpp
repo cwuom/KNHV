@@ -164,9 +164,24 @@ void ExecuteProbe(VcpuContext& vcpu, u32 cpu) {
 
 void RunNativeL2ProbeAfterFirstExit(VcpuContext& vcpu, u32 cpu, u32 reason) {
     if constexpr (KNHV_RUN_NATIVE_L2_PROBE) {
-        if (vcpu.NativeL2 == nullptr || reason != VM_EXIT_REASON_CPUID ||
-            InterlockedCompareExchange(&vcpu.VmExitCount, 0, 0) != 1 ||
-            InterlockedCompareExchange(&vcpu.NativeL2ProbeStatus, 1, 0) != 0) return;
+        if (vcpu.NativeL2 == nullptr || !CanPrepareNativeStartupOnCpu(vcpu, cpu, reason) ||
+            InterlockedCompareExchange(&vcpu.NativeL2ProbeStatus, 0, 0) != 0) return;
+        knhv::NativeStartupEntryState preflight{};
+        preflight.nmi_idle = CanReleaseNativeNestedEntry(vcpu) && CanReleaseNativeL2Probe(vcpu);
+        if (preflight.nmi_idle) {
+            preflight.fields_read =
+                VmxOk(HvVmReadChecked(CONTROL_VM_ENTRY_INTR_INFO_FIELD, &preflight.entry_info)) &&
+                VmxOk(HvVmReadChecked(GUEST_INTERRUPTIBILITY_INFO, &preflight.interruptibility)) &&
+                VmxOk(HvVmReadChecked(GUEST_ACTIVITY_STATE, &preflight.activity)) &&
+                VmxOk(HvVmReadChecked(GUEST_PENDING_DBG_EXCEPTIONS, &preflight.pending_debug));
+        }
+        const auto boundary = knhv::ClassifyNativeStartupProbeBoundary(preflight);
+        if (boundary == knhv::NativeStartupProbeBoundary::Deferred) return;
+        if (boundary == knhv::NativeStartupProbeBoundary::ReadFailed) {
+            InterlockedCompareExchange(&vcpu.NativeL2ProbeStatus, 2, 0);
+            return;
+        }
+        if (InterlockedCompareExchange(&vcpu.NativeL2ProbeStatus, 1, 0) != 0) return;
         __try {
             ExecuteProbe(vcpu, cpu);
         }
