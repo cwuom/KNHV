@@ -78,10 +78,13 @@ bool PrepareStackGuard(VcpuContext& vcpu) {
     ULONG_PTR low = 0, high = 0;
     IoGetStackLimits(&low, &high);
     const u64 entry = reinterpret_cast<u64>(_AddressOfReturnAddress());
-    const knhv::NativeLaunchStackGuard guard{vcpu.NativeLaunch.binding.epoch, low, high, knhv::kNativeLaunchStackBudget};
+    knhv::NativeLaunchStackGuard guard{vcpu.NativeLaunch.binding.epoch, low, high, knhv::kNativeLaunchStackBudget};
     if (low == 0 || high <= low || !knhv::IsNativeCallUpperAddress(low, g_LinearAddressBits) ||
         !knhv::IsNativeLaunchStackEntry(guard, guard.epoch, entry) ||
         static_cast<u64>(IoGetRemainingStackSize()) < guard.required_bytes) return false;
+    if (!ValidateFrozenNativeLaunchSource(vcpu, guard) ||
+        guard.epoch != vcpu.NativeLaunch.binding.epoch || guard.required_bytes != knhv::kNativeLaunchStackBudget ||
+        !knhv::IsNativeLaunchStackEntry(guard, vcpu.NativeLaunch.binding.epoch, entry)) return false;
     ClearStackGuard();
     vcpu.NativeLaunch.stack = guard;
     g_HvNativeLaunchStackGuard.low = guard.low;
@@ -211,6 +214,7 @@ extern "C" void RunPreparedNativeLaunchFrozen() {
         ReadLong(g_HvTargetActiveProcessor) != static_cast<LONG>(cpu) ||
         InterlockedCompareExchange(&g_FrozenNativeLaunch.owner, 1, 0) != 0) {
         CleanupNativeReady(vcpu);
+        if (!ReleaseNativeLaunchSource(vcpu)) UnresolvedLaunch(vcpu);
         return;
     }
     InterlockedExchange(&g_FrozenNativeLaunch.broadcast_joined, 0);
@@ -223,6 +227,7 @@ extern "C" void RunPreparedNativeLaunchFrozen() {
         FinishLaunch(vcpu, binding, succeeded);
     } else CleanupNativeReady(vcpu);
     ClearStackGuard();
+    if (!ReleaseNativeLaunchSource(vcpu)) UnresolvedLaunch(vcpu);
     InterlockedExchange(&g_FrozenNativeLaunch.owner, 0);
 #endif
 }

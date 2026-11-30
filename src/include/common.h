@@ -11,6 +11,7 @@
 #include "knhv_native_return_mapping.h"
 #include "knhv_native_launch_commit.h"
 #include "knhv_native_launch_retarget.h"
+#include "knhv_native_launch_source.h"
 #include "knhv_xstate_layout.h"
 
 using u64 = unsigned __int64;
@@ -735,6 +736,7 @@ struct VcpuContext {
     knhv::NativeLaunchSnapshot NativeLaunchPrepared;
     knhv::NativeLaunchSnapshot NativeLaunchCurrent;
     knhv::NativeLaunchRetargetPlan NativeLaunchPlan;
+    knhv::NativeLaunchSourceState NativeLaunchSource;
 };
 
 static_assert(offsetof(VcpuContext, NativeHandoff) ==

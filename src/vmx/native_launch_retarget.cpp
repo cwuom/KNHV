@@ -193,7 +193,11 @@ struct RetargetOps {
 
 bool CapturePreparedNativeLaunchState(VcpuContext& vcpu) {
     SnapshotOps ops{vcpu, vcpu.NativeLaunchPrepared, nullptr, 0};
-    return CaptureNativeLaunchSnapshot(ops, vcpu.NativeLaunchPrepared);
+    if (!CaptureNativeLaunchSnapshot(ops, vcpu.NativeLaunchPrepared)) return false;
+    if (PrepareNativeLaunchSource(vcpu)) return true;
+    vcpu.NativeLaunchPrepared.failure = NativeLaunchRetargetFailure::Capture;
+    vcpu.NativeLaunchPrepared.failure_index = static_cast<u32>(vcpu.NativeLaunchSource.failure);
+    return false;
 }
 
 bool RetargetFrozenNativeLaunchState(VcpuContext& vcpu, u64 epoch, void* frame, void* thunk) {

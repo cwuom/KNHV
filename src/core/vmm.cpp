@@ -1151,7 +1151,8 @@ void StopHypervisorInternal(bool startRollback) {
     }
 
     for (u32 i = 0; i < g_ProcessorCount; ++i) {
-        if (!CanReleaseNativeL2Probe(g_VcpuData[i]) || !CanReleaseNativeNestedEntry(g_VcpuData[i])) {
+        if (!CanReleaseNativeL2Probe(g_VcpuData[i]) || !CanReleaseNativeNestedEntry(g_VcpuData[i]) ||
+            !CanReleaseNativeLaunchSource(g_VcpuData[i])) {
             PinImageForParkedCpu();
             InterlockedExchange(&g_HvLifecycle, kHvLifecycleQuarantined);
             return;
@@ -1163,6 +1164,13 @@ void StopHypervisorInternal(bool startRollback) {
         return;
     }
 
+    for (u32 i = 0; i < g_ProcessorCount; ++i) {
+        if (!ReleaseNativeLaunchSource(g_VcpuData[i])) {
+            PinImageForParkedCpu();
+            InterlockedExchange(&g_HvLifecycle, kHvLifecycleQuarantined);
+            return;
+        }
+    }
     // a bug check freezes the stop owner, so unpublish the array before freeing any backing
     auto* releasedVcpus = static_cast<VcpuContext*>(InterlockedExchangePointer(
         reinterpret_cast<PVOID volatile*>(&g_VcpuData), nullptr));

@@ -120,6 +120,7 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeLaunchFrameContract(state);
     RunNativeLaunchCommitContract(state);
     RunNativeLaunchRetargetContract(state);
+    RunNativeSourcePagingContract(state);
     RunNativeCpuFreezeContract(state);
     RunNativeReturnProofContract(state);
     RunNativeReturnValidationContract(state);

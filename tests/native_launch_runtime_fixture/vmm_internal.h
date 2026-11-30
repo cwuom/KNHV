@@ -103,6 +103,9 @@ inline const knhv::NativeVmEntryControl* NativeEntryControl(const VcpuContext& v
 bool VmReadChecked(u64 field, u64* value);
 void WriteHvTrace(VcpuContext*, u32, u32, u64, u64);
 bool RetargetFrozenNativeLaunchState(VcpuContext&, u64, void*, void*);
+bool ValidateFrozenNativeLaunchSource(VcpuContext&, knhv::NativeLaunchStackGuard&);
+bool ReleaseNativeLaunchSource(VcpuContext&);
+bool CanReleaseNativeLaunchSource(const VcpuContext&);
 bool NativeCetBootstrapIsLive(const VcpuContext&);
 extern "C" void AbortHvLaunch(u64 flags);
 extern "C" void MarkCurrentVcpuRunning();

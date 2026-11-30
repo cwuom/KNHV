@@ -22,6 +22,8 @@ thread_local u32 local_cpu = 0;
 thread_local int irql = DISPATCH_LEVEL;
 int checks = 0, failures = 0, api_calls = 0, api_returns = 0, aborts = 0;
 int inner_calls = 0, retargets = 0, observations = 0, nmis = 0;
+int source_validations = 0, source_releases = 0;
+bool source_retained = true;
 bool cet_hook = false, callback_returned_before_join = false;
 void Check(const char* name, bool good) {
     ++checks;
@@ -145,6 +147,32 @@ bool IsNativeProcessorReleased(VcpuContext& vcpu) {
 }
 bool CanReleaseNativeNestedEntry(const VcpuContext&) { return true; }
 bool CanReleaseNativeL2Probe(const VcpuContext&) { return true; }
+bool ValidateFrozenNativeLaunchSource(VcpuContext& vcpu, knhv::NativeLaunchStackGuard& guard) {
+    ++source_validations;
+    Check("source mapping checks run on the claimed physical target",
+        local_cpu == 0 && irql == IPI_LEVEL && MatchesFrozenNativeLaunch(0, guard.epoch) &&
+        vcpu.NativeLaunch.phase == Phase::Bound);
+    if (scenario == "source-guard-outside") guard.high = kEntry - 1;
+    if (scenario == "source-guard-epoch") ++guard.epoch;
+    if (scenario == "source-guard-budget") guard.required_bytes = knhv::kNativeLaunchMinimumStack;
+    return scenario != "source-reject";
+}
+bool CanReleaseNativeLaunchSource(const VcpuContext& vcpu) {
+    return !NativeLaunchFreezeHeld() &&
+        (vcpu.NativeLaunch.phase == Phase::Idle || vcpu.NativeLaunch.phase == Phase::Joined ||
+         vcpu.NativeLaunch.phase == Phase::Cancelled);
+}
+bool ReleaseNativeLaunchSource(VcpuContext& vcpu) {
+    ++source_releases;
+    Check("source mappings release only after real API join or no broadcast",
+        local_cpu == 0 && irql == DISPATCH_LEVEL && CanReleaseNativeLaunchSource(vcpu) &&
+        (api_calls == 0 || api_returns == 1));
+    Check("source aliases are not released under a published assembly guard",
+        g_HvNativeLaunchStackGuard.epoch == 0);
+    if (scenario == "source-release-fail") return false;
+    source_retained = false;
+    return true;
+}
 u64 HvVmPtrSt(u64* current) {
     Check("VMX pointer operations only run on the physical target", local_cpu == 0);
     *current = cpus[0].VmcsPhys; return 0;
@@ -216,10 +244,11 @@ extern "C" ULONG_PTR EnablePreparedHvCallback(ULONG_PTR epoch) {
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
     scenario = argv[1];
-    const std::array<const char*, 18> scenarios{"happy", "nmi-before-receipt", "nmi-before-publication",
+    const std::array<const char*, 23> scenarios{"happy", "nmi-before-receipt", "nmi-before-publication",
         "nmi-before-mark", "nmi-after-mark", "bad-source", "fatal-tail", "missing-mark", "retarget-fail",
         "frame-reject", "early-abort", "stack-budget", "prebarrier-reject", "two-cpu", "released-peer",
-        "nmi-high-before-receipt", "nmi-high-before-publication", "thunk-high-reject"};
+        "nmi-high-before-receipt", "nmi-high-before-publication", "thunk-high-reject",
+        "source-reject", "source-guard-outside", "source-release-fail", "source-guard-epoch", "source-guard-budget"};
     bool recognized = false;
     for (const auto* name : scenarios) recognized = recognized || scenario == name;
     if (!recognized) return 2;
@@ -227,18 +256,29 @@ int main(int argc, char** argv) {
     bool parked = false;
     try { RunPreparedNativeLaunchFrozen(); } catch (const ExpectedPark&) { parked = true; }
     const bool expect_park = scenario == "bad-source" || scenario == "fatal-tail" ||
-        scenario == "missing-mark" || scenario == "thunk-high-reject";
+        scenario == "missing-mark" || scenario == "thunk-high-reject" || scenario == "source-release-fail";
     const bool native_failure = scenario == "retarget-fail" || scenario == "frame-reject" ||
-        scenario == "early-abort" || scenario == "stack-budget" || scenario == "prebarrier-reject";
+        scenario == "early-abort" || scenario == "stack-budget" || scenario == "prebarrier-reject" ||
+        scenario == "source-reject" || scenario == "source-guard-outside" ||
+        scenario == "source-guard-epoch" || scenario == "source-guard-budget";
     Check("park outcome agrees with the requested fault", parked == expect_park);
     if (expect_park) {
-        Check("an unresolved operation retains the actual claim", NativeLaunchFreezeHeld());
-        Check("park cannot fabricate API join or cleanup", api_returns == 0 && aborts == 0);
-        Check("park does not publish Joined", cpus[0].NativeLaunch.phase != Phase::Joined);
+        Check("unresolved source mappings stay retained", source_retained);
+        if (scenario == "source-release-fail") {
+            Check("a release failure retains resources after the real join", api_returns == 1 &&
+                source_releases == 1 && !NativeLaunchFreezeHeld() && cpus[0].State == VcpuParked);
+        } else {
+            Check("an unresolved operation retains the actual claim", NativeLaunchFreezeHeld());
+            Check("park cannot fabricate API join or cleanup", api_returns == 0 && aborts == 0 && source_releases == 0);
+            Check("park does not publish Joined", cpus[0].NativeLaunch.phase != Phase::Joined);
+        }
     } else {
+        Check("joined or unbroadcast completion releases source mappings once", source_releases == 1 && !source_retained);
         Check("normal completion releases the hold", !NativeLaunchFreezeHeld());
         Check("the stack guard is revoked", g_HvNativeLaunchStackGuard.epoch == 0);
         if (native_failure) {
+            if (scenario.rfind("source-", 0) == 0)
+                Check("source rejection prevents the inner frame and VMCS retarget", source_validations == 1 && inner_calls == 0 && retargets == 0);
             Check("native cleanup executes exactly once", aborts == 1 && IsNativeProcessorReleased(cpus[0]));
             Check("native failure stays distinct from guest success", cpus[0].NativeLaunch.result == knhv::NativeLaunchResult::NativeFailure);
             Check("only an actual broadcast return produces Joined",

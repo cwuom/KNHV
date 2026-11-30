@@ -209,6 +209,7 @@ set(SOURCES
         src/vmx/native_launch_freeze.cpp
         src/vmx/native_launch_retarget.cpp
         src/vmx/native_launch_receipt.cpp
+        src/vmx/native_launch_source.cpp
         src/vmx/native_nested_entry.cpp
         src/vmx/native_nested_runtime.cpp
         src/vmx/native_entry_start.cpp
@@ -545,6 +546,7 @@ if(KNHV_BUILD_TESTS)
             tests/native_launch_frame_asm.asm
             tests/native_launch_commit_test.cpp
             tests/native_launch_retarget_test.cpp
+            tests/native_source_paging_test.cpp
             tests/native_cpu_freeze_test.cpp
             tests/native_return_proof_test.cpp
             tests/native_return_validation_test.cpp
@@ -735,11 +737,39 @@ if(KNHV_BUILD_TESTS)
             nmi-before-mark nmi-after-mark bad-source fatal-tail missing-mark
             retarget-fail frame-reject early-abort stack-budget prebarrier-reject
             two-cpu released-peer nmi-high-before-receipt
-            nmi-high-before-publication thunk-high-reject)
+            nmi-high-before-publication thunk-high-reject source-reject
+            source-guard-outside source-release-fail source-guard-epoch source-guard-budget)
         add_test(NAME "KNHV_LaunchRuntime_${_knhv_launch_case}"
                  COMMAND KNHV_LaunchRuntimeTests "${_knhv_launch_case}")
         set_tests_properties("KNHV_LaunchRuntime_${_knhv_launch_case}" PROPERTIES TIMEOUT 60)
     endforeach()
+    add_executable(KNHV_NativeLaunchSourceTests
+            tests/native_launch_source_test.cpp
+            src/vmx/native_launch_source.cpp)
+    knhv_set_artifact_layout(KNHV_NativeLaunchSourceTests program)
+    if(_knhv_toolchain_includes)
+        target_include_directories(KNHV_NativeLaunchSourceTests SYSTEM BEFORE PRIVATE
+                                   ${_knhv_toolchain_includes})
+    endif()
+    target_include_directories(KNHV_NativeLaunchSourceTests BEFORE PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_launch_source_fixture"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/include")
+    if(_knhv_user_toolchain_libdirs)
+        target_link_directories(KNHV_NativeLaunchSourceTests PRIVATE
+                                ${_knhv_user_toolchain_libdirs})
+    endif()
+    target_compile_definitions(KNHV_NativeLaunchSourceTests PRIVATE KNHV_NATIVE_HOST_MEMORY=1)
+    target_compile_options(KNHV_NativeLaunchSourceTests PRIVATE
+            /W4 /WX /EHs /EHc- /GR /GS /permissive- /std:c++17 /utf-8)
+    set_property(TARGET KNHV_NativeLaunchSourceTests PROPERTY MSVC_RUNTIME_LIBRARY
+                 "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    set_property(TARGET KNHV_NativeLaunchSourceTests APPEND_STRING PROPERTY
+                 LINK_FLAGS " /DEBUG /INCREMENTAL:NO")
+    if(_knhv_saved_cxx_standard_libraries)
+        target_link_libraries(KNHV_NativeLaunchSourceTests PRIVATE ${_knhv_test_standard_libraries})
+    endif()
+    add_test(NAME KNHV_NativeLaunchSourceTests COMMAND KNHV_NativeLaunchSourceTests)
+    set_tests_properties(KNHV_NativeLaunchSourceTests PROPERTIES TIMEOUT 60)
     find_program(KNHV_WINDOWS_POWERSHELL NAMES powershell.exe)
     if(KNHV_WINDOWS_POWERSHELL)
         add_test(NAME KNHV_NestedPerformanceGateTests

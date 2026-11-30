@@ -129,6 +129,7 @@ void RunNativeFarCallContract(TestState& state);
 void RunNativeLaunchFrameContract(TestState& state);
 void RunNativeLaunchCommitContract(TestState& state);
 void RunNativeLaunchRetargetContract(TestState& state);
+void RunNativeSourcePagingContract(TestState& state);
 void RunNativeCpuFreezeContract(TestState& state);
 void RunNativeReturnProofContract(TestState& state);
 void RunNativeReturnValidationContract(TestState& state);
