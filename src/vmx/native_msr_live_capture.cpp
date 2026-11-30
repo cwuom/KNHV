@@ -29,9 +29,17 @@ bool Controls(knhv::NativeMsrLiveInput& input) {
     return true;
 }
 
-void Assembly(knhv::NativeMsrLiveInput& input, const VcpuContext& vcpu, const GuestContext& context, bool prefix_valid) {
+bool Assembly(knhv::NativeMsrLiveInput& input, const VcpuContext& vcpu, const GuestContext& context, bool prefix_valid) {
     knhv::SetNativeMsrLiveAssembly(input, context, prefix_valid,
         g_XsavesEnabled && vcpu.NativeEntry->host_capabilities.xss_available);
+    if (!HasNativeCetUserImage(vcpu)) return true;
+    knhv::CetUserState state{};
+    if (!prefix_valid || !ReadNativeCetUserContext(vcpu, context, state)) return false;
+    input.user_cet = state.control;
+    input.pl3_ssp = state.pl3_ssp;
+    input.user_cet_known = true;
+    input.pl3_ssp_known = vcpu.NativeEntry->host_capabilities.capabilities.cet_ss;
+    return true;
 }
 
 bool ReadImage(void* context, u32 field, u64& value) {
@@ -101,8 +109,8 @@ bool RefreshNativeMsrLive01(VcpuContext& vcpu, const GuestContext& context, u32 
     ContextSource source{context};
     input.context = &source;
     input.read_field = ContextSource::Read;
-    Assembly(input, vcpu, context, context.HaltVm == 0 && context.AbortVm == 0);
-    if (!Controls(input) || CaptureNativeMsrLive(input, entry.live01) != NativeMsrLiveStatus::Success ||
+    if (!Assembly(input, vcpu, context, context.HaltVm == 0 && context.AbortVm == 0) ||
+        !Controls(input) || CaptureNativeMsrLive(input, entry.live01) != NativeMsrLiveStatus::Success ||
         !knhv_native::ReadNativeRoot01Current(vcpu, current) ||
         ReadNativeMsrLive(entry.live01, Identity(vcpu, false), 0xC0000100U).status != NativeMsrValueStatus::Success)
         return Fail(vcpu, entry.live01);
@@ -123,8 +131,8 @@ bool CaptureNativeMsrLive02(VcpuContext& vcpu, const GuestContext& context, bool
     input.identity = Identity(vcpu, true);
     input.normal_exit = !entry.exit_capture.entry_failure;
     if (!Current02(vcpu) || !Controls(input)) return Fail(vcpu, entry.live02);
-    Assembly(input, vcpu, context, prefix_valid);
-    if (!CaptureTscAux02(vcpu, input) || !CaptureNativeMsrExitAssembly(input, prefix_valid, entry.exit_assembly) || !Current02(vcpu))
+    if (!Assembly(input, vcpu, context, prefix_valid) || !CaptureTscAux02(vcpu, input) ||
+        !CaptureNativeMsrExitAssembly(input, prefix_valid, entry.exit_assembly) || !Current02(vcpu))
         return Fail(vcpu, entry.live02);
     if (!input.normal_exit) {
         const auto status = CaptureNativeMsrLive(input, entry.live02);

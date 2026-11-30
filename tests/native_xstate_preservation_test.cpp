@@ -218,9 +218,9 @@ void CheckSupervisorCet(TestState& state) {
     Check(state, "a sealed CET_S preservation plan validates the full private supervisor descriptor set",
         built && ValidateXstatePreservationCpu(caps, plan, caps, request) == Status::Success);
     request.host_supervisor = 0; request.native_compacted_bytes = 832;
-    Check(state, "an empty native supervisor selector still preserves only physical CET_S privately",
+    Check(state, "an empty native supervisor selector still preserves both physical CET components privately",
         BuildXstatePreservationPlan(caps, request, plan) == Status::Success &&
-        plan.host_supervisor == 0 && plan.supervisor == 0x1000 && plan.image_bytes == 864);
+        plan.host_supervisor == 0 && plan.supervisor == 0x1800 && plan.image_bytes == 880);
     request = Request();
     request.capacity = 1007;
     Failure(state, "CET_S private capacity includes its bytes even when Windows Hss omits it",
@@ -305,6 +305,31 @@ void CheckFxsave(TestState& state) {
     Failure(state, "legacy FX preservation still enforces its fixed 512-byte capacity",
         unavailable, request, Status::CapacityExceeded);
 }
+
+void CheckUserCetWithoutHostSelection(TestState& state) {
+    const auto caps = Capabilities();
+    auto request = Request();
+    request.host_supervisor = 0; request.native_compacted_bytes = 832;
+    XstatePreservationPlan plan{};
+    Check(state, "CET_U is private even when Hss and Gss do not select it",
+        BuildXstatePreservationPlan(caps, request, plan) == Status::Success &&
+        plan.host_supervisor == 0 && plan.supervisor == 0x800 &&
+        plan.native_layout.compacted_bytes == 832 && plan.image_bytes == 856);
+    request.capacity = 855;
+    Failure(state, "private CET_U consumes capacity even outside the native selector",
+        caps, request, Status::CapacityExceeded);
+    request.capacity = 856;
+    const bool built = BuildXstatePreservationPlan(caps, request, plan) == Status::Success;
+    Check(state, "the exact CET_U private capacity validates per CPU",
+        built && ValidateXstatePreservationCpu(caps, plan, caps, request) == Status::Success);
+    auto local = caps; local.supervisor_supported &= ~(1ULL << 11);
+    Check(state, "a later CPU cannot omit a private CET_U component absent from Hss",
+        built && ValidateXstatePreservationCpu(caps, plan, local, request) == Status::IncompatibleLayout);
+    auto absent = caps; absent.supervisor_supported &= ~(1ULL << 11);
+    Check(state, "private selection never invents a physically absent CET_U component",
+        BuildXstatePreservationPlan(absent, request, plan) == Status::Success &&
+        plan.supervisor == 0 && plan.image_bytes == 840);
+}
 }  // namespace
 
 void RunNativeXstatePreservationContract(TestState& state) {
@@ -312,6 +337,7 @@ void RunNativeXstatePreservationContract(TestState& state) {
     CheckFailures(state);
     CheckPerCpu(state);
     CheckSupervisorCet(state);
+    CheckUserCetWithoutHostSelection(state);
     CheckFxsave(state);
 }
 }  // namespace knhv_tests

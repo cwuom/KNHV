@@ -7,7 +7,7 @@ namespace knhv {
 
 enum class NativeMsrLiveOrigin : u32 { Normal01, Normal02 };
 enum class NativeMsrLiveStatus : u32 { InvalidInput, Success, NoNormalExit, ReadFailed };
-constexpr u32 kNativeMsrLiveValues = 10;
+constexpr u32 kNativeMsrLiveValues = 12;
 
 struct NativeMsrLiveIdentity {
     u64 capability_generation = 0;
@@ -33,6 +33,10 @@ struct NativeMsrLiveInput {
     u64 tsc_aux = 0;
     bool tsc_aux_known = false;
     bool tsc_aux_required = false;
+    u64 user_cet = 0;
+    u64 pl3_ssp = 0;
+    bool user_cet_known = false;
+    bool pl3_ssp_known = false;
 };
 struct NativeMsrLiveSnapshot {
     NativeMsrLiveIdentity identity{};

@@ -126,7 +126,8 @@ knhv::NativeVmcs02Status PrepareNativeEntryMsrShadowCandidate(VcpuContext& vcpu,
     input.lists = &entry.plan02.msr_lists;
     input.source = {source.capability_generation, source.epoch, source.sequence, source.region_gpa, source.cpu, source.model_generation};
     input.policy = {&entry.host_capabilities, &entry.vmx_msrs, g_GuestXssWriteMask & g_XsavesMask,
-        g_XsavesEnabled && entry.host_capabilities.xss_available, (exit & ((1U << 19) | (1U << 21))) == ((1U << 19) | (1U << 21))};
+        g_XsavesEnabled && entry.host_capabilities.xss_available, (exit & ((1U << 19) | (1U << 21))) == ((1U << 19) | (1U << 21)),
+        HasNativeCetUserImage(vcpu)};
     input.destination = entry.entry_msr_shadow_buffer;
     input.physical = entry.entry_msr_shadow_frame;
     input.capacity = kNativeEntryMsrShadowCapacity;

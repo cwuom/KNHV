@@ -9,7 +9,8 @@ constexpr Field kFields[] = {
     {0x174, kVmcsFieldGuestSysenterCs, 0}, {0x175, kVmcsFieldGuestSysenterEsp, 0},
     {0x176, kVmcsFieldGuestSysenterEip, 0}, {0x1D9, kVmcsFieldGuestDebugctl, 1U << 2},
     {0x277, kVmcsFieldGuestPat, 1U << 18}, {0xC0000080U, kVmcsFieldGuestEfer, 1U << 20},
-    {0xC0000102U, ~u32{0}, 0}, {0xDA0, ~u32{0}, 0}
+    {0xC0000102U, ~u32{0}, 0}, {0xDA0, ~u32{0}, 0},
+    {0x6A0, ~u32{0}, 0}, {0x6A7, ~u32{0}, 0}
 };
 static_assert(sizeof(kFields) / sizeof(kFields[0]) == kNativeMsrLiveValues);
 
@@ -54,6 +55,8 @@ NativeMsrLiveStatus CaptureNativeMsrLive(const NativeMsrLiveInput& input, Native
     if (input.exit_msr_load_count == 0) {
         if (input.kernel_gs_known) { candidate.values[8] = input.kernel_gs; candidate.known |= 1U << 8; }
         if (input.xss_known) { candidate.values[9] = input.xss; candidate.known |= 1U << 9; }
+        if (input.user_cet_known) { candidate.values[10] = input.user_cet; candidate.known |= 1U << 10; }
+        if (input.pl3_ssp_known) { candidate.values[11] = input.pl3_ssp; candidate.known |= 1U << 11; }
     }
     candidate.status = NativeMsrLiveStatus::Success;
     candidate.tsc_aux = input.tsc_aux_known ? input.tsc_aux : 0;
@@ -64,7 +67,7 @@ NativeMsrLiveStatus CaptureNativeMsrLive(const NativeMsrLiveInput& input, Native
 }
 NativeMsrValueResult ReadNativeMsrLive(const NativeMsrLiveSnapshot& snapshot, const NativeMsrLiveIdentity& expected, u32 msr) {
     if (!snapshot.ready || snapshot.status != NativeMsrLiveStatus::Success || !Valid(expected) ||
-        !Same(snapshot.identity, expected) || (snapshot.known & ~0x3FFU) != 0 || (snapshot.known & 0x1FU) != 0x1FU) return {};
+        !Same(snapshot.identity, expected) || (snapshot.known & ~0xFFFU) != 0 || (snapshot.known & 0x1FU) != 0x1FU) return {};
     if (snapshot.tsc_aux_known && snapshot.tsc_aux > 0xFFFFFFFFULL) return {};
     if (msr == kNativeTscAuxMsr)
         return snapshot.tsc_aux_known ? NativeMsrValueResult{NativeMsrValueStatus::Success, snapshot.tsc_aux} :

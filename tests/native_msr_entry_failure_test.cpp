@@ -30,7 +30,7 @@ struct Fixture {
     bool ready = false;
 
     Fixture(std::initializer_list<NativeMsrListEntry> table = {{0x277, 0, kOtherPat}, {0xC0000080U, 0, 0x101}, kFail},
-            u64 qualification = 3) {
+            u64 qualification = 3, bool user_cet = false) {
         const u32 count = static_cast<u32>(table.size());
         ready = model.Start() && model.EntryState() && BindNestedEntryCoordinator(owner, model.cpu, 7, 3);
         ready &= model.WriteField(kVmcsFieldVmentryMsrLoadAddress, 0x1000).status == HvStatus::Success &&
@@ -40,6 +40,7 @@ struct Fixture {
         host.logical_index = bank.capabilities.logical_index;
         host.capabilities.linear_bits = 48;
         host.capabilities.efer_allowed = 0xD01;
+        host.capabilities.cet_ss = host.capabilities.cet_ibt = user_cet;
         data.Table(NativeMsrListKind::EntryLoad, 0x1000, count);
         u64 address = 0x1000;
         for (const auto& item : table) {
@@ -52,6 +53,7 @@ struct Fixture {
         copy.source = {host.generation, owner.epoch, owner.sequence, model.cpu.current_vmcs_gpa,
             owner.logical_index, model.cpu.generation};
         copy.policy = {&host, &bank, 0, false, true};
+        copy.policy.cet_user_frame_known = user_cet;
         copy.destination = entries.data();
         copy.physical = 0xD000;
         copy.capacity = 8;
@@ -143,6 +145,19 @@ void CheckPrefix(TestState& state) {
     cet.plan.image.Put(kVmcsFieldGuestInterruptSspTable, 0xFFFF800000002000ULL);
     Check(state, "reason34 inherits completed implicit guest CET loads while preserving MSR prefix order",
         cet.Build() && cet.Value(kVmcsFieldGuestSCet) == 0x1008 && cet.Value(kVmcsFieldGuestSsp) == 0xFFFF800000001000ULL);
+}
+
+void CheckUserCetPrefix(TestState& state) {
+    Fixture f({{0x6A0, 0, 4}, {0x6A7, 0, 0x1004}, kFail}, 3, true);
+    Check(state, "reason34 accepts the real user CET hardware prefix before a later list fault",
+        f.Build() && f.Match() && f.proof.completed_entries == 2 && f.proof.failure_msr == 0xC0000100U &&
+        f.proof.policy.cet_user_frame_known && f.data.writes.empty());
+    Fixture bad({{0x6A0, 0, 4}, {0x6A7, 0, 0x1002}}, 2, true);
+    Check(state, "reason34 identifies the first malformed PL3 value after a successful control load",
+        bad.Build() && bad.Match() && bad.proof.completed_entries == 1 && bad.proof.failure_msr == 0x6A7);
+    Fixture absent({{0x6A0, 0, 0}, {0x174, 0, 0}}, 2);
+    Check(state, "reason34 cannot claim a CET load succeeded before an absent hardware failure",
+        !absent.Build() && !absent.proof.ready);
 }
 
 void CheckReject(TestState& state) {
@@ -319,6 +334,7 @@ void CheckReflection(TestState& state, u32 mode) {
 }  // namespace
 
 void RunNativeMsrEntryFailureContract(const fs::path& root, TestState& state) {
+    CheckUserCetPrefix(state);
     CheckPrefix(state);
     CheckReject(state);
     CheckGuestModes(state);

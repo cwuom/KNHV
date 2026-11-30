@@ -125,7 +125,7 @@ void CheckFailures(TestState& state) {
     Check(state, "MSR observation capture refuses incomplete identity before querying any state source", invalid);
     Fixture corrupt;
     const bool valid = corrupt.Capture();
-    corrupt.snapshot.known |= 1U << 31;
+    corrupt.snapshot.known |= 1U << 12;
     Check(state, "corrupt observation metadata cannot bypass source identity even for an untracked MSR",
         valid && corrupt.Get(0x123).status == NativeMsrValueStatus::BackendFailure);
     corrupt.snapshot.known = 0x3FE;

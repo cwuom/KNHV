@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "knhv_cet_user_state.h"
 
 enum LaunchRejectReason : long {
     LaunchRejectNone = 0,
@@ -17,6 +18,8 @@ enum LaunchRejectReason : long {
     LaunchRejectXssChanged = 11,
     LaunchRejectXssSnapshotMismatch = 12,
     LaunchRejectXsaveSizeMismatch = 13,
+    LaunchRejectUCetInvalid = 14,
+    LaunchRejectPl3SspInvalid = 15,
 };
 
 namespace knhv {
@@ -50,17 +53,20 @@ inline LaunchRejection CheckLaunchWaitpkg(bool read, uint64_t capability) {
     return {};
 }
 
-inline LaunchRejection CheckLaunchUserCet(bool read, uint64_t value) {
+inline LaunchRejection CheckLaunchUserCet(bool read, uint64_t value, const CetUserContract& contract) {
     if (!read) return {LaunchRejectUCetMsrRead, value, kLaunchUserCetMsr};
-    if ((value & kLaunchCetEnableMask) != 0) {
+    if (!IsCetUserControlValid(value, contract)) return {LaunchRejectUCetInvalid, value, kLaunchUserCetMsr};
+    if (value != 0 && !contract.preserved) {
         return {LaunchRejectUCetActive, value, kLaunchUserCetMsr};
     }
     return {};
 }
 
-inline LaunchRejection CheckLaunchPl3Ssp(bool read, uint64_t value) {
+inline LaunchRejection CheckLaunchPl3Ssp(bool read, uint64_t value, const CetUserContract& contract) {
     if (!read) return {LaunchRejectPl3SspMsrRead, value, kLaunchPl3SspMsr};
-    if (value != 0) {
+    if (!IsCetPl3SspValid(value, contract.linear_bits) || (value != 0 && !contract.shadow_stack))
+        return {LaunchRejectPl3SspInvalid, value, kLaunchPl3SspMsr};
+    if (value != 0 && !contract.preserved) {
         return {LaunchRejectPl3SspActive, value, kLaunchPl3SspMsr};
     }
     return {};

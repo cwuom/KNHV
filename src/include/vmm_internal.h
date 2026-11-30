@@ -24,6 +24,7 @@
 #include "knhv_xstate_preservation.h"
 #include "knhv_native_startup_preparation.h"
 #include "knhv_native_cet_bootstrap.h"
+#include "knhv_cet_user_state.h"
 
 #ifndef KNHV_BUILD_ID
 #define KNHV_BUILD_ID 0
@@ -558,6 +559,9 @@ bool IsNativeSspBridgeOwner(const VcpuContext& vcpu, u32 cpu);
 bool ConfigureNativeCetBootstrap(VcpuContext& vcpu);
 bool ObserveNativeCetBootstrap(VcpuContext& vcpu, GuestContext& context);
 bool CanReleaseNativeSspBridge(const VcpuContext& vcpu);
+knhv::CetUserContract GetNativeCetUserContract();
+bool HasNativeCetUserImage(const VcpuContext& vcpu);
+bool ReadNativeCetUserContext(const VcpuContext& vcpu, const GuestContext& context, knhv::CetUserState& state);
 inline bool CanPrepareNativeStartupOnCpu(const VcpuContext& vcpu, u32 cpu, u32 reason) {
     static_assert(knhv::kNativeStartupCpuidExitReason == VM_EXIT_REASON_CPUID);
     if (reason != VM_EXIT_REASON_CPUID ||

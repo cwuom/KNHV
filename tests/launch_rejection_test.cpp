@@ -47,34 +47,65 @@ void CheckWaitpkgDiagnostics(TestState& state) {
 }
 
 void CheckUserCetDiagnostics(TestState& state) {
+    const knhv::CetUserContract unavailable{48, true, true, false};
     CheckPublishedRejection(state, "U_CET read failure identifies its MSR",
-                             knhv::CheckLaunchUserCet(false, 0),
+                             knhv::CheckLaunchUserCet(false, 0, unavailable),
                              5, 0, 0x6A0);
-    const uint64_t enabled[] = {1, 2, 4, 0x8000000000000007ULL};
+    const uint64_t enabled[] = {1, 2, 4, 0xFFFF800000000007ULL};
     for (const uint64_t value : enabled) {
         CheckPublishedRejection(state, "active U_CET retains every source bit",
-                                 knhv::CheckLaunchUserCet(true, value),
+                                 knhv::CheckLaunchUserCet(true, value, unavailable),
                                  6, value, 0x6A0);
     }
     Check(state, "zero U_CET retains launch acceptance",
-          knhv::CheckLaunchUserCet(true, 0).Reason == LaunchRejectNone);
+          knhv::CheckLaunchUserCet(true, 0, unavailable).Reason == LaunchRejectNone);
     Check(state, "inactive U_CET configuration retains launch acceptance",
-          knhv::CheckLaunchUserCet(true, 0x8000000000000018ULL).Reason ==
+          knhv::CheckLaunchUserCet(true, 0xFFFF800000000018ULL, {48, true, true, true}).Reason ==
               LaunchRejectNone);
+    for (const uint64_t value : {1ULL, 3ULL, 4ULL, 7ULL, 0x38ULL, 0x400ULL, 0x800ULL,
+                                 0xFFFF800000002004ULL}) {
+        Check(state, "private CET_U admits valid active user controls without requiring native XSS selection",
+            knhv::CheckLaunchUserCet(true, value, {48, true, true, true}).Reason == LaunchRejectNone);
+    }
+    for (const uint64_t value : {1ULL << 6, 1ULL << 9, 0xC00ULL, 1ULL << 48}) {
+        CheckPublishedRejection(state, "invalid user control preserves its exact rejection value",
+            knhv::CheckLaunchUserCet(true, value, {48, true, true, true}), 14, value, 0x6A0);
+    }
+    Check(state, "inactive nonzero user controls also require private preservation",
+        knhv::CheckLaunchUserCet(true, 0x18, unavailable).Reason == LaunchRejectUCetActive);
+    Check(state, "user controls cannot enable a physical CET feature that is absent",
+        knhv::CheckLaunchUserCet(true, 1, {48, false, true, true}).Reason == LaunchRejectUCetInvalid &&
+        knhv::CheckLaunchUserCet(true, 4, {48, true, false, true}).Reason == LaunchRejectUCetInvalid);
+    Check(state, "user bitmap canonicality follows CPU57 independently of root paging",
+        knhv::CheckLaunchUserCet(true, 0x1000000000004ULL, {57, true, true, true}).Reason == LaunchRejectNone &&
+        knhv::CheckLaunchUserCet(true, 0x1000000000004ULL, {48, true, true, true}).Reason == LaunchRejectUCetInvalid);
 }
 
 void CheckPl3AndFredDiagnostics(TestState& state) {
+    const knhv::CetUserContract unavailable{48, true, true, false};
     CheckPublishedRejection(state, "PL3_SSP read failure identifies its MSR",
-                             knhv::CheckLaunchPl3Ssp(false, 0),
+                             knhv::CheckLaunchPl3Ssp(false, 0, unavailable),
                              7, 0, 0x6A7);
-    const uint64_t pointers[] = {1, 0x1234567812345678ULL, ~0ULL};
+    const uint64_t pointers[] = {4, 0xFFFF800000001004ULL};
     for (const uint64_t value : pointers) {
         CheckPublishedRejection(state, "nonzero PL3_SSP retains its raw value",
-                                 knhv::CheckLaunchPl3Ssp(true, value),
+                                 knhv::CheckLaunchPl3Ssp(true, value, unavailable),
                                  8, value, 0x6A7);
     }
     Check(state, "zero PL3_SSP retains launch acceptance",
-          knhv::CheckLaunchPl3Ssp(true, 0).Reason == LaunchRejectNone);
+          knhv::CheckLaunchPl3Ssp(true, 0, unavailable).Reason == LaunchRejectNone);
+    for (const uint64_t value : {4ULL, 0xFFFF800000001004ULL}) {
+        Check(state, "private CET_U admits aligned nonzero PL3 with bit2 independently of live SSP",
+            knhv::CheckLaunchPl3Ssp(true, value, {48, true, true, true}).Reason == LaunchRejectNone);
+    }
+    for (const uint64_t value : {1ULL, 2ULL, 3ULL, 1ULL << 48}) {
+        CheckPublishedRejection(state, "invalid PL3 preserves its exact rejection value",
+            knhv::CheckLaunchPl3Ssp(true, value, {48, true, true, true}), 15, value, 0x6A7);
+    }
+    Check(state, "PL3 uses CPU57 canonicality and still requires physical shadow stacks",
+        knhv::CheckLaunchPl3Ssp(true, 0x1000000000004ULL, {57, true, true, true}).Reason == LaunchRejectNone &&
+        knhv::CheckLaunchPl3Ssp(true, 0x1000000000004ULL, {48, true, true, true}).Reason == LaunchRejectPl3SspInvalid &&
+        knhv::CheckLaunchPl3Ssp(true, 4, {48, false, true, true}).Reason == LaunchRejectPl3SspInvalid);
     CheckPublishedRejection(state, "active FRED preserves CR4 and its mask",
                              knhv::CheckLaunchFred(0x100B50EF8ULL),
                              9, 0x100B50EF8ULL, 0x100000000ULL);

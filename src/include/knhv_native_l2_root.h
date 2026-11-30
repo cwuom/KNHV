@@ -1,6 +1,7 @@
 #pragma once
 
 #include "knhv_native_l2_transition.h"
+#include "knhv_cet_user_state.h"
 
 namespace knhv {
 
@@ -14,6 +15,8 @@ struct NativeL2RootProfile {
     // CS, SS, DS, ES, FS, GS, LDTR, TR, in the assembly save order
     u64 selectors[8];
     u64 host_selectors[8];
+    CetUserContract user_cet_contract{};
+    u64 pl3_ssp = 0;
 };
 
 inline bool IsNativeL2RootProfileSafe(const NativeL2RootProfile& profile) {
@@ -21,7 +24,8 @@ inline bool IsNativeL2RootProfileSafe(const NativeL2RootProfile& profile) {
                                      (1U << 14) | (1U << 17);
     if (!profile.observed_vmexit || (profile.rflags & forbidden_flags) != 0 ||
         profile.dr7 != 0x400 || profile.debugctl != 0 ||
-        ((profile.supervisor_cet | profile.user_cet) & 7U) != 0 ||
+        (profile.supervisor_cet & 7U) != 0 ||
+        !IsCetUserStateSafe({profile.user_cet, profile.pl3_ssp}, profile.user_cet_contract) ||
         profile.selectors[0] == 0 || profile.selectors[7] == 0 ||
         profile.selectors[6] != 0) return false;
     for (u32 index = 0; index < 8; ++index) {

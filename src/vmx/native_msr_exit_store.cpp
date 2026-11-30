@@ -94,6 +94,9 @@ struct StoreAccess {
         const auto& source = entry.exit_store_source;
         if (msr == kNativeTscAuxMsr && !entry.host_capabilities.tsc_aux_available)
             return {NativeMsrValueStatus::Unsupported, 0};
+        const auto& cet = entry.host_capabilities.capabilities;
+        if ((msr == 0x6A0 && !cet.cet_ss && !cet.cet_ibt) || (msr == 0x6A7 && !cet.cet_ss))
+            return access.Identity() ? NativeMsrValueResult{NativeMsrValueStatus::GuestGp, 0} : NativeMsrValueResult{};
         const auto result = IsNativeVmxMsr(msr) ? QueryNativeVmxMsrTransfer(&entry.vmx_msrs,
             source.capability_generation, source.cpu, msr, false) : ReadNativeMsrLive(entry.live02, source, msr);
         return access.Identity() ? result : NativeMsrValueResult{};

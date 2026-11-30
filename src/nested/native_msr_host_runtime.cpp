@@ -1,5 +1,6 @@
 #include "knhv_native_msr_host_runtime.h"
 #include "knhv_debugctl_capability.h"
+#include "knhv_cet_user_state.h"
 
 namespace knhv {
 namespace {
@@ -8,11 +9,12 @@ constexpr u32 kFields[] = {kVmcsFieldGuestFsBase, kVmcsFieldGuestGsBase, kVmcsFi
     kVmcsFieldGuestSysenterEsp, kVmcsFieldGuestSysenterEip, kVmcsFieldGuestDebugctl,
     kVmcsFieldGuestPat, kVmcsFieldGuestEfer};
 constexpr u32 kMsrs[] = {0xC0000100U, 0xC0000101U, 0x174, 0x175, 0x176, 0x1D9,
-    0x277, 0xC0000080U, 0xC0000102U, 0xDA0};
+    0x277, 0xC0000080U, 0xC0000102U, 0xDA0, 0x6A0, 0x6A7};
+static_assert(sizeof(kMsrs) / sizeof(kMsrs[0]) == kNativeMsrLiveValues);
 
 bool Shape(const NativeMsrHostRuntime& runtime, const NativeMsrLiveIdentity& expected) {
     return expected.origin == NativeMsrLiveOrigin::Normal02 && MatchNativeMsrLiveIdentity(runtime.capture, expected) &&
-        (runtime.known & ~0x3FFU) == 0 && (runtime.known & 0xFFU) == 0xFFU &&
+        (runtime.known & ~0xFFFU) == 0 && (runtime.known & 0xFFU) == 0xFFU &&
         (runtime.written & ~runtime.known) == 0 && (runtime.cr0 & (1ULL << 31)) != 0 &&
         (!runtime.tsc_aux_known || (runtime.tsc_aux_required && runtime.tsc_aux <= 0xFFFFFFFFULL)) &&
         (!runtime.tsc_aux_written || runtime.tsc_aux_known) &&
@@ -49,6 +51,10 @@ bool CaptureNativeMsrExitAssembly(const NativeMsrLiveInput& input, bool prefix_v
         output.xss_known = input.xss_known;
         if (output.kernel_gs_known) output.kernel_gs = input.kernel_gs;
         if (output.xss_known) output.xss = input.xss;
+        output.user_cet_known = input.user_cet_known;
+        output.pl3_ssp_known = input.pl3_ssp_known;
+        if (output.user_cet_known) output.user_cet = input.user_cet;
+        if (output.pl3_ssp_known) output.pl3_ssp = input.pl3_ssp;
     }
     output.ready = true;
     return true;
@@ -90,6 +96,8 @@ bool SeedNativeMsrHostRuntime(const NativeVmcsImage& image, const NativeMsrExitA
     }
     if (source.kernel_gs_known) { candidate.values[8] = source.kernel_gs; candidate.known |= 1U << 8; }
     if (source.xss_known) { candidate.values[9] = source.xss; candidate.known |= 1U << 9; }
+    if (source.user_cet_known) { candidate.values[10] = source.user_cet; candidate.known |= 1U << 10; }
+    if (source.pl3_ssp_known) { candidate.values[11] = source.pl3_ssp; candidate.known |= 1U << 11; }
     candidate.status = NativeMsrHostStatus::Ready;
     runtime = candidate;
     return true;
@@ -131,6 +139,16 @@ NativeMsrValueStatus WriteNativeMsrHostRuntime(NativeMsrHostRuntime& runtime, co
     if (msr == 0xDA0) {
         if (!host->xss_available || (value & ~host->xss_arch_mask) != 0) return Status::GuestGp;
         if (!profile.xss_frame_known || (value & ~profile.xss_frame_mask) != 0) return Status::Unsupported;
+    }
+    if (msr == 0x6A0 || msr == 0x6A7) {
+        const auto& capabilities = host->capabilities;
+        const bool present = msr == 0x6A0 ? capabilities.cet_ss || capabilities.cet_ibt : capabilities.cet_ss;
+        if (!present) return Status::GuestGp;
+        const CetUserContract contract{capabilities.linear_bits, capabilities.cet_ss, capabilities.cet_ibt, true};
+        const bool valid = msr == 0x6A0 ? IsCetUserControlValid(value, contract) :
+            IsCetPl3SspValid(value, capabilities.linear_bits);
+        if (!valid) return Status::GuestGp;
+        if (!profile.cet_user_frame_known) return Status::Unsupported;
     }
     runtime.values[slot] = value;
     runtime.known |= 1U << slot;

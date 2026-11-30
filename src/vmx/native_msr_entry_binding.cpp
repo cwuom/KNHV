@@ -139,7 +139,7 @@ bool CaptureNativeEntryMsrFailure02(VcpuContext& vcpu) {
     input.expected = CaptureIdentity(vcpu);
     input.policy = {&entry.host_capabilities, &entry.vmx_msrs, g_GuestXssWriteMask & g_XsavesMask,
         g_XsavesEnabled && entry.host_capabilities.xss_available,
-        (exit_controls & ((1U << 19) | (1U << 21))) == ((1U << 19) | (1U << 21))};
+        (exit_controls & ((1U << 19) | (1U << 21))) == ((1U << 19) | (1U << 21)), HasNativeCetUserImage(vcpu)};
     if (!BuildNativeEntryMsrFailure(input, entry.entry_msr_failure) || !access.Identity() ||
         !access.ReadCurrent(current) || current != vcpu.NativeVmcs02Phys) {
         entry.entry_msr_failure.ready = false;

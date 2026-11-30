@@ -86,7 +86,7 @@ struct LoadAccess {
             !state.msr_index_known || state.failure_msr != msr) return NativeMsrValueStatus::BackendFailure;
         const auto& source = entry.exit_load_source;
         const NativeMsrHostProfile profile{&entry.host_capabilities, g_GuestXssWriteMask & g_XsavesMask,
-            g_XsavesEnabled && entry.host_capabilities.xss_available};
+            g_XsavesEnabled && entry.host_capabilities.xss_available, HasNativeCetUserImage(access.vcpu)};
         const auto result = IsNativeVmxMsr(msr) ? QueryNativeVmxMsrTransfer(&entry.vmx_msrs,
             source.capability_generation, source.cpu, msr, true).status :
             WriteNativeMsrHostRuntime(entry.host_runtime01, source, profile, msr, value);
@@ -166,7 +166,8 @@ bool ApplyCapturedNativeHostMsrs01(VcpuContext& vcpu, GuestContext& context) {
         bool WriteAux(u64 value) const { return HvRootWriteTscAux(value); }
     } access{authorized};
     if (!CommitNativeHostTscAux(access, entry.host_runtime01, CurrentSource(vcpu), entry.tsc_aux_commit)) return false;
-    return ApplyNativeMsrHostContext(entry.host_runtime01, CurrentSource(vcpu), context);
+    return ApplyNativeMsrHostContext(entry.host_runtime01, CurrentSource(vcpu), context) &&
+        ApplyNativeCetUserContext(vcpu, context, entry.host_runtime01, CurrentSource(vcpu));
 }
 
 }  // namespace knhv_native

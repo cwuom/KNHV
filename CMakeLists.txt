@@ -202,6 +202,7 @@ set(SOURCES
         src/vmx/native_invalidation.cpp
         src/vmx/native_teardown.cpp
         src/vmx/native_cet_bootstrap.cpp
+        src/vmx/native_cet_user.cpp
         src/vmx/native_handoff_mapping.cpp
         src/vmx/native_nested_entry.cpp
         src/vmx/native_nested_runtime.cpp
@@ -507,6 +508,9 @@ if(KNHV_BUILD_TESTS)
             tests/native_teardown_test.cpp
             tests/native_sealed_teardown_test.cpp
             tests/native_cet_bootstrap_test.cpp
+            tests/native_cet_user_state_test.cpp
+            tests/native_cet_user_msr_test.cpp
+            tests/native_cet_user_transfer_test.cpp
             tests/native_ssp_program_test.cpp
             tests/native_ssp_bridge_asm_test.cpp
             tests/native_ssp_bridge_wiring_test.cpp

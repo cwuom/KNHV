@@ -107,6 +107,9 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeTeardownContract(options.root, state);
     RunNativeSealedTeardownContract(state);
     RunNativeCetBootstrapContract(state);
+    RunNativeCetUserStateContract(state);
+    RunNativeCetUserMsrContract(state);
+    RunNativeCetUserTransferContract(state);
     RunNativeSspProgramContract(state);
     RunNativeSspBridgeAsmContract(state);
     RunNativeSspBridgeWiringContract(options.root, state);

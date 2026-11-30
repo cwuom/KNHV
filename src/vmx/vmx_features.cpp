@@ -520,7 +520,7 @@ bool InitializeVmxFeatureContract() {
     const auto planned = knhv::BuildXstatePreservationPlan(physical, preservation, privatePlan);
     if (planned != knhv::XstatePreservationStatus::Success) {
         const u64 requiredXss = g_XsavesEnabled
-            ? hostXss | (physical.supervisor_supported & IA32_XSS_CET_S) : 0;
+            ? hostXss | (physical.supervisor_supported & (IA32_XSS_CET_U | IA32_XSS_CET_S)) : 0;
         knhv::XstateLayout required{};
         const auto sizeStatus = knhv::ComputeXstateLayout(physical, physical.user_supported, requiredXss, required);
         KNHV_PASSIVE_PRINT("[KNHV] private XSTATE rejected: reason=%s H=0x%llX P=0x%llX "

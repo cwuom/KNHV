@@ -494,14 +494,13 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
             }
         }
         if (localCetEnumerated) {
-            // u_cet is per logical processor/thread state, so the boot CPU
-            // snapshot cannot prove that this callback is safe. Keep the
-            // unsupported active user CET state out of the VMX transition
+            // per-thread values are sampled again while this CPU cannot migrate
+            const auto userContract = GetNativeCetUserContract();
             u64 localUCet = 0;
             const bool localUCetRead = ReadMsrSafe(MSR_IA32_U_CET, &localUCet);
             if (RecordLaunchRejection(
-                    vcpu, knhv::CheckLaunchUserCet(localUCetRead, localUCet))) {
-                KNHV_VERBOSE_PRINT("[KNHV] CPU %u has active unsupported U_CET: "
+                    vcpu, knhv::CheckLaunchUserCet(localUCetRead, localUCet, userContract))) {
+                KNHV_VERBOSE_PRINT("[KNHV] CPU %u has invalid or unpreserved U_CET: "
                                  "value=0x%llX\n", id, localUCet);
                 InterlockedExchange(&vcpu->State, VcpuFailed);
                 return 0;
@@ -512,8 +511,8 @@ extern "C" ULONG PrepareHvCallback(ULONG_PTR Context, void* GuestSp, void* Guest
                     ReadMsrSafe(MSR_IA32_PL3_SSP, &localPl3Ssp);
                 if (RecordLaunchRejection(
                         vcpu, knhv::CheckLaunchPl3Ssp(localPl3SspRead,
-                                                     localPl3Ssp))) {
-                    KNHV_VERBOSE_PRINT("[KNHV] CPU %u has active unsupported "
+                                                     localPl3Ssp, userContract))) {
+                    KNHV_VERBOSE_PRINT("[KNHV] CPU %u has invalid or unpreserved "
                                      "PL3_SSP: value=0x%llX\n", id,
                                      localPl3Ssp);
                     InterlockedExchange(&vcpu->State, VcpuFailed);

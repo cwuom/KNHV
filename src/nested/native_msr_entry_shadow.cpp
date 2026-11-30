@@ -1,6 +1,7 @@
 #include "knhv_native_msr_entry_shadow.h"
 #include "knhv_debugctl_capability.h"
 #include "knhv_native_msr_access.h"
+#include "knhv_cet_user_state.h"
 #include <cstdint>
 
 namespace knhv {
@@ -124,6 +125,16 @@ NativeMsrShadowEntry ClassifyNativeMsrShadowEntry(const NativeMsrShadowPolicy& p
     if (msr == 0xDA0) {
         if (!policy.host->xss_available || (value & ~policy.host->xss_arch_mask) != 0) return Status::HardwareFailure;
         return policy.xss_frame_known && (value & ~policy.xss_frame_mask) == 0 ? Status::Safe : Status::Unsupported;
+    }
+    if (msr == 0x6A0 || msr == 0x6A7) {
+        const auto& capabilities = policy.host->capabilities;
+        const bool present = msr == 0x6A0 ? capabilities.cet_ss || capabilities.cet_ibt : capabilities.cet_ss;
+        if (!present) return Status::HardwareFailure;
+        const CetUserContract contract{capabilities.linear_bits, capabilities.cet_ss, capabilities.cet_ibt, true};
+        const bool valid = msr == 0x6A0 ? IsCetUserControlValid(value, contract) :
+            IsCetPl3SspValid(value, capabilities.linear_bits);
+        if (!valid) return Status::HardwareFailure;
+        return policy.cet_user_frame_known ? Status::Safe : Status::Unsupported;
     }
     return Status::Unsupported;
 }

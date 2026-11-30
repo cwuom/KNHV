@@ -176,6 +176,8 @@ bool ApplyCapturedNativeKgs02(VcpuContext& vcpu, GuestContext& context);
 bool ExecuteNativeExitStore02(VcpuContext& vcpu, const GuestContext& context);
 bool PrepareNativeExitLoad01(VcpuContext& vcpu);
 bool ApplyCapturedNativeHostMsrs01(VcpuContext& vcpu, GuestContext& context);
+bool ApplyNativeCetUserContext(const VcpuContext& vcpu, GuestContext& context,
+    const knhv::NativeMsrHostRuntime& runtime, const knhv::NativeMsrLiveIdentity& expected);
 knhv::NativeVmcs02Status PreflightNativeMsrListCandidate(VcpuContext& vcpu, const knhv::NestedVmcs12& candidate);
 knhv::NativeVmcs02Status PrepareNativeEntryMsrShadowCandidate(VcpuContext& vcpu, const knhv::NestedVmcs12& candidate);
 bool DescribeNativeEntryMsrs01(VcpuContext& vcpu, knhv::NativeMsrEntryArea& area);

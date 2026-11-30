@@ -17,6 +17,10 @@ struct NativeMsrExitAssembly {
     u64 tsc_aux = 0;
     bool tsc_aux_known = false;
     bool tsc_aux_required = false;
+    u64 user_cet = 0;
+    u64 pl3_ssp = 0;
+    bool user_cet_known = false;
+    bool pl3_ssp_known = false;
 };
 
 enum class NativeMsrHostStatus : u32 { Idle, Ready, Loading, Sealed, Failed };
@@ -39,6 +43,7 @@ struct NativeMsrHostProfile {
     const NativeHost12Snapshot* host = nullptr;
     u64 xss_frame_mask = 0;
     bool xss_frame_known = false;
+    bool cet_user_frame_known = false;
 };
 
 bool CaptureNativeMsrExitAssembly(const NativeMsrLiveInput& input, bool prefix_valid, NativeMsrExitAssembly& output);

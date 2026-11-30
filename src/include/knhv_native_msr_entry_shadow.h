@@ -24,6 +24,7 @@ struct NativeMsrShadowPolicy {
     u64 xss_frame_mask = 0;
     bool xss_frame_known = false;
     bool root_restore_known = false;
+    bool cet_user_frame_known = false;
 };
 struct NativeEntryMsrShadowInput {
     const NativeMsrListsPlan* lists = nullptr;

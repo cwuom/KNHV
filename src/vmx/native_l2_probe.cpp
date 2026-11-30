@@ -23,9 +23,13 @@ bool HasSafeEntryBoundary(const VcpuContext& vcpu, knhv::NativeL2Probe& owner) {
     profile.rflags = GetRflags();
     profile.dr7 = GetDr7();
     profile.debugctl = __readmsr(MSR_IA32_DEBUGCTL);
+    profile.user_cet_contract = GetNativeCetUserContract();
+    if (profile.user_cet_contract.shadow_stack || profile.user_cet_contract.ibt) {
+        if (!HvRootReadMsr(MSR_IA32_U_CET, &profile.user_cet) ||
+            (profile.user_cet_contract.shadow_stack && !HvRootReadMsr(MSR_IA32_PL3_SSP, &profile.pl3_ssp))) return false;
+    }
     if (g_CetVmcsEnabled) {
         profile.supervisor_cet = __readmsr(MSR_IA32_S_CET);
-        profile.user_cet = __readmsr(MSR_IA32_U_CET);
         if (!IsSupervisorCetStateVmcsSafe(profile.supervisor_cet,
                 __readmsr(MSR_IA32_PL0_SSP), __readmsr(MSR_IA32_PL1_SSP),
                 __readmsr(MSR_IA32_PL2_SSP), __readmsr(MSR_IA32_INTERRUPT_SSP_TABLE))) return false;
