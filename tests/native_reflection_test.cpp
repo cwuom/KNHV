@@ -350,6 +350,18 @@ void CheckExceptionOwnership(TestState& state) {
 }  // namespace
 
 void RunNativeReflectionContract(TestState& state) {
+    for (const bool acknowledge : {false, true}) {
+        ReflectionFixture external;
+        external.capture.raw_reason = 1;
+        external.capture.metadata.Put(kVmcsFieldExitReason, 1);
+        external.capture.metadata.Put(kVmcsFieldVmExitIntrInfo, acknowledge ? 0x80000051U : 0U);
+        external.runtime.virtual_pin |= 1U;
+        external.ExitControls(kHostLoads | (acknowledge ? 1U << 15 : 0));
+        Check(state, "external IRQ exits transfer to the unmodified L1 host independently of ACK policy",
+            ClassifyNativeReflectionExit(external.capture, external.runtime, nullptr, 0, 0) == NativeReflectionOwner::L1 &&
+            external.Build() == NativeReflectionStatus::Success &&
+            external.Has(kVmcsFieldGuestRip, external.Host(kVmcsFieldHostRip)));
+    }
     ReflectionFixture stop;
     stop.capture.raw_reason = 18;
     stop.capture.metadata.Put(kVmcsFieldExitReason, 18);

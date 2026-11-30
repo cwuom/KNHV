@@ -55,6 +55,8 @@ constexpr u32 kSecondary = 1U << 31;
 constexpr u32 kMsrBitmap = 1U << 28;
 constexpr u32 kIoBitmaps = 1U << 25;
 constexpr u32 kOffset = 1U << 3;
+constexpr u32 kExternalInterruptExiting = 1U;
+constexpr u32 kAcknowledgeInterrupt = 1U << 15;
 constexpr u32 kNmiExiting = 1U << 3;
 constexpr u32 kVirtualNmis = 1U << 5;
 constexpr u32 kNmiWindow = 1U << 22;
@@ -226,7 +228,8 @@ struct Builder {
     bool Controls() {
         const auto& caps = *input.capabilities;
         u32 pin = 0;
-        if (!Control(kVmcsFieldPinControls, caps.pin_controls, kRootPinProfile | kNmiExiting | kVirtualNmis, pin) ||
+        if (!Control(kVmcsFieldPinControls, caps.pin_controls,
+                     kRootPinProfile | kExternalInterruptExiting | kNmiExiting | kVirtualNmis, pin) ||
             !Control(kVmcsFieldPrimaryControls, caps.primary_controls, kPrimaryProfile, primary) ||
             !Control(kVmcsFieldEntryControls, caps.entry_controls, kEntryProfile, entry) ||
             !Control(kVmcsFieldExitControls, caps.exit_controls, kExitProfile, exit)) return false;
@@ -260,6 +263,17 @@ struct Builder {
         return checked == NativeVmcs02Status::Success || Fail(checked, event.failure_field);
     }
 
+    bool ExitControls() {
+        u64 physical_exit = 0;
+        if (!Read(kVmcsFieldExitControls, physical_exit, true)) return false;
+        if ((plan.virtual_pin & kExternalInterruptExiting) != 0) {
+            // root01 does not intercept external IRQs, so L1 owns acknowledgment
+            physical_exit = (physical_exit & ~static_cast<u64>(kAcknowledgeInterrupt)) |
+                (exit & kAcknowledgeInterrupt);
+        }
+        return Put(kVmcsFieldExitControls, physical_exit);
+    }
+
     bool Core() {
         const auto& range = plan.msr_lists.ranges[0];
         if (!Put(kVmcsFieldVmentryMsrLoadAddress, range.count == 0 ? 0 : input.entry_msrs->physical)) return false;
@@ -268,7 +282,7 @@ struct Builder {
             if (field == kVmcsFieldEntryControls) { if (!Put(field, physical_entry)) return false; }
             else if (field == kVmcsFieldVmentryMsrLoadCount) { if (!Put(field, range.count)) return false; }
             else if (field == kVmcsFieldExitMsrStoreCount || field == kVmcsFieldExitMsrLoadCount) { if (!Put(field, 0)) return false; }
-            else if (field == kVmcsFieldExitControls) { if (!Copy(field, true)) return false; }
+            else if (field == kVmcsFieldExitControls) { if (!ExitControls()) return false; }
             else if (field == kVmcsFieldVmentryIntrInfo) { if (!Put(field, event.info)) return false; }
             else if (field == kVmcsFieldVmentryExceptionErrorCode) { if (!Put(field, event.error_code)) return false; }
             else if (field == kVmcsFieldVmentryInstructionLength) { if (!Put(field, event.instruction_length)) return false; }

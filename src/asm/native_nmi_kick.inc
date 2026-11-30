@@ -191,7 +191,7 @@ stepPolicyReady:
     mov r11d, [r10 + NMI_KICK_PIN]
     cmp r11d, [r10 + NMI_KICK_VIRTUAL_PIN]
     jne invalid
-    test r11d, NOT 3Eh
+    test r11d, NOT 3Fh
     jnz invalid
     mov ecx, r11d
     and ecx, edx

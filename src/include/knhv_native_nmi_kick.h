@@ -114,7 +114,7 @@ inline bool Capable(const NativeNmiKick& state) {
         (state.physical_pin & pin_low) == pin_low && (state.physical_pin & ~pin_high) == 0 &&
         (state.physical_exit & exit_low) == exit_low && (state.physical_exit & ~exit_high) == 0 &&
         (state.physical_pin & kNativeNmiTimer) == 0 && (state.physical_exit & kNativeNmiSaveTimer) == 0 &&
-        state.physical_pin == state.virtual_pin && (state.virtual_pin & ~0x3EU) == 0 &&
+        state.physical_pin == state.virtual_pin && (state.virtual_pin & ~0x3FU) == 0 &&
         ((state.virtual_pin & (1U << 5)) == 0 || (state.virtual_pin & (1U << 3)) != 0);
 }
 inline NativeNmiKickResult Fail(NativeNmiKick& state) {

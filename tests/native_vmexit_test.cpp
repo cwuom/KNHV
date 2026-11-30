@@ -489,6 +489,20 @@ void CheckWriteback(TestState& state) {
 }  // namespace
 
 void RunNativeVmexitContract(const fs::path& root, TestState& state) {
+    for (const bool acknowledge : {false, true}) {
+        ExitFixture external;
+        external.source.exit_controls |= acknowledge ? 1U << 15 : 0;
+        external.fields[kVmcsFieldExitReason] = 1;
+        const u64 event = acknowledge ? 0x80000051U : 0x550051U;
+        external.fields[kVmcsFieldVmExitIntrInfo] = event;
+        external.fields.erase(kVmcsFieldVmExitInstructionLength);
+        Check(state, "physical external IRQ exits retain the ACK vector and never borrow an instruction length",
+            external.Capture() == NativeVmexitStatus::Success &&
+            external.Has(kVmcsFieldVmExitIntrInfo, event) &&
+            external.Has(kVmcsFieldGuestRip, external.fields[kVmcsFieldGuestRip], true) &&
+            !external.ReadField(kVmcsFieldVmExitInstructionLength) &&
+            !external.ReadField(kVmcsFieldVmExitIntrErrorCode));
+    }
     CheckFailedEntry(state);
     CheckLiveState(state);
     CheckMetadata(state);

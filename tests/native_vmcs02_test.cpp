@@ -173,6 +173,37 @@ void CheckImages(TestState& state) {
               time.Value(kVmcsFieldTscMultiplier) == 2ULL << 48);
 }
 
+void CheckExternalInterrupts(TestState& state) {
+    constexpr u32 external = 1U;
+    constexpr u32 acknowledge = 1U << 15;
+    for (const bool root_ack : {false, true}) {
+        for (const bool intercepted : {false, true}) {
+            for (const bool ack : {false, true}) {
+                Vmcs02Fixture f;
+                f.l1[kVmcsFieldPinControls] |= intercepted ? external : 0;
+                f.l1[kVmcsFieldExitControls] |= ack ? acknowledge : 0;
+                u64 source_exit = 0;
+                f.source.Get(kVmcsFieldExitControls, source_exit);
+                source_exit = (source_exit & ~static_cast<u64>(acknowledge)) | (root_ack ? acknowledge : 0);
+                f.source.Put(kVmcsFieldExitControls, source_exit);
+                PhysicalOps hardware;
+                const bool built = f.Build() == NativeVmcs02Status::Success;
+                const auto programmed = built ? ProgramNativeVmcs02(hardware, kVmcs01, kVmcs02, f.plan)
+                                              : NativeVmcs02ProgrammingResult{};
+                u64 retained_exit = 0;
+                f.source.Get(kVmcsFieldExitControls, retained_exit);
+                Check(state, "external interrupt interception and ACK are programmed from the L1 request",
+                    built && programmed.Succeeded() &&
+                    (hardware.fields[kVmcsFieldPinControls] & external) == (intercepted ? external : 0) &&
+                    (hardware.fields[kVmcsFieldExitControls] & acknowledge) ==
+                        ((intercepted ? ack : root_ack) ? acknowledge : 0) &&
+                    f.plan.virtual_pin == f.l1[kVmcsFieldPinControls] &&
+                    f.plan.virtual_exit == f.l1[kVmcsFieldExitControls] && retained_exit == source_exit);
+            }
+        }
+    }
+}
+
 void CheckRejection(TestState& state) {
     bool unsupported = true;
     for (const auto field : {kVmcsFieldPinControls, kVmcsFieldPrimaryControls, kVmcsFieldSecondaryControls,
@@ -678,6 +709,7 @@ void CheckMsrListControls(TestState& state) {
 
 void RunNativeVmcs02Contract(TestState& state) {
     CheckImages(state);
+    CheckExternalInterrupts(state);
     CheckRejection(state);
     CheckNmiControls(state);
     CheckMsrBitmaps(state);

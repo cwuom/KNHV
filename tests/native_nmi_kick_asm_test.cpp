@@ -18,7 +18,7 @@ struct Fixture {
     NativeNmiKickHardware hw;
     u64 current = 0x3000;
     u32 cpp_calls = 0, claims = 0;
-    Fixture() : entry(*new (idt.data() + kNativeVmEntryOffset) NativeVmEntryControl{}),
+    explicit Fixture(u64 pin_caps = kPinCaps) : entry(*new (idt.data() + kNativeVmEntryOffset) NativeVmEntryControl{}),
         capture(*new (idt.data() + kNativeRootNmiOffset) NativeRootNmiControl{}),
         delivery(*new (idt.data() + kNativeNmiDeliveryOffset) NativeNmiDelivery{}),
         kick(*new (idt.data() + kNativeNmiKickOffset) NativeNmiKick{}),
@@ -27,9 +27,9 @@ struct Fixture {
         InitializeNativeRootNmiControl(capture, binding.owner, binding.idt, binding.cpu);
         InitializeNativeNmiDelivery(delivery, {binding.owner, binding.idt, binding.vmcs01, binding.frame, binding.cpu, 0});
         SealNativeNmiWindowCapabilities(delivery, {binding.owner, binding.idt, binding.vmcs01, binding.frame, binding.cpu, 0},
-            kPinCaps, 0xFFFFFFFF00000000ULL);
+            pin_caps, 0xFFFFFFFF00000000ULL);
         InitializeNativeNmiKick(kick, binding);
-        ConfigureNativeNmiKick(kick, binding, 0x1E, 0x3FFFF, kPinCaps, kExitCaps);
+        ConfigureNativeNmiKick(kick, binding, 0x1E, 0x3FFFF, pin_caps, kExitCaps);
         ArmNativeVmEntryControl(entry, binding.vmcs02, binding.vmcs02, binding.sequence, false);
         capture.pending = 1;
         hw.kick_address = reinterpret_cast<u64>(&kick);
@@ -61,6 +61,18 @@ struct Fixture {
     }
 };
 void CheckArming(TestState& test) {
+    for (const bool ack : {false, true}) {
+        Fixture f{(0x7FULL << 32) | 0x16U};
+        f.kick.virtual_pin = f.kick.physical_pin = 0x1F;
+        const u32 physical_exit = (0x3FFFFU & ~(1U << 15)) | (ack ? 1U << 15 : 0);
+        f.kick.physical_exit = physical_exit;
+        f.hw.exit = physical_exit;
+        f.hw.pin = 0x1F;
+        Check(test, "shared VM-entry assembly retains external IRQ ACK while arming a late NMI",
+            f.Arm() && f.hw.pin == 0x5F && f.hw.timer == 0 && f.hw.exit == f.kick.physical_exit &&
+            f.kick.phase == NativeNmiKickPhase::Armed && f.capture.pending == 1 && f.claims == 0 &&
+            f.hw.before_rsp == f.hw.after_rsp);
+    }
     for (const bool resume : {false, true}) {
         Fixture f;
         if (resume) ResumeNativeVmEntryControl(f.entry, f.current, f.binding.sequence, true);

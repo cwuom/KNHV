@@ -122,6 +122,24 @@ void CheckEntry(TestState& test) {
     Check(test, "L1 virtual NMI blocking cannot suppress a requested physical NMI exit",
         virtual_block.Prepare() == NativeNmiKickResult::Armed);
 }
+void CheckExternalInterrupts(TestState& test) {
+    for (const bool ack : {false, true}) {
+        Fixture f;
+        constexpr u32 external_pin = 0x1F;
+        const u32 physical_exit = (0x3FFFFU & ~(1U << 15)) | (ack ? 1U << 15 : 0);
+        const bool configured = ConfigureNativeNmiKick(f.state, f.binding, external_pin, physical_exit,
+            (0x7FULL << 32) | 0x16U, kExitCaps);
+        f.fields[kVmcsFieldPinControls] = external_pin;
+        f.fields[kVmcsFieldExitControls] = physical_exit;
+        const bool armed = configured && f.Prepare() == NativeNmiKickResult::Armed;
+        Check(test, "external interrupt controls survive a private NMI timer boundary without changing ACK",
+            armed && f.fields[kVmcsFieldPinControls] == (external_pin | kNativeNmiTimer) &&
+            f.Observe() == NativeNmiKickResult::Reflect &&
+            f.fields[kVmcsFieldPinControls] == external_pin &&
+            f.fields[kVmcsFieldExitControls] == physical_exit && f.pending == 0 && f.claims == 1 && f.Project());
+    }
+}
+
 void CheckCapture(TestState& test) {
     Fixture f;
     const bool armed = f.Prepare() == NativeNmiKickResult::Armed;
@@ -401,6 +419,7 @@ void CheckComposedReflection(TestState& test) {
 }  // namespace
 void RunNativeNmiKickContract(TestState& test) {
     CheckEntry(test); CheckCapture(test); CheckFailures(test); CheckHostFailure(test); CheckConfiguration(test);
+    CheckExternalInterrupts(test);
     CheckComposedReflection(test);
     CheckProjectionProof(test);
     CheckTimerReasonAndReceipt(test);
