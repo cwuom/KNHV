@@ -210,6 +210,7 @@ set(SOURCES
         src/vmx/native_launch_retarget.cpp
         src/vmx/native_launch_receipt.cpp
         src/vmx/native_launch_source.cpp
+        src/vmx/native_launch_attempt.cpp
         src/vmx/native_nested_entry.cpp
         src/vmx/native_nested_runtime.cpp
         src/vmx/native_entry_start.cpp
@@ -329,6 +330,12 @@ set_property(SOURCE src/asm/vmx_launch.asm tests/native_launch_frame_asm.asm
 set_property(SOURCE src/asm/vmx_launch.asm tests/native_launch_frame_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_launch_stack.inc")
+set_property(SOURCE src/asm/vmx_launch.asm tests/native_launch_attempt_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_launch_attempt.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_far_call.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_xstate_transfer.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/vmx_asm.inc")
 set_property(SOURCE src/asm/vmx_launch.asm tests/native_return_preflight_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_return_preflight.inc"
@@ -547,6 +554,9 @@ if(KNHV_BUILD_TESTS)
             tests/native_launch_commit_test.cpp
             tests/native_launch_retarget_test.cpp
             tests/native_source_paging_test.cpp
+            tests/native_launch_attempt_test.cpp
+            tests/native_launch_attempt_asm_test.cpp
+            tests/native_launch_attempt_asm.asm
             tests/native_cpu_freeze_test.cpp
             tests/native_return_proof_test.cpp
             tests/native_return_validation_test.cpp
@@ -710,7 +720,8 @@ if(KNHV_BUILD_TESTS)
     add_executable(KNHV_LaunchRuntimeTests
             tests/native_launch_runtime_test.cpp
             src/vmx/native_launch_freeze.cpp
-            src/vmx/native_launch_receipt.cpp)
+            src/vmx/native_launch_receipt.cpp
+            src/vmx/native_launch_attempt.cpp)
     knhv_set_artifact_layout(KNHV_LaunchRuntimeTests program)
     if(_knhv_toolchain_includes)
         target_include_directories(KNHV_LaunchRuntimeTests SYSTEM BEFORE PRIVATE
@@ -738,7 +749,9 @@ if(KNHV_BUILD_TESTS)
             retarget-fail frame-reject early-abort stack-budget prebarrier-reject
             two-cpu released-peer nmi-high-before-receipt
             nmi-high-before-publication thunk-high-reject source-reject
-            source-guard-outside source-release-fail source-guard-epoch source-guard-budget)
+            source-guard-outside source-release-fail source-guard-epoch source-guard-budget
+            attempt-missing attempt-epoch attempt-frame attempt-selector attempt-format
+            attempt-prepare-mode attempt-prepare-stale attempt-prepare-corrupt)
         add_test(NAME "KNHV_LaunchRuntime_${_knhv_launch_case}"
                  COMMAND KNHV_LaunchRuntimeTests "${_knhv_launch_case}")
         set_tests_properties("KNHV_LaunchRuntime_${_knhv_launch_case}" PROPERTIES TIMEOUT 60)

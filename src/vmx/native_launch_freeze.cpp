@@ -255,7 +255,7 @@ bool MatchesFrozenNativeLaunch(u32 cpu, u64 epoch) {
     u64 observed = 0;
     return epoch != 0 && ReadFrozenNativeLaunch(cpu, observed) && observed == epoch;
 }
-extern "C" ULONG PrepareFrozenHvCallback(u64 epoch, void* guest_stack, void* guest_ip) {
+extern "C" ULONG_PTR PrepareFrozenHvCallback(u64 epoch, void* guest_stack, void* guest_ip) {
 #if KNHV_NATIVE_HOST_MEMORY
     const u32 cpu = CurrentProcessorIndex();
     if (g_VcpuData == nullptr || cpu >= g_ProcessorCount || !MatchesFrozenNativeLaunch(cpu, epoch)) return 0;
@@ -275,8 +275,10 @@ extern "C" ULONG PrepareFrozenHvCallback(u64 epoch, void* guest_stack, void* gue
     const knhv::NativeLaunchFrameSource source{frame, reinterpret_cast<u64>(guest_ip),
         reinterpret_cast<u64>(HvNativeLaunchFirstCpuidInstruction), reinterpret_cast<u64>(HvNativeLaunchFirstCpuidContinuation),
         vcpu.NativeLaunchPlan.flags, static_cast<u64>(baseline), control->sequence, g_LinearAddressBits};
+    auto* capture = PrepareFrozenNativeLaunchAttempt(vcpu, frame, control->sequence);
+    if (capture == nullptr) return 0;
     MemoryBarrier();
-    return knhv::ArmNativeLaunch(record, binding, source) ? 1U : 0U;
+    return knhv::ArmNativeLaunch(record, binding, source) ? reinterpret_cast<ULONG_PTR>(capture) : 0;
 #else
     UNREFERENCED_PARAMETER(epoch); UNREFERENCED_PARAMETER(guest_stack); UNREFERENCED_PARAMETER(guest_ip);
     return 0;

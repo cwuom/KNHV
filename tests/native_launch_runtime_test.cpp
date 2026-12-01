@@ -102,6 +102,7 @@ void Initialize() {
     }
     if (scenario == "released-peer") { cpus[1].State = VcpuStopped; cpus[1].TeardownQuiesced = 1; }
     if (scenario == "prebarrier-reject") cpus[1].State = VcpuParked;
+    if (scenario == "attempt-prepare-mode") g_XstateMode = 3;
 }
 }
 
@@ -110,6 +111,10 @@ u32 g_ProcessorCount = 1, g_LinearAddressBits = 48;
 volatile LONG g_HvLifecycle = kHvLifecycleStarting, g_HvTargetActiveProcessor = 0, g_HvTargetWorkGeneration = 1;
 TargetLaunchDpcWork* g_HvTargetLaunchDpcWork = work.data();
 HostFaultRecord g_HvHostFaultRecord;
+u8 g_XstateMode = 0;
+bool g_XsavesEnabled = false;
+u32 g_XsaveStateSize = 512;
+u64 g_XsaveXcr0Mask = 0, g_XsavesMask = 0;
 
 u64 FixtureReadCr4() { return CR4_VMXE; }
 u64 FixtureTicks() { return 100; }
@@ -188,6 +193,19 @@ bool RetargetFrozenNativeLaunchState(VcpuContext& vcpu, u64 epoch, void*, void*)
     ++retargets;
     Check("retarget has an actual claimed startup epoch", MatchesFrozenNativeLaunch(0, epoch));
     vcpu.NativeLaunchPlan.flags = 2 | (1ULL << 9) | (1ULL << 10) | (1ULL << 18);
+    vcpu.NativeLaunchPlan.ready = scenario != "retarget-fail";
+    vcpu.NativeLaunchCurrent.ready = scenario != "retarget-fail";
+    vcpu.NativeLaunchCurrent.Set(knhv::NativeLaunchValue::Cr4, CR4_VMXE);
+    vcpu.NativeLaunchCurrent.segments[1].selector = 0x10;
+    vcpu.NativeLaunchCurrent.segments[2].selector = 0;
+    if (scenario == "attempt-prepare-stale" || scenario == "attempt-prepare-corrupt") {
+        vcpu.NativeLaunchAttempt.capture.phase = static_cast<u64>(knhv::NativeLaunchAttemptPhase::Captured);
+        vcpu.NativeLaunchAttempt.binding = vcpu.NativeLaunch.binding;
+        if (scenario == "attempt-prepare-corrupt") {
+            vcpu.NativeLaunchAttempt.binding.epoch = 0;
+            vcpu.NativeLaunchAttempt.binding.attempt = 0;
+        }
+    }
     return scenario != "retarget-fail";
 }
 bool NativeCetBootstrapIsLive(const VcpuContext&) {
@@ -214,8 +232,25 @@ extern "C" ULONG_PTR EnablePreparedHvCallback(ULONG_PTR epoch) {
     ++inner_calls;
     Check("the inner call receives the published stack guard", g_HvNativeLaunchStackGuard.epoch == epoch);
     if (scenario == "frame-reject") return 0;
-    if (!PrepareFrozenHvCallback(epoch, reinterpret_cast<void*>(kFrame), reinterpret_cast<void*>(GuestStartThunk))) return 0;
+    const auto prepared = PrepareFrozenHvCallback(epoch, reinterpret_cast<void*>(kFrame), reinterpret_cast<void*>(GuestStartThunk));
+    if (!prepared) return 0;
+    Check("preparation returns the actual full-width capture pointer",
+        static_cast<u64>(prepared) == reinterpret_cast<u64>(&cpus[0].NativeLaunchAttempt.capture));
     if (scenario == "early-abort") { AbortHvLaunch(0); return 0; }
+    auto& capture = cpus[0].NativeLaunchAttempt.capture;
+    if (scenario != "attempt-missing") {
+        capture.phase = static_cast<u64>(knhv::NativeLaunchAttemptPhase::Captured);
+        capture.near_rsp = kFrame - 0x28;
+        capture.far_rsp = capture.near_rsp - 0x200;
+        capture.far_return = reinterpret_cast<u64>(HvNativeLaunchFarReturn);
+        capture.cs = 0x10; capture.ss = 0; capture.rflags = 2;
+        capture.post_rsp = capture.far_rsp + 0x10;
+        capture.rbp = kFrame + 0x80;
+    }
+    if (scenario == "attempt-epoch") ++capture.epoch;
+    if (scenario == "attempt-frame") capture.far_rsp += 8;
+    if (scenario == "attempt-selector") cpus[0].NativeLaunchAttempt.image[knhv::kNativeLaunchAttemptXssOffset] = 1;
+    if (scenario == "attempt-format") capture.mode = 2;
     cpus[0].State = VcpuLaunched; cpus[0].LaunchStage = LaunchStageHandoff;
     SetExit();
     if (scenario == "nmi-before-receipt") ObserveNmi();
@@ -244,11 +279,13 @@ extern "C" ULONG_PTR EnablePreparedHvCallback(ULONG_PTR epoch) {
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
     scenario = argv[1];
-    const std::array<const char*, 23> scenarios{"happy", "nmi-before-receipt", "nmi-before-publication",
+    const std::array<const char*, 31> scenarios{"happy", "nmi-before-receipt", "nmi-before-publication",
         "nmi-before-mark", "nmi-after-mark", "bad-source", "fatal-tail", "missing-mark", "retarget-fail",
         "frame-reject", "early-abort", "stack-budget", "prebarrier-reject", "two-cpu", "released-peer",
         "nmi-high-before-receipt", "nmi-high-before-publication", "thunk-high-reject",
-        "source-reject", "source-guard-outside", "source-release-fail", "source-guard-epoch", "source-guard-budget"};
+        "source-reject", "source-guard-outside", "source-release-fail", "source-guard-epoch", "source-guard-budget",
+        "attempt-missing", "attempt-epoch", "attempt-frame", "attempt-selector", "attempt-format",
+        "attempt-prepare-mode", "attempt-prepare-stale", "attempt-prepare-corrupt"};
     bool recognized = false;
     for (const auto* name : scenarios) recognized = recognized || scenario == name;
     if (!recognized) return 2;
@@ -256,11 +293,13 @@ int main(int argc, char** argv) {
     bool parked = false;
     try { RunPreparedNativeLaunchFrozen(); } catch (const ExpectedPark&) { parked = true; }
     const bool expect_park = scenario == "bad-source" || scenario == "fatal-tail" ||
-        scenario == "missing-mark" || scenario == "thunk-high-reject" || scenario == "source-release-fail";
+        scenario == "missing-mark" || scenario == "thunk-high-reject" || scenario == "source-release-fail" ||
+        (scenario.rfind("attempt-", 0) == 0 && scenario.rfind("attempt-prepare-", 0) != 0);
     const bool native_failure = scenario == "retarget-fail" || scenario == "frame-reject" ||
         scenario == "early-abort" || scenario == "stack-budget" || scenario == "prebarrier-reject" ||
         scenario == "source-reject" || scenario == "source-guard-outside" ||
-        scenario == "source-guard-epoch" || scenario == "source-guard-budget";
+        scenario == "source-guard-epoch" || scenario == "source-guard-budget" ||
+        scenario.rfind("attempt-prepare-", 0) == 0;
     Check("park outcome agrees with the requested fault", parked == expect_park);
     if (expect_park) {
         Check("unresolved source mappings stay retained", source_retained);

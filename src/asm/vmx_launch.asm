@@ -5,11 +5,15 @@ include native_far_call.inc
 include native_return_preflight.inc
 include native_launch_frame.inc
 include native_launch_stack.inc
+include native_xstate_transfer.inc
+include native_launch_attempt.inc
 .errnz NATIVE_CALL_STACK_BYTES - NATIVE_FAR_BODY_BYTES
 
 .code
 
 PUBLIC HvLaunchGuest
+PUBLIC HvNativeLaunchFarEntry, HvNativeLaunchFarReturn, HvNativeLaunchInstruction
+PUBLIC HvNativeLaunchEarlyContinuation, HvNativeLaunchFarRetfq
 PUBLIC GuestStartThunk
 PUBLIC EnableHvCallback
 PUBLIC HvNativeLaunchFirstCpuidInstruction, HvNativeLaunchFirstCpuidContinuation
@@ -27,32 +31,51 @@ PUBLIC HvNativeReturnPreflightInstruction, HvNativeReturnPreflightContinuation
 ENDIF
 
 HvLaunchGuest proc frame
-    ; Keep a private failure stack so a VMfailValid/VMfailInvalid return cannot
-    ; overwrite the caller's shadow space. Guest RIP/RSP are prepared once by
-    ; SetupVmcs and are intentionally not rewritten in this final transition.
-    sub rsp, 200h
-    .allocstack 200h
-    .endprolog
-    lock inc dword ptr [g_HvLaunchGuestEntered]
+    db 0F3h, 00Fh, 01Eh, 0FAh
+    NATIVE_FAR_OUTER_PROLOG launchFarAllocated, launchFarFlags
+    NATIVE_FAR_ENTER HvNativeLaunchFarEntry
+HvNativeLaunchFarReturn::
+    NATIVE_FAR_OUTER_EPILOG launchNearReturn
+HvLaunchGuest endp
 
-    ; Never execute a VMX instruction after a failed preparation or an
-    ; unexpected VMXOFF. The C++ caller treats this token as a non-VMX path.
+; the attempt image is independent of every later VM-exit save
+HvNativeLaunchFarBody proc frame
+    NATIVE_LAUNCH_ATTEMPT_BODY_PROLOG HvNativeLaunchFarEntry
+    lock inc dword ptr [g_HvLaunchGuestEntered]
+IF KNHV_NATIVE_HOST_MEMORY
+    NATIVE_CAPTURE_LAUNCH_ATTEMPT launchCaptureRejected, HvNativeLaunchFarReturn
+    mov r10, rdi
+ENDIF
+    NATIVE_LAUNCH_ATTEMPT_RESTORE
+    ; a failed preparation never authorizes a VMX instruction
     mov rax, cr4
     test rax, CR4_VMXE
     jz launchNotVmx
 
     lock inc dword ptr [g_HvLaunchVmlaunchIssued]
+HvNativeLaunchInstruction::
     vmlaunch
+HvNativeLaunchEarlyContinuation::
     NATIVE_LAUNCH_CAPTURE_STATUS
+IF KNHV_NATIVE_HOST_MEMORY
+    mov [r10 + 0B8h], rax
+    mov qword ptr [r10], 3
+ENDIF
     lock inc dword ptr [g_HvLaunchVmlaunchReturned]
-    add rsp, 200h
-    ret
+    jmp launchFarReturned
 
 launchNotVmx:
     mov rax, VMX_LAUNCH_NOT_VMX_MAGIC
-    add rsp, 200h
-    ret
-HvLaunchGuest endp
+    jmp launchFarReturned
+IF KNHV_NATIVE_HOST_MEMORY
+launchCaptureRejected:
+    mov rax, VMX_LAUNCH_MARKER_FAILURE_MAGIC
+ENDIF
+launchFarReturned:
+    NATIVE_LAUNCH_ATTEMPT_RESTORE
+HvNativeLaunchFarRetfq::
+    db 048h, 0CBh
+HvNativeLaunchFarBody endp
 
 ; guest start and restore thunk
 ; the launch contract keeps the initial guest stack as a complete register frame.  The
@@ -179,9 +202,10 @@ HvPreparedLaunchFrame proc frame
     sub rsp, 20h
     call PrepareFrozenHvCallback
     add rsp, 20h
-    test al, al
+    test rax, rax
     ; rejection leaves cleanup with the runtime owner after the API joins
     jz enablePreparedRestore
+    mov [rsp], rax
     mov ecx, HV_TRACE_PRE_VMLAUNCH
     sub rsp, 20h
     call HvTraceCurrentVcpuEvent
@@ -203,6 +227,7 @@ HvPreparedLaunchFrame proc frame
     add rsp, 20h
     test al, al
     jz preparedMarkerFailure
+    mov rcx, [rsp]
     sub rsp, 20h
     call HvLaunchGuest
     add rsp, 20h

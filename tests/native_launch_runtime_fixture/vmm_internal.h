@@ -8,6 +8,8 @@
 #include <warning.h>
 #include "knhv_native_launch_commit.h"
 #include "knhv_native_vm_entry.h"
+#include "knhv_native_launch_attempt.h"
+#include "knhv_native_launch_retarget.h"
 
 using knhv::u8;
 using knhv::u32;
@@ -58,8 +60,10 @@ struct VcpuContext {
     u64 LastGuestInterruptibility = 0, LastGuestActivity = 0, LastGuestPendingDbgExceptions = 0;
     u64 LastGuestRip = 0, LastGuestRsp = 0, LastRflags = 0;
     struct { bool ready = false; } NativeLaunchPrepared;
-    struct { u64 flags = 0; u32 failure = 0; } NativeLaunchPlan;
+    struct { u64 flags = 0; u32 failure = 0; bool ready = false; } NativeLaunchPlan;
+    knhv::NativeLaunchSnapshot NativeLaunchCurrent;
     knhv::NativeLaunchRecord NativeLaunch;
+    knhv::NativeLaunchAttempt NativeLaunchAttempt;
     knhv::NativeVmEntryControl entry;
 };
 struct HostFaultRecord { volatile LONG CommitState = 0; };
@@ -68,12 +72,17 @@ extern u32 g_ProcessorCount, g_LinearAddressBits;
 extern volatile LONG g_HvLifecycle, g_HvTargetActiveProcessor, g_HvTargetWorkGeneration;
 extern TargetLaunchDpcWork* g_HvTargetLaunchDpcWork;
 extern HostFaultRecord g_HvHostFaultRecord;
+extern u8 g_XstateMode;
+extern bool g_XsavesEnabled;
+extern u32 g_XsaveStateSize;
+extern u64 g_XsaveXcr0Mask, g_XsavesMask;
 extern "C" knhv::NativeLaunchStackGuard g_HvNativeLaunchStackGuard;
 
 // addresses identify the source; the fixture never executes these tokens
 inline void (*const GuestStartThunk)() = reinterpret_cast<void (*)()>(0xFFFF800000300000ULL);
 inline const u8* const HvNativeLaunchFirstCpuidInstruction = reinterpret_cast<const u8*>(0xFFFF800000300020ULL);
 inline const u8* const HvNativeLaunchFirstCpuidContinuation = reinterpret_cast<const u8*>(0xFFFF800000300022ULL);
+inline const u8* const HvNativeLaunchFarReturn = reinterpret_cast<const u8*>(0xFFFF800000300100ULL);
 
 u64 FixtureReadCr4();
 u64 FixtureTicks();
@@ -110,11 +119,13 @@ bool NativeCetBootstrapIsLive(const VcpuContext&);
 extern "C" void AbortHvLaunch(u64 flags);
 extern "C" void MarkCurrentVcpuRunning();
 extern "C" ULONG_PTR EnablePreparedHvCallback(ULONG_PTR epoch);
-extern "C" ULONG PrepareFrozenHvCallback(u64 epoch, void* stack, void* ip);
+extern "C" ULONG_PTR PrepareFrozenHvCallback(u64 epoch, void* stack, void* ip);
 extern "C" void RunPreparedNativeLaunchFrozen();
 bool NativeLaunchFreezeHeld();
 bool ReadFrozenNativeLaunch(u32 cpu, u64& epoch);
 bool MatchesFrozenNativeLaunch(u32 cpu, u64 epoch);
+knhv::NativeLaunchAttemptCapture* PrepareFrozenNativeLaunchAttempt(VcpuContext&, u64 frame, u64 sequence);
+bool ValidateFrozenNativeLaunchAttempt(const VcpuContext&);
 bool ObserveFrozenNativeLaunchExit(VcpuContext&, GuestContext&, u32 length);
 void CompleteFrozenNativeLaunchExit(VcpuContext&, GuestContext&);
 void FailFrozenNativeLaunch(VcpuContext&);
