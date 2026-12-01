@@ -780,7 +780,10 @@ if(KNHV_BUILD_TESTS)
             first-arm-root first-missing first-phase first-write-rip first-write-rsp
             first-epoch first-sequence first-live-rip first-live-rsp first-root-field
             first-root-read first-nmi-publish first-canonical-stale first-cet-update first-high-normal
-            first-late-33 first-late-34 first-late-epoch first-late-41 first-late-owner first-late-nmi)
+            first-late-33 first-late-34 first-late-epoch first-late-41 first-late-owner first-late-nmi
+            prebarrier-nested prebarrier-l2 prebarrier-diagnostics recovery-fail
+            caller-reject binding-reject stale-prebarrier timeout-claimed-race
+            freeze-timeout stale-caller stale-binding)
         add_test(NAME "KNHV_LaunchRuntime_${_knhv_launch_case}"
                  COMMAND KNHV_LaunchRuntimeTests "${_knhv_launch_case}")
         set_tests_properties("KNHV_LaunchRuntime_${_knhv_launch_case}" PROPERTIES TIMEOUT 60)
@@ -888,6 +891,30 @@ if(KNHV_BUILD_TESTS)
     endif()
     add_test(NAME KNHV_NativeLaunchSourceTests COMMAND KNHV_NativeLaunchSourceTests)
     set_tests_properties(KNHV_NativeLaunchSourceTests PROPERTIES TIMEOUT 60)
+    add_executable(KNHV_NativeStopDiagnosticsTests
+            tests/native_stop_diagnostics_test.cpp)
+    knhv_set_artifact_layout(KNHV_NativeStopDiagnosticsTests program)
+    if(_knhv_toolchain_includes)
+        target_include_directories(KNHV_NativeStopDiagnosticsTests SYSTEM BEFORE PRIVATE
+                                   ${_knhv_toolchain_includes})
+    endif()
+    target_include_directories(KNHV_NativeStopDiagnosticsTests BEFORE PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_stop_diagnostics_fixture"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/vmx")
+    if(_knhv_user_toolchain_libdirs)
+        target_link_directories(KNHV_NativeStopDiagnosticsTests PRIVATE ${_knhv_user_toolchain_libdirs})
+    endif()
+    target_compile_definitions(KNHV_NativeStopDiagnosticsTests PRIVATE KNHV_NATIVE_HOST_MEMORY=1)
+    target_compile_options(KNHV_NativeStopDiagnosticsTests PRIVATE
+            /W4 /WX /EHs /EHc- /GR /GS /permissive- /std:c++17 /utf-8)
+    set_property(TARGET KNHV_NativeStopDiagnosticsTests PROPERTY MSVC_RUNTIME_LIBRARY
+                 "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    if(_knhv_saved_cxx_standard_libraries)
+        target_link_libraries(KNHV_NativeStopDiagnosticsTests PRIVATE ${_knhv_test_standard_libraries})
+    endif()
+    add_test(NAME KNHV_NativeStopDiagnostics COMMAND KNHV_NativeStopDiagnosticsTests)
+    set_tests_properties(KNHV_NativeStopDiagnostics PROPERTIES TIMEOUT 60)
     find_program(KNHV_WINDOWS_POWERSHELL NAMES powershell.exe)
     if(KNHV_WINDOWS_POWERSHELL)
         add_test(NAME KNHV_NestedPerformanceGateTests

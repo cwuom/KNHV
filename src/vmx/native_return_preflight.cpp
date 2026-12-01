@@ -1,5 +1,6 @@
 #include "native_host_memory_internal.h"
 #include "knhv_native_return_validation.h"
+#include "knhv_native_stop_diagnostics.h"
 
 #if KNHV_NATIVE_HOST_MEMORY
 namespace {
@@ -124,10 +125,27 @@ bool HandleNativeReturnPreflight(GuestContext* context) {
     const bool arguments = context->R8 == 0 && context->R9 == 0;
     context->Rax = 0;
 #if KNHV_NATIVE_HOST_MEMORY
+    auto* diagnostic = NativeStopReturnDiagnosticForCpu(CurrentProcessorIndex());
+    if (diagnostic != nullptr) {
+        *diagnostic = {};
+        diagnostic->guest_cr3 = context->GuestCr3; diagnostic->rsp = context->GuestRsp;
+        diagnostic->ssp = g_CetVmcsEnabled ? context->GuestSsp : 0;
+        diagnostic->stage = knhv::NativeStopReturnStage::Arguments;
+    }
     ClearReturnOutputs(*context);
     auto* vcpu = ReturnOwner(context);
     NativeReturnProofBinding binding{};
-    if (!arguments || vcpu == nullptr || !ReturnBinding(*vcpu, binding)) return true;
+    if (!arguments) return true;
+    if (diagnostic != nullptr) diagnostic->stage = knhv::NativeStopReturnStage::Owner;
+    if (vcpu == nullptr) return true;
+    if (diagnostic != nullptr) {
+        diagnostic->stage = knhv::NativeStopReturnStage::Binding;
+        diagnostic->handoff_attempt = vcpu->NativeHandoff.attempt;
+        diagnostic->proof_phase = static_cast<u32>(vcpu->NativeReturnProof.phase);
+        diagnostic->plan_pages = vcpu->NativeReturnPlan.page_count;
+    }
+    if (!ReturnBinding(*vcpu, binding)) return true;
+    if (diagnostic != nullptr) diagnostic->stage = knhv::NativeStopReturnStage::Window;
     auto* window = ReturnWindow(*vcpu, binding.cpu);
     if (window == nullptr) return true;
     const auto source = ReturnSnapshot(*vcpu, *context);
@@ -135,14 +153,25 @@ bool HandleNativeReturnPreflight(GuestContext* context) {
     ReturnOps ops{*window, *vcpu, *context, input, binding, source, false};
     NativeReturnMappingPlan plan{};
     NativeReturnProof prepared = vcpu->NativeReturnProof;
-    if (CheckNativeReturnMappings(ops, input, plan) != NativeReturnMappingStatus::Success ||
-        !PrepareNativeReturnProof(prepared, binding, source, reinterpret_cast<u64>(HvNativeReturnPreflightInstruction)) ||
-        !ops.Identity()) return true;
+    const auto mapping = CheckNativeReturnMappings(ops, input, plan);
+    if (diagnostic != nullptr) {
+        diagnostic->stage = knhv::NativeStopReturnStage::Mapping;
+        diagnostic->mapping_status = static_cast<u32>(mapping); diagnostic->host_cr3 = input.paging.host.cr3;
+    }
+    if (mapping != NativeReturnMappingStatus::Success) return true;
+    if (diagnostic != nullptr) diagnostic->stage = knhv::NativeStopReturnStage::Proof;
+    if (!PrepareNativeReturnProof(prepared, binding, source, reinterpret_cast<u64>(HvNativeReturnPreflightInstruction))) return true;
+    if (diagnostic != nullptr) diagnostic->stage = knhv::NativeStopReturnStage::Identity;
+    if (!ops.Identity()) return true;
     vcpu->NativeReturnPlan = plan;
     vcpu->NativeReturnProof = prepared;
     context->R10 = plan.pages[0]; context->R11 = plan.pages[1];
     context->R8 = plan.pages[2]; context->R9 = plan.pages[3];
     context->Rax = 1;
+    if (diagnostic != nullptr) {
+        diagnostic->stage = knhv::NativeStopReturnStage::Ready;
+        diagnostic->proof_phase = static_cast<u32>(prepared.phase); diagnostic->plan_pages = plan.page_count;
+    }
 #else
     UNREFERENCED_PARAMETER(arguments);
 #endif

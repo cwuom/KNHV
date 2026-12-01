@@ -1,5 +1,7 @@
 #include "vmm_internal.h"
 #include "knhv_native_stop_freeze.h"
+#include "knhv_native_nested_release.h"
+#include "knhv_native_stop_diagnostics.h"
 
 namespace {
 using Slot = knhv::NativeStopFreezeSlot;
@@ -13,6 +15,32 @@ struct alignas(64) FrozenNativeStopState {
     volatile LONG owner = 0;
 };
 FrozenNativeStopState g_FrozenNativeStop;
+
+struct StopSnapshot {
+    u64 exits = 0, rip = 0, handoff_attempt = 0, reject = 0;
+    u32 reason = 0, handoff = 0, proof = 0, pages = 0;
+};
+struct StopDiagnostic {
+    volatile LONG64 issued = 0, completed = 0;
+    volatile LONG entry_reject = 0;
+    u64 attempt = 0, epoch = 0;
+    const char* stage = "none";
+    volatile LONG rejected_cpu = -1;
+    u32 nested = 0, state = 0, launch_stage = 0;
+    bool native_released = false, broadcast = false, callback = false;
+    u64 slots[kFreezeSlotCount]{};
+    StopSnapshot before{}, after{};
+    knhv::NativeStopReturnDiagnostic preflight{};
+};
+StopDiagnostic g_StopDiagnostics[64];
+StopDiagnostic* g_ActiveStopDiagnostic = nullptr;
+
+StopSnapshot Snapshot(const VcpuContext& vcpu) {
+    return {static_cast<u64>(vcpu.VmExitCount), vcpu.LastGuestRip,
+        vcpu.NativeHandoff.attempt, static_cast<u32>(vcpu.NativeTeardownRejectMask),
+        vcpu.LastExitReasonBasic, static_cast<u32>(vcpu.NativeHandoff.phase),
+        static_cast<u32>(vcpu.NativeReturnProof.phase), vcpu.NativeReturnPlan.page_count};
+}
 
 bool StopFreezeTopology(u32 count) {
     return count != 0 && count <= 64 && g_VcpuData != nullptr && g_ProcessorCount == count &&
@@ -50,11 +78,20 @@ struct FreezeOps {
     }
     bool Eligible(u32 cpu) const {
         auto& vcpu = g_VcpuData[cpu];
-        const bool nested_released = CanReleaseNativeNestedExecution(vcpu);
+        const auto nested = ClassifyNativeNestedExecution(vcpu);
+        const bool nested_released = nested == knhv::NativeNestedReleaseDisposition::Released;
         const bool native = IsNativeProcessorReleased(vcpu);
-        const bool launched = InterlockedCompareExchange(&vcpu.State, 0, 0) == VcpuLaunched;
-        const bool guest_active = InterlockedCompareExchange(&vcpu.LaunchStage, 0, 0) == LaunchStageGuestActive;
-        return knhv::IsNativeStopFreezeCpuEligible(nested_released, native, launched, guest_active);
+        const LONG state = InterlockedCompareExchange(&vcpu.State, 0, 0);
+        const LONG stage = InterlockedCompareExchange(&vcpu.LaunchStage, 0, 0);
+        const bool eligible = knhv::IsNativeStopFreezeCpuEligible(nested_released, native,
+            state == VcpuLaunched, stage == LaunchStageGuestActive);
+        auto* diagnostic = g_ActiveStopDiagnostic;
+        if (!eligible && diagnostic != nullptr &&
+            InterlockedCompareExchange(&diagnostic->rejected_cpu, static_cast<LONG>(cpu), -1) == -1) {
+            diagnostic->nested = static_cast<u32>(nested); diagnostic->native_released = native;
+            diagnostic->state = static_cast<u32>(state); diagnostic->launch_stage = static_cast<u32>(stage);
+        }
+        return eligible;
     }
     bool Expired() const {
         const u64 start = static_cast<u64>(InterlockedCompareExchange64(&g_FrozenNativeStop.start_tsc, 0, 0));
@@ -62,11 +99,18 @@ struct FreezeOps {
     }
     void Pause() const { YieldProcessor(); }
     void Broadcast(u64 epoch) const {
+        if (g_ActiveStopDiagnostic != nullptr) g_ActiveStopDiagnostic->broadcast = true;
         // the initial barrier still requires every LP to respond after inspection
         (void)KeIpiGenericCall(FrozenStopOnProcessors, static_cast<ULONG_PTR>(epoch));
     }
     bool Stop(u32 cpu) const {
+        auto* diagnostic = g_ActiveStopDiagnostic;
+        if (diagnostic != nullptr) {
+            diagnostic->callback = true;
+            diagnostic->before = Snapshot(g_VcpuData[cpu]);
+        }
         (void)StopHvCallback(0);
+        if (diagnostic != nullptr) diagnostic->after = Snapshot(g_VcpuData[cpu]);
         return IsNativeProcessorReleased(g_VcpuData[cpu]);
     }
 };
@@ -92,19 +136,112 @@ bool StopFreezeCaller(u32 target) {
 }  // namespace
 
 bool RunFrozenNativeStop(u32 target) {
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        InterlockedCompareExchange(&g_FrozenNativeStop.owner, 1, 0) != 0) return false;
+    StopDiagnostic* diagnostic = target < 64 ? &g_StopDiagnostics[target] : nullptr;
+    const u64 attempt = diagnostic != nullptr ?
+        static_cast<u64>(InterlockedIncrement64(&diagnostic->issued)) : 0;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        if (diagnostic != nullptr) InterlockedExchange(&diagnostic->entry_reject, 1);
+        return false;
+    }
+    if (InterlockedCompareExchange(&g_FrozenNativeStop.owner, 1, 0) != 0) {
+        if (diagnostic != nullptr) InterlockedExchange(&diagnostic->entry_reject, 2);
+        return false;
+    }
+    if (diagnostic != nullptr) {
+        InterlockedExchange(&diagnostic->entry_reject, 0);
+        diagnostic->attempt = attempt; diagnostic->epoch = 0; diagnostic->stage = "caller";
+        diagnostic->rejected_cpu = -1; diagnostic->nested = diagnostic->state = diagnostic->launch_stage = 0;
+        diagnostic->native_released = diagnostic->broadcast = diagnostic->callback = false;
+        diagnostic->before = {}; diagnostic->after = {}; diagnostic->preflight = {};
+        for (auto& slot : diagnostic->slots) slot = 0;
+        InterlockedExchange64(&diagnostic->completed, 0);
+    }
+    g_ActiveStopDiagnostic = diagnostic;
     FreezeOps ops;
     bool stopped = false;
     const u64 previous = ops.Read(Slot::Epoch);
+    if (diagnostic != nullptr && previous == ~u64{0}) diagnostic->stage = "epoch";
     if (previous != ~u64{0} && StopFreezeCaller(target)) {
         const knhv::NativeStopFreezePlan plan{previous + 1, g_ProcessorCount, target,
             knhv::NativeStopFreezeMask(g_ProcessorCount)};
+        if (diagnostic != nullptr) { diagnostic->epoch = plan.epoch; diagnostic->stage = "freeze"; }
         InterlockedExchange64(&g_FrozenNativeStop.start_tsc, static_cast<LONG64>(__rdtsc()));
-        stopped = knhv::RunEligibleNativeStopFreeze(ops, plan) && StopFreezeCaller(target);
+        const bool frozen = knhv::RunEligibleNativeStopFreeze(ops, plan);
+        stopped = frozen && StopFreezeCaller(target);
+        if (diagnostic != nullptr) {
+            diagnostic->stage = stopped ? "complete" : frozen ? "post-caller" :
+                diagnostic->callback ? "callback" : diagnostic->broadcast ? "freeze" :
+                diagnostic->rejected_cpu >= 0 ? "eligibility" : "begin";
+            if (diagnostic->broadcast) for (u32 index = 0; index < kFreezeSlotCount; ++index)
+                diagnostic->slots[index] = ops.Read(static_cast<Slot>(index));
+        }
     }
+    g_ActiveStopDiagnostic = nullptr;
+    if (diagnostic != nullptr) InterlockedExchange64(&diagnostic->completed, static_cast<LONG64>(attempt));
     InterlockedExchange(&g_FrozenNativeStop.owner, 0);
     return stopped;
+}
+
+knhv::NativeStopReturnDiagnostic* NativeStopReturnDiagnosticForCpu(u32 cpu) {
+    auto* diagnostic = g_ActiveStopDiagnostic;
+    return cpu < 64 && diagnostic == &g_StopDiagnostics[cpu] && diagnostic->callback &&
+        diagnostic->attempt == static_cast<u64>(InterlockedCompareExchange64(&diagnostic->issued, 0, 0)) ?
+        &diagnostic->preflight : nullptr;
+}
+
+void ResetNativeStopFailureDiagnostics(u32 target) {
+    if (target >= 64 || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    InterlockedExchange64(&g_StopDiagnostics[target].completed, 0);
+    InterlockedExchange(&g_StopDiagnostics[target].entry_reject, 0);
+}
+
+void PrintNativeStopFailureDiagnostics(u32 target) {
+#if KNHV_NATIVE_HOST_MEMORY
+    if (target >= 64 || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        InterlockedCompareExchange(&g_FrozenNativeStop.owner, 0, 0) != 0) return;
+    const auto issued = InterlockedCompareExchange64(&g_StopDiagnostics[target].issued, 0, 0);
+    if (issued == 0 || issued != InterlockedCompareExchange64(&g_StopDiagnostics[target].completed, 0, 0)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+            "[KNHV] stop evidence: cpu=%u unavailable=1 attempt=%llu entry_reject=%ld\n",
+            target, static_cast<u64>(issued), g_StopDiagnostics[target].entry_reject);
+        return;
+    }
+    const auto diagnostic = g_StopDiagnostics[target];
+    if (issued != InterlockedCompareExchange64(&g_StopDiagnostics[target].issued, 0, 0) ||
+        issued != InterlockedCompareExchange64(&g_StopDiagnostics[target].completed, 0, 0) ||
+        InterlockedCompareExchange(&g_FrozenNativeStop.owner, 0, 0) != 0) return;
+    const auto& before = diagnostic.before; const auto& after = diagnostic.after;
+    const auto& preflight = diagnostic.preflight;
+    static const char* const stages[]{"not-called", "arguments", "owner", "binding", "window",
+        "mapping", "proof", "identity", "ready"};
+    const auto freeze_value = [&diagnostic](Slot slot) { return diagnostic.slots[static_cast<u32>(slot)]; };
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+        "[KNHV] stop evidence: cpu=%u attempt=%llu epoch=%llu stage=%s broadcast=%u callback=%u "
+        "reject_cpu=%ld nested=%u native=%u state=%u launch=%u\n",
+        target, diagnostic.attempt, diagnostic.epoch, diagnostic.stage,
+        diagnostic.broadcast ? 1U : 0U, diagnostic.callback ? 1U : 0U, diagnostic.rejected_cpu,
+        diagnostic.nested, diagnostic.native_released ? 1U : 0U, diagnostic.state, diagnostic.launch_stage);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+        "[KNHV] stop freeze: phase=%llu expected=0x%llX arrived=0x%llX eligible=0x%llX "
+        "departed=0x%llX returned=%llu released=%llu\n",
+        freeze_value(Slot::Phase), freeze_value(Slot::Expected), freeze_value(Slot::Arrived),
+        freeze_value(Slot::Eligible), freeze_value(Slot::Departed),
+        freeze_value(Slot::CallbackReturned), freeze_value(Slot::NativeReleased));
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+        "[KNHV] stop callback: exits=%llu/%llu reason=%u/%u rip=0x%llX/0x%llX "
+        "handoff=%u/%u attempt=%llu/%llu proof=%u/%u pages=%u/%u reject=0x%llX/0x%llX\n",
+        before.exits, after.exits, before.reason, after.reason, before.rip, after.rip,
+        before.handoff, after.handoff, before.handoff_attempt, after.handoff_attempt,
+        before.proof, after.proof, before.pages, after.pages, before.reject, after.reject);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+        "[KNHV] stop return: preflight=%s mapping=%u guest_cr3=0x%llX host_cr3=0x%llX "
+        "rsp=0x%llX ssp=0x%llX attempt=%llu proof=%u pages=%u\n",
+        stages[static_cast<u32>(preflight.stage)], preflight.mapping_status,
+        preflight.guest_cr3, preflight.host_cr3, preflight.rsp, preflight.ssp,
+        preflight.handoff_attempt, preflight.proof_phase, preflight.plan_pages);
+#else
+    UNREFERENCED_PARAMETER(target);
+#endif
 }
 
 bool ReadFrozenNativeStop(u32 cpu, u64& epoch) {

@@ -685,6 +685,9 @@ extern "C" NTSTATUS StartHypervisor() {
                     "raw_host=0x%llX host=0x%llX meta=0x%llX\n",
                     i, launchRawGuestCr3, launchGuestCr3, launchRawHostCr3,
                     launchHostCr3, launchCr3Metadata);
+                if (!unresolved) {
+                    PrintNativeLaunchFailureDiagnostics(i);
+                }
             }
             if (!NT_SUCCESS(waitStatus)) {
                 targetStatus = waitStatus;

@@ -854,6 +854,7 @@ NTSTATUS StopTargetProcessorWithRetries(u32 processorIndex,
             return STATUS_INVALID_DEVICE_STATE;
         }
 
+        ResetNativeStopFailureDiagnostics(processorIndex);
         NTSTATUS status =
             QueueTargetOperation(processorIndex, TargetOperationStop);
         if (NT_SUCCESS(status)) {
@@ -882,6 +883,12 @@ NTSTATUS StopTargetProcessorWithRetries(u32 processorIndex,
             vcpu->LastGuestInterruptibility, vcpu->LastVmEntryIntrInfo,
             vcpu->LastVmExitIntrInfo, vcpu->LastIdtVectoringInfo,
             vcpu->LastGuestPendingDbgExceptions);
+
+        if (attempt == 1 || attempt == kStopRetryLimit ||
+            retryState != VcpuLaunched ||
+            retryStage != LaunchStageGuestActive) {
+            PrintNativeStopFailureDiagnostics(processorIndex);
+        }
 
         if (retryState != VcpuLaunched ||
             retryStage != LaunchStageGuestActive) {

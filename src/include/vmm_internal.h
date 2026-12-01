@@ -724,6 +724,9 @@ knhv::NativeHandoffMappingDisposition ValidateNativeReturnPreflight(VcpuContext&
 bool ConsumeNativeReturnPreflight(VcpuContext& vcpu, const GuestContext& context);
 bool NativeReturnPreflightAuthorizesCet(const VcpuContext& vcpu, const GuestContext& context);
 bool RunFrozenNativeStop(u32 target);
+void PrintNativeLaunchFailureDiagnostics(u32 cpu);
+void ResetNativeStopFailureDiagnostics(u32 target);
+void PrintNativeStopFailureDiagnostics(u32 target);
 bool ReadFrozenNativeStop(u32 cpu, u64& epoch);
 bool MatchesFrozenNativeStop(u32 cpu, u64 epoch);
 bool ShouldLaunchOnThisProcessor(u32 id);

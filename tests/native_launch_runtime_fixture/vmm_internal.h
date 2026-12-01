@@ -11,6 +11,7 @@
 #include "knhv_native_launch_attempt.h"
 #include "knhv_native_launch_retarget.h"
 #include "knhv_native_first_exit.h"
+#include "knhv_native_launch_source.h"
 
 using knhv::u8;
 using knhv::u32;
@@ -65,7 +66,8 @@ struct VcpuContext {
     u64 LastGuestInterruptibility = 0, LastGuestActivity = 0, LastGuestPendingDbgExceptions = 0;
     u64 LastGuestRip = 0, LastGuestRsp = 0, LastRflags = 0;
     struct { bool ready = false; } NativeLaunchPrepared;
-    struct { u64 flags = 0; u32 failure = 0; bool ready = false; } NativeLaunchPlan;
+    knhv::NativeLaunchRetargetPlan NativeLaunchPlan;
+    knhv::NativeLaunchSourceState NativeLaunchSource;
     knhv::NativeLaunchSnapshot NativeLaunchCurrent;
     knhv::NativeLaunchRecord NativeLaunch;
     knhv::NativeLaunchAttempt NativeLaunchAttempt;
@@ -101,11 +103,14 @@ u64 GetIdtBase();
 u64 FixtureTicks();
 void* FixtureReturnAddress();
 void FixtureDisable();
+void FixturePause();
 #define __readcr4 FixtureReadCr4
 #define __readcr3 FixtureReadCr3
 #define __rdtsc FixtureTicks
 #define _AddressOfReturnAddress FixtureReturnAddress
 #define _disable FixtureDisable
+#undef YieldProcessor
+#define YieldProcessor FixturePause
 
 u32 CurrentProcessorIndex();
 int KeGetCurrentIrql();
@@ -159,3 +164,6 @@ bool MatchesFrozenNativeFirstExit(u32 cpu, u64 epoch);
 bool ObserveFrozenNativeLaunchExit(VcpuContext&, GuestContext&, u32 length);
 void CompleteFrozenNativeLaunchExit(VcpuContext&, GuestContext&);
 void FailFrozenNativeLaunch(VcpuContext&);
+void PrintNativeLaunchFailureDiagnostics(u32 cpu);
+void FixturePassivePrint(const char* format, ...);
+#define KNHV_PASSIVE_PRINT FixturePassivePrint
