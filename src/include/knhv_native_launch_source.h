@@ -26,9 +26,9 @@ enum class NativeLaunchSourceFailure : u32 {
     Probe, PhysicalMismatch, Map, Walk, Permission, Cache, Busy
 };
 struct NativeLaunchSourcePage {
-    u64 frame = 0, alias = 0;
-    void* mdl = nullptr;
-    bool locked = false;
+    u64 frame = 0, address = 0;
+    u32 level = 0, path = 0;
+    bool verified = false;
 };
 struct NativeLaunchSourceState {
     NativeSourcePagingInput paging{};
@@ -46,8 +46,24 @@ struct NativeLaunchSourceState {
     NativeLaunchSourceRange ranges[kNativeLaunchSourceRangeCapacity]{};
     u64 range_epoch = 0;
     u32 range_count = 0;
+    u64 thread = 0, process = 0;
 };
 namespace native_launch_source_detail {
+inline bool FindTable(const NativeLaunchSourceState& source, u32 level, u32 path,
+    u64 frame, const NativeLaunchSourcePage*& result) {
+    result = nullptr;
+    u64 address = 0;
+    if (source.table_count > kNativeLaunchSourceTableCapacity ||
+        !NativeRecursiveTableVa(source.paging.self_slot, level, path, address) ||
+        !native_host_paging_detail::ValidFrame(frame, source.paging.physical_bits)) return false;
+    for (u32 index = 0; index < source.table_count; ++index) {
+        const auto& page = source.tables[index];
+        if (page.level != level || page.path != path) continue;
+        if (result != nullptr || !page.verified || page.frame != frame || page.address != address) return false;
+        result = &page;
+    }
+    return true;
+}
 inline bool RangeInputValid(const NativeLaunchSourceRangeInput& input) {
     return input.base >= 0xFFFF800000000000ULL && input.bytes != 0 && input.bytes <= 0x2000 &&
         input.base <= ~u64{0} - (input.bytes - 1U) && (input.flags == 3 || input.flags == 5);

@@ -42,7 +42,10 @@ void EndRootRead() {
     cpu.VmcsPhys = cpu.NativeLaunchSource.vmcs;
     Cleanup();
 }
-u32 WindowsCalls() { return allocations + probes + maps + unlocks + frees + validity_reads + physical_reads; }
+u32 WindowsCalls() {
+    return allocations + probes + maps + unlocks + frees + validity_reads + physical_reads +
+        process_reads + direct_reads;
+}
 }
 
 bool ValidateNativeLaunchLateSource(const VcpuContext& vcpu) {
@@ -101,7 +104,7 @@ void RootReadPositive() {
                 std::memcmp(output.data(), stack_bytes.data() + address - kLow, bytes) == 0 &&
                 data_reads == 1 && last_spans == (bytes == 0x3B0 ? 2U : 1U) && unknown_reads == 0);
             Check("late root reading never allocates maps probes unlocks or inspects Windows VA aliases",
-                WindowsCalls() == before && allocated.size() == 5 && invalid_calls == 0);
+                WindowsCalls() == before && allocated.size() == 1 && invalid_calls == 0);
             EndRootRead();
         }
     }
@@ -109,9 +112,6 @@ void RootReadPositive() {
     const auto pinned = cpu.NativeLaunchSource;
     cpu.NativeLaunchSource.stack_mdl = reinterpret_cast<void*>(1);
     cpu.NativeLaunchSource.stack_alias = reinterpret_cast<void*>(1);
-    for (auto& page : cpu.NativeLaunchSource.tables) if (page.locked) {
-        page.mdl = reinterpret_cast<void*>(1); page.alias = 1;
-    }
     std::array<u8, 0x3B0> output{};
     Check("unmapped MDL objects and system aliases are opaque in the actual root reader",
         ReadFrozenNativeLaunchStack(cpu, kLow + 0xF80, output.data(), static_cast<u32>(output.size())) &&
@@ -128,7 +128,7 @@ void RootReadPositive() {
     EndRootRead();
 }
 void RootReadFailures() {
-    for (u32 fault = 0; fault < 47; ++fault) {
+    for (u32 fault = 0; fault < 54; ++fault) {
         StartRootRead();
         auto& source = cpu.NativeLaunchSource;
         const auto saved = source;
@@ -148,9 +148,9 @@ void RootReadFailures() {
         case 12: source.stack_pages = 65; break;
         case 13: source.table_count = 0; break;
         case 14: source.table_count = 33; break;
-        case 15: source.tables[0].locked = false; break;
-        case 16: source.tables[0].mdl = nullptr; break;
-        case 17: source.tables[0].alias = 0; break;
+        case 15: source.tables[0].verified = false; break;
+        case 16: source.tables[0].level = 0; break;
+        case 17: source.tables[0].address = 0; break;
         case 18: source.stack_pfns[0] ^= 1; break;
         case 19: source.tables[0].frame += 0x9000; break;
         case 20: source.failure = knhv::NativeLaunchSourceFailure::Walk; break;
@@ -180,12 +180,22 @@ void RootReadFailures() {
         case 44: source.stack_high = ~u64{0}; break;
         case 45: source.stack_pfns[0] |= 1ULL << 60; break;
         case 46: source.tables[4] = source.tables[0]; source.table_count = 5; break;
+        case 47: source.tables[0].path = 1; break;
+        case 48: source.tables[0].address ^= 0x1000; break;
+        case 49: current_thread += 0x1000; break;
+        case 50: source.thread += 0x1000; break;
+        case 51: source.tables[3].level = 2; break;
+        case 52: source.tables[3].path ^= 1; break;
+        case 53: source.tables[3].verified = false; break;
         }
+        const u32 windows_before = WindowsCalls();
         std::array<u8, 0x3B0> output; output.fill(0xA5);
         Check("root read rejects stale authority invalid pin proofs and root context without returning bytes",
             !ReadFrozenNativeLaunchStack(cpu, kLow, output.data(), 8) && data_reads == 0 &&
             std::all_of(output.begin(), output.end(), [](u8 value) { return value == 0xA5; }));
         if (fault == 25) Check("failed real late-prefix authorization prevents every physical read", native_reads == 0);
+        Check("every late rejection avoids Windows MM process and recursive VA reads",
+            WindowsCalls() == windows_before && invalid_calls == 0);
         source = saved; EndRootRead();
     }
     for (u32 fault = 0; fault < 7; ++fault) {
@@ -223,7 +233,7 @@ void RootReadPhysicalFailures() {
         StartRootRead(); fail_native_read = point;
         std::array<u8, 0x3B0> output{};
         Check("every physical table or payload read failure retains owned source resources",
-            !ReadFrozenNativeLaunchStack(cpu, kLow + 0xF80, output.data(), static_cast<u32>(output.size())) && allocated.size() == 5);
+            !ReadFrozenNativeLaunchStack(cpu, kLow + 0xF80, output.data(), static_cast<u32>(output.size())) && allocated.size() == 1);
         EndRootRead();
     }
     StartRootRead(); std::array<u8, 0x3B0> output{};
@@ -232,7 +242,7 @@ void RootReadPhysicalFailures() {
     for (u32 point = 1; point <= checks_count; ++point) {
         StartRootRead(); fail_late_check = point;
         Check("authorization is rechecked around every physical walk and the final payload transfer",
-            !ReadFrozenNativeLaunchStack(cpu, kLow, output.data(), 8) && allocated.size() == 5);
+            !ReadFrozenNativeLaunchStack(cpu, kLow, output.data(), 8) && allocated.size() == 1);
         EndRootRead();
     }
     StartRootRead(); short_native_read = 1;
@@ -245,7 +255,7 @@ void ReturnRangePositive() {
         SetReturnRanges(count); StartRootRead();
         const auto& source = cpu.NativeLaunchSource;
         Check("actual source preparation pins every requested native return resource",
-            source.range_count == count && source.range_epoch == kEpoch && allocated.size() == 5 + count &&
+            source.range_count == count && source.range_epoch == kEpoch && allocated.size() == 1 + count &&
             source.ranges[0].input.flags == 5 && source.ranges[0].locked && source.ranges[0].pages == 1);
         if (count == 4) Check("an unaligned 0x2000-byte range has exactly three pinned pages",
             source.ranges[3].pages == 3 && source.ranges[3].pfns[2] == 0x11A);
@@ -258,9 +268,6 @@ void ReturnRangePositive() {
             ValidateFrozenNativeLaunchReturnMappings(cpu) && data_reads == 0);
         const auto saved = cpu.NativeLaunchSource;
         for (auto& range : cpu.NativeLaunchSource.ranges) if (range.locked) range.mdl = reinterpret_cast<void*>(1);
-        for (auto& page : cpu.NativeLaunchSource.tables) if (page.locked) {
-            page.mdl = reinterpret_cast<void*>(1); page.alias = 1;
-        }
         Check("late return mapping validation never dereferences original Windows MDLs or aliases",
             ValidateFrozenNativeLaunchReturnMappings(cpu));
         cpu.NativeLaunchSource = saved;
@@ -293,14 +300,14 @@ void ReturnRangeFailures() {
         if (!allocated.empty()) Cleanup();
         return_count = 0;
     }
-    for (u32 kind = 0; kind < 5; ++kind) for (u32 point = 1; point <= (kind == 4 ? 5U : 8U); ++point) {
+    for (u32 kind = 0; kind < 5; ++kind) for (u32 point = 1; point <= (kind == 4 ? 1U : 4U); ++point) {
         SetReturnRanges(); Initialize();
         if (kind == 0) fail_allocate = point;
         if (kind == 1) fail_probe = point;
         if (kind == 2) { fail_probe = point; partial_probe = true; }
         if (kind == 3) fail_pfn = point;
         if (kind == 4) fail_map = point;
-        Check("return resource and ancestor pin failures release every actual MDL",
+        Check("return resource and stack pin failures release every actual MDL",
             !PrepareNativeLaunchSource(cpu) && allocated.empty() && invalid_calls == 0);
         if (!allocated.empty()) Cleanup();
         return_count = 0;

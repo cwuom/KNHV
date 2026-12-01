@@ -20,7 +20,7 @@ bool HasResources(const Source& source) {
     if (source.stack_mdl != nullptr || source.stack_locked || source.stack_alias != nullptr ||
         source.table_count != 0 || source.range_count != 0) return true;
     for (const auto& page : source.tables)
-        if (page.mdl != nullptr || page.alias != 0 || page.locked) return true;
+        if (page.frame != 0 || page.address != 0 || page.verified) return true;
     for (const auto& range : source.ranges)
         if (range.mdl != nullptr || range.locked) return true;
     return false;
@@ -34,14 +34,7 @@ void DropResources(Source& source) {
         }
         range = {};
     }
-    for (auto& page : source.tables) {
-        if (page.mdl != nullptr) {
-            auto* mdl = static_cast<PMDL>(page.mdl);
-            if (page.locked) MmUnlockPages(mdl);
-            IoFreeMdl(mdl);
-        }
-        page = {};
-    }
+    for (auto& page : source.tables) page = {};
     if (source.stack_mdl != nullptr) {
         auto* mdl = static_cast<PMDL>(source.stack_mdl);
         if (source.stack_locked) MmUnlockPages(mdl);
@@ -74,7 +67,10 @@ bool Identity(const VcpuContext& vcpu, bool frozen) {
         memory->physical_bits != source.paging.physical_bits ||
         __readcr3() != source.source_cr3 || __readcr0() != source.paging.cr0 ||
         __readcr4() != source.paging.cr4 || __readmsr(MSR_IA32_EFER) != source.paging.efer ||
-        __readmsr(MSR_IA32_PAT) != source.paging.pat || !VmxOk(HvVmPtrSt(&current)) || current != source.vmcs)
+        __readmsr(MSR_IA32_PAT) != source.paging.pat ||
+        source.thread != reinterpret_cast<u64>(KeGetCurrentThread()) ||
+        source.process != reinterpret_cast<u64>(PsGetCurrentProcess()) ||
+        !VmxOk(HvVmPtrSt(&current)) || current != source.vmcs)
         return false;
     if (!frozen) return KeGetCurrentIrql() <= DISPATCH_LEVEL && !NativeLaunchFreezeHeld();
     const auto& record = vcpu.NativeLaunch;
@@ -128,7 +124,7 @@ bool PinStack(VcpuContext& vcpu) {
     source.stack_alias = Map(source, mdl);
     return source.stack_alias != nullptr && Identity(vcpu, false);
 }
-NativeLaunchSourcePage* PinTable(VcpuContext& vcpu, u32 level, u32 path, u64 frame) {
+const NativeLaunchSourcePage* RecordTable(VcpuContext& vcpu, u32 level, u32 path, u64 frame) {
     auto& source = vcpu.NativeLaunchSource;
     if (source.table_count == kNativeLaunchSourceTableCapacity) {
         Fail(source, Failure::TableCapacity); return nullptr;
@@ -138,21 +134,17 @@ NativeLaunchSourcePage* PinTable(VcpuContext& vcpu, u32 level, u32 path, u64 fra
         !native_host_paging_detail::ValidFrame(frame, source.paging.physical_bits)) {
         Fail(source, Failure::Input); return nullptr;
     }
-    // this profile assumes live kernel-stack ancestors are nonpageable during DPC probe
-    // validity and physical checks supplement that assumption; they do not lock the original VA
-    if (!MmIsAddressValid(reinterpret_cast<void*>(original)) ||
-        static_cast<u64>(MmGetPhysicalAddress(reinterpret_cast<void*>(original)).QuadPart) != frame) {
+    // the active DPC and locked leaf ranges retain this lineage until the broadcast joins
+    // recursive paging structures must never be passed to the MDL locking APIs
+    if (!Identity(vcpu, false) || !MmIsAddressValid(reinterpret_cast<void*>(original)) ||
+        static_cast<u64>(MmGetPhysicalAddress(reinterpret_cast<void*>(original)).QuadPart) != frame ||
+        !Identity(vcpu, false)) {
         Fail(source, Failure::PhysicalMismatch); return nullptr;
     }
-    auto& page = source.tables[source.table_count++];
-    page.frame = frame; page.mdl = Allocate(source, original, PAGE_SIZE);
-    auto* mdl = static_cast<PMDL>(page.mdl);
-    if (mdl == nullptr || !Lock(source, mdl, page.locked)) return nullptr;
-    if (MmGetMdlByteCount(mdl) != PAGE_SIZE || MmGetMdlPfnArray(mdl)[0] != (frame >> 12U)) {
-        Fail(source, Failure::PhysicalMismatch); return nullptr;
-    }
-    page.alias = reinterpret_cast<u64>(Map(source, mdl));
-    return page.alias != 0 && Identity(vcpu, false) ? &page : nullptr;
+    auto& page = source.tables[source.table_count];
+    page = {frame, original, level, path, true};
+    ++source.table_count;
+    return &page;
 }
 struct SourceOps {
     VcpuContext& vcpu;
@@ -160,14 +152,19 @@ struct SourceOps {
     bool Identity() const { return ::Identity(vcpu, frozen); }
     bool ReadEntry(u32 level, u32 path, u64 frame, u32 index, u64& value) {
         auto& source = vcpu.NativeLaunchSource;
-        if (index >= 512 || source.table_count > kNativeLaunchSourceTableCapacity) return false;
-        NativeLaunchSourcePage* page = nullptr;
-        for (u32 i = 0; i < source.table_count; ++i)
-            if (source.tables[i].frame == frame) { page = &source.tables[i]; break; }
-        if (page == nullptr && !frozen) page = PinTable(vcpu, level, path, frame);
-        if (page == nullptr || !page->locked || page->mdl == nullptr || page->alias == 0 ||
-            (static_cast<PMDL>(page->mdl)->MdlFlags & MDL_PAGES_LOCKED) == 0) return false;
-        value = reinterpret_cast<volatile const u64*>(page->alias)[index];
+        const NativeLaunchSourcePage* page = nullptr;
+        if (index >= 512 || !Identity() ||
+            !native_launch_source_detail::FindTable(source, level, path, frame, page)) return false;
+        if (page == nullptr && !frozen) page = RecordTable(vcpu, level, path, frame);
+        if (page == nullptr || !Identity()) return false;
+        const auto* address = reinterpret_cast<const volatile LONG64*>(page->address);
+        if ((!frozen && !MmIsAddressValid(const_cast<LONG64*>(address))) ||
+            static_cast<u64>(MmGetPhysicalAddress(const_cast<LONG64*>(address)).QuadPart) != frame ||
+            !Identity()) return false;
+        const u64 read = static_cast<u64>(ReadNoFence64(address + index));
+        if (static_cast<u64>(MmGetPhysicalAddress(const_cast<LONG64*>(address)).QuadPart) != frame ||
+            !Identity()) return false;
+        value = read;
         return true;
     }
 };
@@ -271,6 +268,8 @@ bool PrepareNativeLaunchSource(VcpuContext& vcpu) {
         &g_VcpuData[cpu] != &vcpu || g_LinearAddressBits != 48) return Fail(source, Failure::Input);
     source.preparing = true; source.owner = reinterpret_cast<u64>(&vcpu);
     source.vmcs = vcpu.VmcsPhys; source.cpu = cpu;
+    source.thread = reinterpret_cast<u64>(KeGetCurrentThread());
+    source.process = reinterpret_cast<u64>(PsGetCurrentProcess());
     source.source_cr3 = __readcr3(); source.prepared_attempt = vcpu.NativeLaunch.binding.attempt;
     source.paging = {source.source_cr3 & kNativePagingAddressMask, __readcr0(), __readcr4(),
         __readmsr(MSR_IA32_EFER), __readmsr(MSR_IA32_PAT), memory->physical_bits,

@@ -53,11 +53,18 @@ u64 FixtureReadCr3();
 u64 FixtureReadCr4();
 u64 FixtureReadMsr(u32 index);
 void* FixtureReturnAddress();
+void* KeGetCurrentThread();
+void* PsGetCurrentProcess();
+LONG64 FixtureReadNoFence64(const volatile LONG64* address);
 #define __readcr0 FixtureReadCr0
 #define __readcr3 FixtureReadCr3
 #define __readcr4 FixtureReadCr4
 #define __readmsr FixtureReadMsr
 #define _AddressOfReturnAddress FixtureReturnAddress
+#ifdef ReadNoFence64
+#undef ReadNoFence64
+#endif
+#define ReadNoFence64 FixtureReadNoFence64
 void IoGetStackLimits(ULONG_PTR* low, ULONG_PTR* high);
 BOOLEAN MmIsAddressValid(void* address);
 PHYSICAL_ADDRESS MmGetPhysicalAddress(void* address);

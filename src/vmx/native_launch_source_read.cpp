@@ -22,6 +22,7 @@ knhv_native::HostWindow* RootWindow(const VcpuContext& vcpu) {
         binding.vmcs != vcpu.VmcsPhys || binding.vmcs != source.vmcs || binding.cpu != source.cpu ||
         binding.cpu_count != g_ProcessorCount || source.cpu >= g_ProcessorCount ||
         &g_VcpuData[source.cpu] != &vcpu || CurrentProcessorIndex() != source.cpu ||
+        source.thread != reinterpret_cast<u64>(KeGetCurrentThread()) ||
         (irql != IPI_LEVEL && irql != HIGH_LEVEL) || ReadLong(g_HvLifecycle) != kHvLifecycleStarting ||
         ReadLong(vcpu.State) != VcpuLaunched || ReadLong(vcpu.VmcsCurrent) != VmcsCurrentStateActive ||
         !NativeLaunchFreezeHeld() || source.frozen_epoch != binding.epoch ||
@@ -55,19 +56,15 @@ struct RootSourceOps {
     VcpuContext& vcpu;
     knhv_native::HostWindow& window;
     bool Identity() const { return RootWindow(vcpu) == &window; }
-    bool ReadEntry(u32, u32, u64 frame, u32 index, u64& value) const {
+    bool ReadEntry(u32 level, u32 path, u64 frame, u32 index, u64& value) const {
         const auto& source = vcpu.NativeLaunchSource;
-        if (index >= 512 || source.table_count > kNativeLaunchSourceTableCapacity) return false;
-        const NativeLaunchSourcePage* pinned = nullptr;
-        for (u32 slot = 0; slot < source.table_count; ++slot) if (source.tables[slot].frame == frame) {
-            if (pinned != nullptr) return false;
-            pinned = &source.tables[slot];
-        }
-        // pin records are resident; their Windows-only MDL objects and aliases remain opaque
-        if (pinned == nullptr || !pinned->locked || pinned->mdl == nullptr || pinned->alias == 0) return false;
+        const NativeLaunchSourcePage* page = nullptr;
+        if (index >= 512 || !Identity() ||
+            !native_launch_source_detail::FindTable(source, level, path, frame, page) || page == nullptr) return false;
+        // root reads the live physical table while the original DPC and all-CPU freeze remain active
         const NativePhysicalSpan span{frame + index * sizeof(u64), sizeof(value), 6};
         const auto result = knhv_native::ReadNativePhysical(window, &span, 1, &value, sizeof(value), source.paging.cr0);
-        return result.status == NativeMemoryStatus::Success && result.transferred == sizeof(value);
+        return result.status == NativeMemoryStatus::Success && result.transferred == sizeof(value) && Identity();
     }
 };
 bool RootStackSpans(RootSourceOps& ops, u64 address, u32 bytes, NativePhysicalSpan (&spans)[2], u32& count) {
