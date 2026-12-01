@@ -124,6 +124,7 @@ void IoGetStackLimits(ULONG_PTR* low, ULONG_PTR* high);
 ULONG_PTR IoGetRemainingStackSize();
 bool IsNativeProcessorReleased(VcpuContext& vcpu);
 bool CanReleaseNativeNestedEntry(const VcpuContext& vcpu);
+const char* NativeNestedReleaseFailure(const VcpuContext& vcpu);
 bool CanReleaseNativeL2Probe(const VcpuContext& vcpu);
 u64 HvVmPtrSt(u64* current);
 inline bool VmxOk(u64 flags) { return (flags & 0x41) == 0; }

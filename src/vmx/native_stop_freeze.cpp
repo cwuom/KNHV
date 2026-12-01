@@ -201,7 +201,7 @@ void PrintNativeStopFailureDiagnostics(u32 target) {
         InterlockedCompareExchange(&g_FrozenNativeStop.owner, 0, 0) != 0) return;
     const auto issued = InterlockedCompareExchange64(&g_StopDiagnostics[target].issued, 0, 0);
     if (issued == 0 || issued != InterlockedCompareExchange64(&g_StopDiagnostics[target].completed, 0, 0)) {
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+        KNHV_PASSIVE_PRINT(
             "[KNHV] stop evidence: cpu=%u unavailable=1 attempt=%llu entry_reject=%ld\n",
             target, static_cast<u64>(issued), g_StopDiagnostics[target].entry_reject);
         return;
@@ -215,25 +215,25 @@ void PrintNativeStopFailureDiagnostics(u32 target) {
     static const char* const stages[]{"not-called", "arguments", "owner", "binding", "window",
         "mapping", "proof", "identity", "ready"};
     const auto freeze_value = [&diagnostic](Slot slot) { return diagnostic.slots[static_cast<u32>(slot)]; };
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+    KNHV_PASSIVE_PRINT(
         "[KNHV] stop evidence: cpu=%u attempt=%llu epoch=%llu stage=%s broadcast=%u callback=%u "
         "reject_cpu=%ld nested=%u native=%u state=%u launch=%u\n",
         target, diagnostic.attempt, diagnostic.epoch, diagnostic.stage,
         diagnostic.broadcast ? 1U : 0U, diagnostic.callback ? 1U : 0U, diagnostic.rejected_cpu,
         diagnostic.nested, diagnostic.native_released ? 1U : 0U, diagnostic.state, diagnostic.launch_stage);
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+    KNHV_PASSIVE_PRINT(
         "[KNHV] stop freeze: phase=%llu expected=0x%llX arrived=0x%llX eligible=0x%llX "
         "departed=0x%llX returned=%llu released=%llu\n",
         freeze_value(Slot::Phase), freeze_value(Slot::Expected), freeze_value(Slot::Arrived),
         freeze_value(Slot::Eligible), freeze_value(Slot::Departed),
         freeze_value(Slot::CallbackReturned), freeze_value(Slot::NativeReleased));
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+    KNHV_PASSIVE_PRINT(
         "[KNHV] stop callback: exits=%llu/%llu reason=%u/%u rip=0x%llX/0x%llX "
         "handoff=%u/%u attempt=%llu/%llu proof=%u/%u pages=%u/%u reject=0x%llX/0x%llX\n",
         before.exits, after.exits, before.reason, after.reason, before.rip, after.rip,
         before.handoff, after.handoff, before.handoff_attempt, after.handoff_attempt,
         before.proof, after.proof, before.pages, after.pages, before.reject, after.reject);
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+    KNHV_PASSIVE_PRINT(
         "[KNHV] stop return: preflight=%s mapping=%u guest_cr3=0x%llX host_cr3=0x%llX "
         "rsp=0x%llX ssp=0x%llX attempt=%llu proof=%u pages=%u\n",
         stages[static_cast<u32>(preflight.stage)], preflight.mapping_status,

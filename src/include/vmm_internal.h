@@ -606,6 +606,7 @@ bool CompleteNativeOrdinaryInstruction(VcpuContext& vcpu, GuestContext& context,
     const knhv::NativeRetirementSnapshot& snapshot);
 bool AllocateNativeNestedEntry(VcpuContext& vcpu);
 bool CanReleaseNativeNestedEntry(const VcpuContext& vcpu);
+const char* NativeNestedReleaseFailure(const VcpuContext& vcpu);
 bool CanReleaseNativeNestedExecution(const VcpuContext& vcpu);
 namespace knhv { enum class NativeNestedReleaseDisposition : u32; }
 knhv::NativeNestedReleaseDisposition ClassifyNativeNestedExecution(const VcpuContext& vcpu);
@@ -686,16 +687,27 @@ inline knhv::NativeNmiGuardBinding MakeNativeNmiGuardBase(const VcpuContext& vcp
     return {reinterpret_cast<u64>(&vcpu), vcpu.VmxHostIdtBase,
         vcpu.HostStackTop >= VMEXIT_FRAME_SIZE ? vcpu.HostStackTop - VMEXIT_FRAME_SIZE : 0, vcpu.VmcsPhys, cpu};
 }
-inline bool CanReleaseNativeRootNmi(const VcpuContext& vcpu) {
-    if (InterlockedCompareExchange64(&g_HvRootNmiCaptureFailures, 0, 0) != 0) return false;
+inline const char* NativeRootNmiReleaseFailure(const VcpuContext& vcpu) {
+    if (InterlockedCompareExchange64(&g_HvRootNmiCaptureFailures, 0, 0) != 0) return "nmi-capture";
     const auto* control = NativeRootNmiControl(vcpu);
-    if (control == nullptr) return true;
-    return CanReleaseNativeLaunchRecovery(vcpu) && CanReleaseNativeFirstExitState(vcpu) && CanReleaseNativeSspBridge(vcpu) &&
-        knhv::CanReleaseNativeRootNmiControl(*control, reinterpret_cast<u64>(&vcpu), vcpu.VmxHostIdtBase, control->cpu) &&
-        knhv::CanReleaseNativeNmiDelivery(*NativeNmiDeliveryState(vcpu), MakeNativeNmiBinding(vcpu, control->cpu, 0)) &&
-        knhv::CanReleaseNativeNmiKick(*NativeNmiKickState(vcpu), MakeNativeNmiKickBase(vcpu, control->cpu)) &&
-        knhv::CanReleaseNativeNmiInjection(*NativeNmiInjectionState(vcpu), MakeNativeNmiKickBase(vcpu, control->cpu)) &&
-        knhv::CanReleaseNativeNmiGuard(*NativeNmiGuardState(vcpu), MakeNativeNmiGuardBase(vcpu, control->cpu));
+    if (control == nullptr) return nullptr;
+    if (!CanReleaseNativeLaunchRecovery(vcpu)) return "launch-recovery";
+    if (!CanReleaseNativeFirstExitState(vcpu)) return "first-exit";
+    if (!CanReleaseNativeSspBridge(vcpu)) return "ssp-bridge";
+    if (!knhv::CanReleaseNativeRootNmiControl(*control, reinterpret_cast<u64>(&vcpu), vcpu.VmxHostIdtBase, control->cpu))
+        return "nmi-capture-state";
+    if (!knhv::CanReleaseNativeNmiDelivery(*NativeNmiDeliveryState(vcpu), MakeNativeNmiBinding(vcpu, control->cpu, 0)))
+        return "nmi-delivery";
+    if (!knhv::CanReleaseNativeNmiKick(*NativeNmiKickState(vcpu), MakeNativeNmiKickBase(vcpu, control->cpu)))
+        return "nmi-kick";
+    if (!knhv::CanReleaseNativeNmiInjection(*NativeNmiInjectionState(vcpu), MakeNativeNmiKickBase(vcpu, control->cpu)))
+        return "nmi-injection";
+    if (!knhv::CanReleaseNativeNmiGuard(*NativeNmiGuardState(vcpu), MakeNativeNmiGuardBase(vcpu, control->cpu)))
+        return "nmi-guard";
+    return nullptr;
+}
+inline bool CanReleaseNativeRootNmi(const VcpuContext& vcpu) {
+    return NativeRootNmiReleaseFailure(vcpu) == nullptr;
 }
 bool ObserveNativeRootNmiExit(VcpuContext& vcpu, GuestContext& context);
 bool QueueNativeRootNmiExit(VcpuContext& vcpu, GuestContext& context, u32 reason, u32 interruption);

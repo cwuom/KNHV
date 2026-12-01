@@ -106,7 +106,10 @@ void RunNativeRootNmiContract(const fs::path& root, TestState& state) {
         ContainsInOrder(entry, {"HvHostNmi2 proc", "sidt fword ptr [rsp]", "NATIVE_ROOT_NMI_OFFSET",
             "NATIVE_LATCH_ROOT_NMI", "iretq"}));
     Check(state, "NMI capture is initialized before private IDT use and participates in entry resource release",
-        Contains(allocation, "InitializeNativeRootNmiControl") && Contains(release, "CanReleaseNativeRootNmi"));
+        Contains(allocation, "InitializeNativeRootNmiControl") &&
+        ContainsInOrder(release, {"bool CanReleaseNativeNestedEntry(const", "return NativeNestedReleaseFailure(vcpu) == nullptr;",
+            "const char* NativeNestedReleaseFailure(const", "NativeRootNmiReleaseFailure(vcpu)",
+            "if (root != nullptr) return root;", "ClassifyNativeNestedExecution(vcpu)"}));
     const auto dispatch = ReadText(root / "src/vmx/vmx_exit.cpp", state);
     const auto internal = ReadText(root / "src/include/vmm_internal.h", state);
     Check(state, "root NMI confirmation precedes nested routing and ordinary01 VMCS changes",
@@ -117,7 +120,9 @@ void RunNativeRootNmiContract(const fs::path& root, TestState& state) {
             "call PrepareNativeRootNmiEntry", "vmxGuestStateCommit:", "NATIVE_RESTORE_XSTATE rsp"}));
     Check(state, "delivery initializes before IDT use and both pending and inflight prevent resource release",
         Contains(allocation, "InitializeNativeNmiDelivery") &&
-        ContainsInOrder(internal, {"CanReleaseNativeRootNmi(const", "CanReleaseNativeRootNmiControl", "CanReleaseNativeNmiDelivery"}));
+        ContainsInOrder(internal, {"NativeRootNmiReleaseFailure(const", "CanReleaseNativeRootNmiControl", "return \"nmi-capture-state\";",
+            "CanReleaseNativeNmiDelivery", "return \"nmi-delivery\";", "CanReleaseNativeRootNmi(const",
+            "return NativeRootNmiReleaseFailure(vcpu) == nullptr;"}));
     Check(state, "late NMI common arm covers dispatch and the VMRESUME instruction",
         ContainsInOrder(entry, {"rootNmiLateDispatchBegin:", "NATIVE_ARM_NMI_ENTRY", "NATIVE_DISPATCH_ENTRY",
             "rootNmiLateDispatchEnd:", "vmxResumeGuest:", "rootNmiLateResumeBegin:",

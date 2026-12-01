@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <dpfilter.h>
 #include <array>
 #include <cstring>
 #include "knhv_native_handoff.h"
@@ -57,8 +58,14 @@ knhv::NativeNestedReleaseDisposition ClassifyNativeNestedExecution(const VcpuCon
 bool IsNativeProcessorReleased(const VcpuContext&);
 bool ReadFrozenNativeStop(u32, u64&); bool MatchesFrozenNativeStop(u32, u64);
 bool HandleNativeReturnPreflight(GuestContext*);
-int DbgPrintEx(ULONG, ULONG, const char*, ...);
-constexpr ULONG DPFLTR_IHVDRIVER_ID = 77, DPFLTR_INFO_LEVEL = 4;
+ULONG DbgPrintEx(ULONG, ULONG, const char*, ...);
+// keep the hosted DDI bridge consistent with the production logging macro
+#define KNHV_PASSIVE_PRINT(...)                                                \
+    do {                                                                      \
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {                              \
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, __VA_ARGS__);     \
+        }                                                                     \
+    } while (0)
 #ifndef NT_SUCCESS
 #define NT_SUCCESS(status) (static_cast<LONG>(status) >= 0)
 #endif

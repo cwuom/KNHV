@@ -19,6 +19,8 @@ u32 fault = 0, eligibility_calls = 0, physical_checks = 0, fail_physical_check =
 u64 tsc = 0;
 bool topology = true, callback_native = false, invoke_preflight = false;
 std::string output;
+u32 print_calls = 0, filtered_calls = 0;
+u32 wrong_component_calls = 0, non_error_calls = 0;
 std::array<VcpuContext, 2> vcpus{};
 alignas(64) GuestContext guest_frame{};
 struct DeleteMemory { void operator()(knhv_native::HostMemory* p) const { ::delete p; } };
@@ -33,6 +35,7 @@ void Reset() {
     current_cpu = current_irql = callback_count = broadcast_count = fault = eligibility_calls = 0;
     physical_checks = fail_physical_check = 0;
     tsc = 0; topology = true; callback_native = invoke_preflight = false; output.clear();
+    print_calls = filtered_calls = wrong_component_calls = non_error_calls = 0;
     vcpus = {}; guest_frame = {}; window = {}; tables.clear();
     g_VcpuData = vcpus.data(); g_ProcessorCount = 1; g_HvLifecycle = kHvLifecycleStopping;
     for (auto& slot : g_FrozenNativeStop.slots) slot = 0;
@@ -54,9 +57,21 @@ void Reset() {
     for (u32 p = 0; p < 512; ++p) tables[0x4000][p] = tables[0x8000][p] = 0x1000003ULL + p * 4096ULL;
 }
 void Print(u32 target = 0) {
+    const u32 previous_calls = print_calls;
+    const u32 previous_wrong_component = wrong_component_calls;
+    const u32 previous_non_error = non_error_calls;
     PrintNativeStopFailureDiagnostics(target);
+    if (print_calls != previous_calls) {
+        Check("failure evidence uses the driver component", wrong_component_calls == previous_wrong_component);
+        Check("failure evidence is visible with the default filter", non_error_calls == previous_non_error);
+    }
 }
 void RunCases() {
+    Reset();
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "hidden");
+    Check("default Windows mask filters information", output.empty() && filtered_calls == 1);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "visible");
+    Check("default Windows mask transmits errors", output == "visible" && filtered_calls == 1);
     Reset(); topology = false;
     Check("caller remains rejected", !RunFrozenNativeStop(0) && callback_count == 0);
     Print(); Check("caller rejection reported", output.find("stage=caller") != std::string::npos);
@@ -174,10 +189,17 @@ u64 FixtureCr0() { return 0x80010033; } u64 FixtureCr3() { return 0x1000; } u64 
 u64 FixtureMsr(u32 msr) { return msr == MSR_IA32_EFER ? 0xD01 : 0; }
 u64 HvVmPtrSt(u64* p) { *p = vcpus[0].VmcsPhys; return 0; }
 bool VmReadChecked(u32 field, u64* value) { *value = field == GUEST_CR3 ? guest_frame.GuestCr3 : 0; return true; }
-int DbgPrintEx(ULONG, ULONG, const char* format, ...) {
+ULONG DbgPrintEx(ULONG component, ULONG level, const char* format, ...) {
     Check("logging only at passive", current_irql == PASSIVE_LEVEL);
+    ++print_calls;
+    if (component != DPFLTR_IHVDRIVER_ID) ++wrong_component_calls;
+    if (level != DPFLTR_ERROR_LEVEL) ++non_error_calls;
+    const ULONG importance = level < 32 ? 1UL << level : level;
+    constexpr ULONG default_mask = 1;
+    if ((importance & default_mask) == 0) { ++filtered_calls; return 0; }
     char text[2048]{}; va_list args; va_start(args, format);
-    const int length = vsnprintf(text, sizeof(text), format, args); va_end(args); output += text; return length;
+    static_cast<void>(vsnprintf(text, sizeof(text), format, args));
+    va_end(args); output += text; return 0;
 }
 namespace knhv_native {
 knhv::NativeMemoryStatus CheckNativePhysicalContext(const HostWindow&, u64) {

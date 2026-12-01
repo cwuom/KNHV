@@ -201,6 +201,9 @@ bool IsNativeProcessorReleased(VcpuContext& vcpu) {
 bool CanReleaseNativeNestedEntry(const VcpuContext& vcpu) {
     return scenario != "prebarrier-nested" || &vcpu != &cpus[1];
 }
+const char* NativeNestedReleaseFailure(const VcpuContext& vcpu) {
+    return CanReleaseNativeNestedEntry(vcpu) ? nullptr : "nmi-delivery";
+}
 bool CanReleaseNativeL2Probe(const VcpuContext& vcpu) {
     return scenario != "prebarrier-l2" || &vcpu != &cpus[1];
 }
@@ -538,6 +541,8 @@ int main(int argc, char** argv) {
                 diagnostic_output.find("rejected_cpu=1") != std::string::npos && api_calls == 0);
             if (scenario == "prebarrier-nested") Check("nested rejection is distinguishable from L2 rejection",
                 diagnostic_output.find("eligibility=0x84") != std::string::npos);
+            if (scenario == "prebarrier-nested") Check("the exact release predicate is retained",
+                diagnostic_output.find("check=nmi-delivery") != std::string::npos);
             if (scenario == "prebarrier-l2") Check("L2 rejection retains successful nested admission",
                 diagnostic_output.find("eligibility=0xA4") != std::string::npos);
             if (scenario == "prebarrier-diagnostics") Check("the failed diagnostics predicate is retained",

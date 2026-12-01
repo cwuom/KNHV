@@ -185,7 +185,15 @@ bool CanReleaseNativeNestedExecution(const VcpuContext& vcpu) {
 }
 
 bool CanReleaseNativeNestedEntry(const VcpuContext& vcpu) {
-    return CanReleaseNativeRootNmi(vcpu) && CanReleaseNativeNestedExecution(vcpu);
+    return NativeNestedReleaseFailure(vcpu) == nullptr;
+}
+
+const char* NativeNestedReleaseFailure(const VcpuContext& vcpu) {
+    const char* root = NativeRootNmiReleaseFailure(vcpu);
+    if (root != nullptr) return root;
+    const auto execution = ClassifyNativeNestedExecution(vcpu);
+    if (execution == knhv::NativeNestedReleaseDisposition::Released) return nullptr;
+    return execution == knhv::NativeNestedReleaseDisposition::Active ? "nested-active" : "nested-invalid";
 }
 
 void ReleaseNativeNestedEntry(VcpuContext& vcpu) {
