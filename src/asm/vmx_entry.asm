@@ -12,6 +12,7 @@ include native_handoff.inc
 include native_nmi_guard.inc
 include native_ssp_bridge.inc
 include native_first_exit.inc
+include native_launch_recovery.inc
 
 extern g_HvVmxOffFailureFlagsAsm:qword
 extern HvNativeCallFarReturn:byte
@@ -81,6 +82,8 @@ rootNmiCaptured:
     sub rax, 40h
     lea r13, [rsp + 88h]
 IF KNHV_NATIVE_HOST_MEMORY
+    NATIVE_OBSERVE_LAUNCH_RECOVERY_NMI rootNmiRecoveryOrdinary, rootNmiReturn, rootNmiCaptureFailed
+rootNmiRecoveryOrdinary:
     NATIVE_OBSERVE_FIRST_EXIT_NMI rootNmiFirstOrdinary, rootNmiReturn, rootNmiCaptureFailed, HvNativeLaunchExitEntry, nativeFirstExitForwardEnd, HvVmExitEntryPoint
 rootNmiFirstOrdinary:
 ENDIF

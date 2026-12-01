@@ -128,6 +128,8 @@ void RunNativeCallLayoutContract(const fs::path& root, TestState& state);
 void RunNativeFarCallContract(TestState& state);
 void RunNativeLaunchFrameContract(TestState& state);
 void RunNativeLaunchCommitContract(TestState& state);
+void RunNativeLaunchRecoveryProgramContract(TestState& state);
+void RunNativeLaunchRecoveryAsmContract(TestState& state);
 void RunNativeLaunchRetargetContract(TestState& state);
 void RunNativeLaunchAttemptContract(TestState& state);
 void RunNativeLaunchAttemptAsmContract(TestState& state);

@@ -119,6 +119,8 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeFarCallContract(state);
     RunNativeLaunchFrameContract(state);
     RunNativeLaunchCommitContract(state);
+    RunNativeLaunchRecoveryProgramContract(state);
+    RunNativeLaunchRecoveryAsmContract(state);
     RunNativeLaunchRetargetContract(state);
     RunNativeLaunchAttemptContract(state);
     RunNativeLaunchAttemptAsmContract(state);

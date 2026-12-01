@@ -16,8 +16,12 @@ constexpr u32 PAGE_SIZE = 4096;
 #define DISPATCH_LEVEL 2
 #endif
 constexpr int IPI_LEVEL = 14;
+#ifndef HIGH_LEVEL
+#define HIGH_LEVEL 15
+#endif
+static_assert(HIGH_LEVEL == 15);
 using PHYSICAL_ADDRESS = LARGE_INTEGER;
-constexpr LONG kHvLifecycleStarting = 1, VcpuVmxOn = 1;
+constexpr LONG kHvLifecycleStarting = 1, VcpuVmxOn = 1, VcpuLaunched = 2;
 constexpr LONG VmcsCurrentStateActive = 1;
 constexpr u64 CR4_LA57 = 1ULL << 12;
 constexpr u32 MSR_IA32_EFER = 0xC0000080U, MSR_IA32_PAT = 0x277;
@@ -72,3 +76,7 @@ bool PrepareNativeLaunchSource(VcpuContext& vcpu);
 bool ValidateFrozenNativeLaunchSource(VcpuContext& vcpu, knhv::NativeLaunchStackGuard& guard);
 bool ReleaseNativeLaunchSource(VcpuContext& vcpu);
 bool CanReleaseNativeLaunchSource(const VcpuContext& vcpu);
+bool ValidateNativeLaunchLateSource(const VcpuContext& vcpu);
+bool ReadFrozenNativeLaunchStack(VcpuContext& vcpu, u64 address, void* buffer, u32 bytes);
+u32 NativeLaunchRecoverySourceRanges(const VcpuContext& vcpu, knhv::NativeLaunchSourceRangeInput* ranges, u32 capacity);
+bool ValidateFrozenNativeLaunchReturnMappings(VcpuContext& vcpu);

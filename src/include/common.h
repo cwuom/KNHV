@@ -14,6 +14,7 @@
 #include "knhv_native_launch_source.h"
 #include "knhv_native_launch_attempt.h"
 #include "knhv_native_first_exit.h"
+#include "knhv_native_launch_recovery.h"
 #include "knhv_xstate_layout.h"
 
 using u64 = unsigned __int64;
@@ -741,6 +742,9 @@ struct VcpuContext {
     knhv::NativeLaunchSourceState NativeLaunchSource;
     knhv::NativeLaunchAttempt NativeLaunchAttempt;
     knhv::NativeFirstExitCanonicalRoot NativeFirstExitCanonical;
+    void* NativeRecoveryVmcsVirt;
+    u64 NativeRecoveryVmcsPhys;
+    knhv::NativeLaunchRecoveryBacking NativeRecovery;
 };
 
 static_assert(offsetof(VcpuContext, NativeHandoff) ==

@@ -30,10 +30,12 @@ struct NativeLaunchAttempt {
     NativeLaunchAttemptCapture capture{};
     NativeLaunchBinding binding{};
     u64 root_sequence = 0, expected_cs = 0, expected_ss = 0;
-    u8 image_padding[0x28]{};
+    u64 recovery_control = 0;
+    u8 image_padding[0x20]{};
     alignas(64) u8 image[kNativeLaunchAttemptImageBytes]{};
 };
 static_assert(alignof(NativeLaunchAttempt) == 64);
+static_assert(offsetof(NativeLaunchAttempt, recovery_control) == 0x118);
 static_assert(offsetof(NativeLaunchAttempt, image) == 0x140);
 static_assert(sizeof(NativeLaunchAttempt) == 0x12C0);
 

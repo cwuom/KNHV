@@ -164,6 +164,8 @@ bool IsNativeProcessorReleased(VcpuContext& vcpu) {
 }
 bool CanReleaseNativeNestedEntry(const VcpuContext&) { return true; }
 bool CanReleaseNativeL2Probe(const VcpuContext&) { return true; }
+bool ArmNativeLaunchRecovery(VcpuContext&, const knhv::NativeLaunchFrameSource&) { return true; }
+bool BeginNativeLaunchRecovery(VcpuContext&) { return false; }
 bool ValidateFrozenNativeLaunchSource(VcpuContext& vcpu, knhv::NativeLaunchStackGuard& guard) {
     ++source_validations;
     Check("source mapping checks run on the claimed physical target",

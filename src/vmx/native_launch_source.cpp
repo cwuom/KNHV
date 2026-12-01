@@ -18,12 +18,22 @@ bool Fail(Source& source, Failure failure) {
 }
 bool HasResources(const Source& source) {
     if (source.stack_mdl != nullptr || source.stack_locked || source.stack_alias != nullptr ||
-        source.table_count != 0) return true;
+        source.table_count != 0 || source.range_count != 0) return true;
     for (const auto& page : source.tables)
         if (page.mdl != nullptr || page.alias != 0 || page.locked) return true;
+    for (const auto& range : source.ranges)
+        if (range.mdl != nullptr || range.locked) return true;
     return false;
 }
 void DropResources(Source& source) {
+    for (auto& range : source.ranges) {
+        if (range.mdl != nullptr) {
+            auto* mdl = static_cast<PMDL>(range.mdl);
+            if (range.locked) MmUnlockPages(mdl);
+            IoFreeMdl(mdl);
+        }
+        range = {};
+    }
     for (auto& page : source.tables) {
         if (page.mdl != nullptr) {
             auto* mdl = static_cast<PMDL>(page.mdl);
@@ -161,6 +171,39 @@ struct SourceOps {
         return true;
     }
 };
+bool PinRanges(VcpuContext& vcpu) {
+    auto& source = vcpu.NativeLaunchSource;
+    NativeLaunchSourceRangeInput inputs[kNativeLaunchSourceRangeCapacity]{};
+    const u32 count = NativeLaunchRecoverySourceRanges(vcpu, inputs, kNativeLaunchSourceRangeCapacity);
+    if (count > kNativeLaunchSourceRangeCapacity) return Fail(source, Failure::Input);
+    source.range_count = count;
+    for (u32 index = 0; index < count; ++index) {
+        if (!native_launch_source_detail::RangeInputValid(inputs[index])) return Fail(source, Failure::Input);
+        auto& range = source.ranges[index];
+        range.input = inputs[index]; range.pages = native_launch_source_detail::RangePages(range.input);
+        if (range.pages == 0 || range.pages > kNativeLaunchSourceRangePages) return Fail(source, Failure::Input);
+        auto* mdl = Allocate(source, range.input.base & ~0xFFFULL, range.pages * PAGE_SIZE);
+        range.mdl = mdl;
+        if (mdl == nullptr || !Lock(source, mdl, range.locked)) return false;
+        if (MmGetMdlByteCount(mdl) != range.pages * PAGE_SIZE) return Fail(source, Failure::PhysicalMismatch);
+        const auto* pfns = MmGetMdlPfnArray(mdl);
+        for (u32 page = 0; page < range.pages; ++page) range.pfns[page] = pfns[page];
+        if (!Identity(vcpu, false)) return Fail(source, Failure::Identity);
+    }
+    return true;
+}
+bool CheckRanges(VcpuContext& vcpu, bool frozen) {
+    auto& source = vcpu.NativeLaunchSource;
+    NativeLaunchSourceRangeInput inputs[kNativeLaunchSourceRangeCapacity]{};
+    const u32 count = NativeLaunchRecoverySourceRanges(vcpu, inputs, kNativeLaunchSourceRangeCapacity);
+    if (count != source.range_count || count > kNativeLaunchSourceRangeCapacity) return Fail(source, Failure::Input);
+    SourceOps ops{vcpu, frozen};
+    for (u32 index = 0; index < count; ++index)
+        if (!native_launch_source_detail::SameRange(inputs[index], source.ranges[index].input) ||
+            !native_launch_source_detail::CheckRange(ops, source.paging, source.ranges[index]))
+            return Fail(source, Failure::Walk);
+    return count == 0 || Identity(vcpu, frozen);
+}
 bool CheckStack(VcpuContext& vcpu, bool frozen) {
     auto& source = vcpu.NativeLaunchSource;
     if (source.stack_mdl == nullptr || !source.stack_locked || source.stack_alias == nullptr ||
@@ -193,7 +236,7 @@ bool CanReleaseNativeLaunchSource(const VcpuContext& vcpu) {
     const auto phase = vcpu.NativeLaunch.phase;
     return KeGetCurrentIrql() <= DISPATCH_LEVEL && !NativeLaunchFreezeHeld() &&
         source.owner == reinterpret_cast<u64>(&vcpu) && source.vmcs == vcpu.VmcsPhys &&
-        source.table_count <= kNativeLaunchSourceTableCapacity &&
+        source.table_count <= kNativeLaunchSourceTableCapacity && source.range_count <= kNativeLaunchSourceRangeCapacity &&
         (phase == NativeLaunchPhase::Idle || phase == NativeLaunchPhase::Joined || phase == NativeLaunchPhase::Cancelled);
 #else
     UNREFERENCED_PARAMETER(vcpu);
@@ -232,7 +275,8 @@ bool PrepareNativeLaunchSource(VcpuContext& vcpu) {
     source.paging = {source.source_cr3 & kNativePagingAddressMask, __readcr0(), __readcr4(),
         __readmsr(MSR_IA32_EFER), __readmsr(MSR_IA32_PAT), memory->physical_bits,
         memory->self_slot, memory->supports_1gb};
-    if (!Identity(vcpu, false) || !PinStack(vcpu) || !CheckStack(vcpu, false)) {
+    if (!Identity(vcpu, false) || !PinStack(vcpu) || !PinRanges(vcpu) ||
+        !CheckStack(vcpu, false) || !CheckRanges(vcpu, false)) {
         Fail(source, Failure::Identity); DropResources(source); return false;
     }
     source.preparing = false; source.ready = true;
@@ -250,11 +294,12 @@ bool ValidateFrozenNativeLaunchSource(VcpuContext& vcpu, knhv::NativeLaunchStack
     IoGetStackLimits(&low, &high);
     const u64 current = reinterpret_cast<u64>(_AddressOfReturnAddress());
     if (low != source.stack_low || high != source.stack_high || current < low || current > high - 8 ||
-        !CheckStack(vcpu, true)) return false;
+        !CheckStack(vcpu, true) || !CheckRanges(vcpu, true)) return false;
     const u64 epoch = vcpu.NativeLaunch.binding.epoch;
     const knhv::NativeLaunchStackGuard checked{epoch, source.stack_low, source.stack_high, knhv::kNativeLaunchStackBudget};
     if (!Identity(vcpu, true)) return false;
     source.frozen_epoch = epoch;
+    source.range_epoch = source.range_count != 0 ? epoch : 0;
     guard = checked;
     return true;
 #else

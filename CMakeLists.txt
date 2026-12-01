@@ -210,6 +210,10 @@ set(SOURCES
         src/vmx/native_launch_retarget.cpp
         src/vmx/native_launch_receipt.cpp
         src/vmx/native_launch_source.cpp
+        src/vmx/native_launch_source_read.cpp
+        src/vmx/native_launch_recovery_prepare.cpp
+        src/vmx/native_launch_recovery_packet.cpp
+        src/vmx/native_launch_recovery.cpp
         src/vmx/native_launch_attempt.cpp
         src/vmx/native_first_exit.cpp
         src/vmx/native_nested_entry.cpp
@@ -268,6 +272,7 @@ set(SOURCES
         src/asm/vmx_entry.asm
         src/asm/vmx_instructions.asm
         src/asm/vmx_launch.asm
+        src/asm/native_launch_recovery.asm
         src/asm/native_l2_entry.asm
         src/asm/native_msr_access.asm
         src/asm/native_root_msr.inc
@@ -347,6 +352,12 @@ set_property(SOURCE src/asm/vmx_entry.asm tests/native_first_exit_asm.asm
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/vmx_asm.inc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_vm_entry.inc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_xstate_transfer.inc")
+set_property(SOURCE src/asm/vmx_entry.asm src/asm/vmx_launch.asm src/asm/native_launch_recovery.asm
+        tests/native_launch_recovery_asm.asm APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_launch_recovery.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_root_nmi.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_xstate_transfer.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/vmx_asm.inc")
 set_property(SOURCE src/asm/vmx_entry.asm tests/native_teardown_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/vmx_asm.inc"
@@ -559,6 +570,9 @@ if(KNHV_BUILD_TESTS)
             tests/native_launch_frame_test.cpp
             tests/native_launch_frame_asm.asm
             tests/native_launch_commit_test.cpp
+            tests/native_launch_recovery_program_test.cpp
+            tests/native_launch_recovery_asm_test.cpp
+            tests/native_launch_recovery_asm.asm
             tests/native_launch_retarget_test.cpp
             tests/native_source_paging_test.cpp
             tests/native_launch_attempt_test.cpp
@@ -771,9 +785,85 @@ if(KNHV_BUILD_TESTS)
                  COMMAND KNHV_LaunchRuntimeTests "${_knhv_launch_case}")
         set_tests_properties("KNHV_LaunchRuntime_${_knhv_launch_case}" PROPERTIES TIMEOUT 60)
     endforeach()
+    add_executable(KNHV_NativeLaunchRecoveryTests
+            tests/native_launch_recovery_runtime_test.cpp
+            src/vmx/native_launch_recovery.cpp
+            src/vmx/vmx_capability_model.cpp)
+    knhv_set_artifact_layout(KNHV_NativeLaunchRecoveryTests program)
+    if(_knhv_toolchain_includes)
+        target_include_directories(KNHV_NativeLaunchRecoveryTests SYSTEM BEFORE PRIVATE
+                                   ${_knhv_toolchain_includes})
+    endif()
+    target_include_directories(KNHV_NativeLaunchRecoveryTests BEFORE PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_launch_recovery_fixture"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/include")
+    if(_knhv_user_toolchain_libdirs)
+        target_link_directories(KNHV_NativeLaunchRecoveryTests PRIVATE ${_knhv_user_toolchain_libdirs})
+    endif()
+    target_compile_definitions(KNHV_NativeLaunchRecoveryTests PRIVATE KNHV_NATIVE_HOST_MEMORY=1)
+    target_compile_options(KNHV_NativeLaunchRecoveryTests PRIVATE
+            /W4 /WX /EHs /EHc- /GR /GS /permissive- /std:c++17 /utf-8)
+    set_property(TARGET KNHV_NativeLaunchRecoveryTests PROPERTY MSVC_RUNTIME_LIBRARY
+                 "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    if(_knhv_saved_cxx_standard_libraries)
+        target_link_libraries(KNHV_NativeLaunchRecoveryTests PRIVATE ${_knhv_test_standard_libraries})
+    endif()
+    add_test(NAME KNHV_NativeLaunchRecovery COMMAND KNHV_NativeLaunchRecoveryTests)
+    set_tests_properties(KNHV_NativeLaunchRecovery PROPERTIES TIMEOUT 60)
+    add_executable(KNHV_NativeLaunchRecoveryPrepareTests
+            tests/native_launch_recovery_prepare_test.cpp
+            src/vmx/native_launch_recovery_prepare.cpp
+            src/vmx/vmx_capability_model.cpp)
+    knhv_set_artifact_layout(KNHV_NativeLaunchRecoveryPrepareTests program)
+    if(_knhv_toolchain_includes)
+        target_include_directories(KNHV_NativeLaunchRecoveryPrepareTests SYSTEM BEFORE PRIVATE
+                                   ${_knhv_toolchain_includes})
+    endif()
+    target_include_directories(KNHV_NativeLaunchRecoveryPrepareTests BEFORE PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_launch_recovery_prepare_fixture"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/include")
+    if(_knhv_user_toolchain_libdirs)
+        target_link_directories(KNHV_NativeLaunchRecoveryPrepareTests PRIVATE ${_knhv_user_toolchain_libdirs})
+    endif()
+    target_compile_definitions(KNHV_NativeLaunchRecoveryPrepareTests PRIVATE KNHV_NATIVE_HOST_MEMORY=1)
+    target_compile_options(KNHV_NativeLaunchRecoveryPrepareTests PRIVATE
+            /W4 /WX /EHs /EHc- /GR /GS /permissive- /std:c++17 /utf-8)
+    set_property(TARGET KNHV_NativeLaunchRecoveryPrepareTests PROPERTY MSVC_RUNTIME_LIBRARY
+                 "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    if(_knhv_saved_cxx_standard_libraries)
+        target_link_libraries(KNHV_NativeLaunchRecoveryPrepareTests PRIVATE ${_knhv_test_standard_libraries})
+    endif()
+    add_test(NAME KNHV_NativeLaunchRecoveryPrepare COMMAND KNHV_NativeLaunchRecoveryPrepareTests)
+    set_tests_properties(KNHV_NativeLaunchRecoveryPrepare PROPERTIES TIMEOUT 60)
+    add_executable(KNHV_NativeLaunchRecoveryPacketTests
+            tests/native_launch_recovery_packet_test.cpp
+            src/vmx/native_launch_recovery_packet.cpp
+            src/vmx/vmx_capability_model.cpp)
+    knhv_set_artifact_layout(KNHV_NativeLaunchRecoveryPacketTests program)
+    if(_knhv_toolchain_includes)
+        target_include_directories(KNHV_NativeLaunchRecoveryPacketTests SYSTEM BEFORE PRIVATE
+                                   ${_knhv_toolchain_includes})
+    endif()
+    target_include_directories(KNHV_NativeLaunchRecoveryPacketTests BEFORE PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_launch_recovery_packet_fixture"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/include")
+    if(_knhv_user_toolchain_libdirs)
+        target_link_directories(KNHV_NativeLaunchRecoveryPacketTests PRIVATE ${_knhv_user_toolchain_libdirs})
+    endif()
+    target_compile_definitions(KNHV_NativeLaunchRecoveryPacketTests PRIVATE KNHV_NATIVE_HOST_MEMORY=1)
+    target_compile_options(KNHV_NativeLaunchRecoveryPacketTests PRIVATE
+            /W4 /WX /EHs /EHc- /GR /GS /permissive- /std:c++17 /utf-8)
+    set_property(TARGET KNHV_NativeLaunchRecoveryPacketTests PROPERTY MSVC_RUNTIME_LIBRARY
+                 "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    if(_knhv_saved_cxx_standard_libraries)
+        target_link_libraries(KNHV_NativeLaunchRecoveryPacketTests PRIVATE ${_knhv_test_standard_libraries})
+    endif()
+    add_test(NAME KNHV_NativeLaunchRecoveryPacket COMMAND KNHV_NativeLaunchRecoveryPacketTests)
+    set_tests_properties(KNHV_NativeLaunchRecoveryPacket PROPERTIES TIMEOUT 60)
     add_executable(KNHV_NativeLaunchSourceTests
             tests/native_launch_source_test.cpp
-            src/vmx/native_launch_source.cpp)
+            src/vmx/native_launch_source.cpp
+            src/vmx/native_launch_source_read.cpp)
     knhv_set_artifact_layout(KNHV_NativeLaunchSourceTests program)
     if(_knhv_toolchain_includes)
         target_include_directories(KNHV_NativeLaunchSourceTests SYSTEM BEFORE PRIVATE

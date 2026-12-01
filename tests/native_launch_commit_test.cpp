@@ -153,6 +153,33 @@ void CheckCancellation(TestState& state) {
         !CompleteNativeLaunchNativeReturn(late, Binding(), true) &&
         !CompleteJoinedNativeLaunch(late, Binding(), true));
 }
+void CheckRecoveredReturn(TestState& state) {
+    auto recovery = Armed(state);
+    recovery.phase = NativeLaunchPhase::Recovering;
+    Check(state, "recovery cannot use the ordinary early VMfail return receipt",
+        !CompleteNativeLaunchNativeReturn(recovery, Binding(), true));
+    Check(state, "recovery requires the actual returned native release proof",
+        !CompleteRecoveredNativeLaunchReturn(recovery, Binding(), false) &&
+        recovery.phase == NativeLaunchPhase::Recovering);
+    auto foreign = Binding(); ++foreign.attempt;
+    Check(state, "a different recovery attempt cannot publish native return",
+        !CompleteRecoveredNativeLaunchReturn(recovery, foreign, true));
+    for (const auto phase : {NativeLaunchPhase::Bound, NativeLaunchPhase::Armed,
+            NativeLaunchPhase::Failed, NativeLaunchPhase::ResumeReady, NativeLaunchPhase::GuestReturned}) {
+        auto wrong = recovery; wrong.phase = phase;
+        Check(state, "a recovered token cannot relabel another startup phase",
+            !CompleteRecoveredNativeLaunchReturn(wrong, Binding(), true) && wrong.phase == phase);
+    }
+    Check(state, "a verified real recovery return produces a distinct native failure",
+        CompleteRecoveredNativeLaunchReturn(recovery, Binding(), true) &&
+        recovery.phase == NativeLaunchPhase::NativeReturned && recovery.result == NativeLaunchResult::NativeFailure);
+    Check(state, "the recovery return is consumed once",
+        !CompleteRecoveredNativeLaunchReturn(recovery, Binding(), true));
+    Check(state, "a recovered failure still requires the actual broadcast join",
+        !CompleteJoinedNativeLaunch(recovery, Binding(), false) && recovery.phase == NativeLaunchPhase::NativeReturned);
+    Check(state, "joined recovery cannot become a successful Windows guest",
+        !CompleteJoinedNativeLaunch(recovery, Binding(), true) && recovery.phase == NativeLaunchPhase::Joined);
+}
 void CheckEligibility(TestState& state) {
     const NativeLaunchCpuEligibility target{true, true, false, false, true, true, true};
     const NativeLaunchCpuEligibility native{false, false, true, false, false, true, true};
@@ -226,6 +253,7 @@ void RunNativeLaunchCommitContract(TestState& state) {
     CheckReturnAndJoin(state);
     CheckIdentityAndExit(state);
     CheckCancellation(state);
+    CheckRecoveredReturn(state);
     CheckEligibility(state);
     CheckBoundaries(state);
 }

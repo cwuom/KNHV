@@ -1001,6 +1001,14 @@ extern "C" void AbortHvLaunch(u64 Rflags) {
     if (!g_VcpuData || id >= g_ProcessorCount) return;
     VcpuContext* vcpu = &g_VcpuData[id];
 
+    if (Rflags == knhv::kNativeLaunchRecoveredToken) {
+        if (!ConsumeNativeLaunchRecoveredFailure(*vcpu)) {
+            _disable();
+            for (;;) YieldProcessor();
+        }
+        return;
+    }
+
     // Claim the launch-stage owner before reading or changing VMCS state. A
     // second callback can observe the same VMfail result during a timeout;
     // only the first owner may perform rollback.

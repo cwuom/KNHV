@@ -117,6 +117,8 @@ bool RecordVcpuResources(HostMemory& memory, VcpuContext& vcpu) {
     if (vcpu.NativeEntry->entry_msr_shadow_buffer != nullptr &&
         !RecordResource(memory, "entry-msr-shadow", vcpu.NativeEntry->entry_msr_shadow_buffer, knhv::kNativeEntryMsrShadowBytes)) return false;
     if (vcpu.NativeVmcs02Virt != nullptr && !RecordResource(memory, "vmcs02", vcpu.NativeVmcs02Virt, PAGE_SIZE)) return false;
+    if (vcpu.NativeRecoveryVmcsVirt != nullptr &&
+        !RecordResource(memory, "recovery-vmcs", vcpu.NativeRecoveryVmcsVirt, PAGE_SIZE)) return false;
     return vcpu.NativeL2 == nullptr || RecordResource(memory, "l2-probe", vcpu.NativeL2, sizeof(knhv::NativeL2Probe));
 }
 

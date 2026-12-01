@@ -9,7 +9,7 @@ constexpr u64 kNativeLaunchFrameBytes = 0x188;
 constexpr u64 kNativeLaunchMaxExitCount = 0x7FFFFFFF;
 enum class NativeLaunchPhase : u64 {
     Idle, Bound, Armed, ExitObserved, ResumeReady, Rejected,
-    NativeReturned, GuestReturned, Joined, Cancelled, Failed
+    NativeReturned, GuestReturned, Joined, Cancelled, Failed, Recovering
 };
 enum class NativeLaunchResult : u64 { None, NativeFailure, Guest };
 enum class NativeLaunchObservation : u32 { Ignored, Observed, Rejected };
@@ -132,6 +132,14 @@ inline bool CompleteNativeLaunchNativeReturn(NativeLaunchRecord& record, const N
     if (!released || !IsNativeLaunchOwner(record, binding) ||
         (record.phase != NativeLaunchPhase::Bound && record.phase != NativeLaunchPhase::Armed &&
          record.phase != NativeLaunchPhase::Rejected)) return false;
+    record.result = NativeLaunchResult::NativeFailure;
+    record.phase = NativeLaunchPhase::NativeReturned;
+    return true;
+}
+inline bool CompleteRecoveredNativeLaunchReturn(NativeLaunchRecord& record, const NativeLaunchBinding& binding,
+                                               bool returned_and_released) {
+    if (!returned_and_released || !IsNativeLaunchOwner(record, binding) ||
+        record.phase != NativeLaunchPhase::Recovering) return false;
     record.result = NativeLaunchResult::NativeFailure;
     record.phase = NativeLaunchPhase::NativeReturned;
     return true;

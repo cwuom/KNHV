@@ -95,8 +95,9 @@ void MmProbeAndLockPages(PMDL mdl,KPROCESSOR_MODE mode,LOCK_OPERATION operation)
         if(partial_probe)mdl->MdlFlags=MDL_PAGES_LOCKED;
         RaiseException(EXCEPTION_ACCESS_VIOLATION,0,0,nullptr);return;
     }
-    if(mdl->original==(stack_low&~0xFFFULL)){
-        mdl->mapped=stack_bytes.data();for(u32 i=0;i<mdl->bytes/4096;++i)mdl->pfns[i]=0x100+i;
+    if(mdl->original>=kLow&&mdl->original<kLow+knhv::kNativeLaunchSourceStackBytes){
+        mdl->mapped=stack_bytes.data()+mdl->original-kLow;
+        for(u32 i=0;i<mdl->bytes/4096;++i)mdl->pfns[i]=0x100+(mdl->original-kLow)/4096+i;
     }else{
         const auto found=aliases.find(mdl->original);
         if(found==aliases.end()){RaiseException(EXCEPTION_ACCESS_VIOLATION,0,0,nullptr);return;}
@@ -240,8 +241,11 @@ void ReleaseFailures(){
     Check("a foreign preparation cannot release another CPU cache",!PrepareNativeLaunchSource(cpu)&&allocated.size()==5&&cpu.NativeLaunchSource.owner==owner);
     Cleanup();
 }
+#include "native_launch_source_fixture/read_cases.h"
 int main(){
     Positive();PrepareFailures();FrozenFailures();ReleaseFailures();
+    RootReadPositive();RootReadFailures();RootReadPhysicalFailures();
+    ReturnRangePositive();ReturnRangeFailures();
     std::cout<<checks-failures<<" passed, "<<failures<<" failed\n";
     return failures==0?0:1;
 }

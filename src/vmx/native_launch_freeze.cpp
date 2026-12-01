@@ -131,6 +131,8 @@ bool InvokePreparedLaunch(u32 cpu) {
         return true;
     }
     if (NativeReady(vcpu) && knhv::RejectNativeLaunchFrame(record, binding)) return false;
+    if (IsNativeProcessorReleased(vcpu) && record.phase == LaunchPhase::NativeReturned &&
+        record.result == knhv::NativeLaunchResult::NativeFailure) return false;
     if (IsNativeProcessorReleased(vcpu) && knhv::CompleteNativeLaunchNativeReturn(record, binding, true)) return false;
     UnresolvedLaunch(vcpu);
 }
@@ -294,6 +296,7 @@ extern "C" ULONG_PTR PrepareFrozenHvCallback(u64 epoch, void* guest_stack, void*
     if (capture == nullptr) return 0;
     MemoryBarrier();
     if (!ArmNativeFirstExit(vcpu, source)) return 0;
+    if (!ArmNativeLaunchRecovery(vcpu, source)) return 0;
     return knhv::ArmNativeLaunch(record, binding, source) ? reinterpret_cast<ULONG_PTR>(capture) : 0;
 #else
     UNREFERENCED_PARAMETER(epoch); UNREFERENCED_PARAMETER(guest_stack); UNREFERENCED_PARAMETER(guest_ip);

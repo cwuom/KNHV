@@ -206,26 +206,37 @@ bool CanReleaseNativeFirstExitState(const VcpuContext& vcpu) {
     return true;
 #endif
 }
+bool ValidateNativeLaunchLateSource(const VcpuContext& vcpu) {
+#if KNHV_NATIVE_HOST_MEMORY
+    const u32 cpu = CurrentProcessorIndex();
+    if (g_VcpuData == nullptr || cpu >= g_ProcessorCount || &g_VcpuData[cpu] != &vcpu) return false;
+    const auto* first = NativeFirstExitState(vcpu);
+    if (first == nullptr || !LocalHardwareOwner(vcpu, *first) ||
+        !ValidateFrozenNativeLaunchAttemptAtFirstExit(vcpu)) return false;
+    knhv::NativeFirstExitArm arm{};
+    const auto& source = vcpu.NativeLaunch.source;
+    return ArmSource(vcpu, source.root_sequence, source.baseline_exits, arm) &&
+        knhv::IsNativeFirstExitLateReceipt(*first, Seed(vcpu, cpu), arm);
+#else
+    UNREFERENCED_PARAMETER(vcpu);
+    return false;
+#endif
+}
 extern "C" void HandleNativeLaunchFirstFailure(u64 owner, void* frame, void* control) {
 #if KNHV_NATIVE_HOST_MEMORY
     const u32 cpu = CurrentProcessorIndex();
     if (g_VcpuData == nullptr || cpu >= g_ProcessorCount) return;
     auto& vcpu = g_VcpuData[cpu];
-    auto* first = NativeFirstExitState(vcpu);
+    const auto* first = NativeFirstExitState(vcpu);
     if (first == nullptr || owner != reinterpret_cast<u64>(&vcpu) || control != first ||
-        reinterpret_cast<u64>(frame) != first->frame || !LocalHardwareOwner(vcpu, *first) ||
-        !ValidateFrozenNativeLaunchAttemptAtFirstExit(vcpu)) return;
-    knhv::NativeFirstExitArm arm{};
-    const auto& source = vcpu.NativeLaunch.source;
-    if (!ArmSource(vcpu, source.root_sequence, source.baseline_exits, arm) ||
-        !knhv::IsNativeFirstExitLateReceipt(*first, Seed(vcpu, cpu), arm)) return;
-    // the later recovery transaction must consume this source before native return
+        reinterpret_cast<u64>(frame) != first->frame || !ValidateNativeLaunchLateSource(vcpu)) return;
     vcpu.LastExitReason = static_cast<long>(first->raw & 0xFFFFU);
     vcpu.LastExitReasonRaw = static_cast<u32>(first->raw);
     vcpu.LastExitReasonBasic = static_cast<u32>(first->raw & 0xFFFFU);
     vcpu.LastExitEntryFailure = 1;
     vcpu.LastExitQualification = first->qualification;
     WriteHvTrace(&vcpu, cpu, HvTraceEventVmEntryFailure, first->raw, first->qualification);
+    (void)BeginNativeLaunchRecovery(vcpu);
 #else
     UNREFERENCED_PARAMETER(owner); UNREFERENCED_PARAMETER(frame); UNREFERENCED_PARAMETER(control);
 #endif

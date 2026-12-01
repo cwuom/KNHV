@@ -4,6 +4,8 @@
 #include "knhv_nested.h"
 
 extern "C" PDRIVER_OBJECT g_HvDriverObject;
+bool InitializeNativeLaunchRecovery(VcpuContext&, u32);
+bool CanReleaseNativeLaunchRecovery(const VcpuContext&);
 
 static bool IsStartupProcessorCountStable() {
     const ULONG observed = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
@@ -162,6 +164,8 @@ extern "C" NTSTATUS StartHypervisor() {
         g_VcpuData[i].VmxOnVirt     = AllocContiguous(PAGE_SIZE, &g_VcpuData[i].VmxOnPhys);
         g_VcpuData[i].VmcsVirt      = AllocContiguous(PAGE_SIZE, &g_VcpuData[i].VmcsPhys);
         g_VcpuData[i].NativeVmcs02Virt = AllocContiguous(PAGE_SIZE, &g_VcpuData[i].NativeVmcs02Phys);
+        if constexpr (KNHV_NATIVE_HOST_MEMORY)
+            g_VcpuData[i].NativeRecoveryVmcsVirt = AllocContiguous(PAGE_SIZE, &g_VcpuData[i].NativeRecoveryVmcsPhys);
         g_VcpuData[i].MsrBitmapVirt = AllocContiguous(PAGE_SIZE, &g_VcpuData[i].MsrBitmapPhys);
         if (g_VcpuData[i].MsrBitmapVirt) RtlZeroMemory(g_VcpuData[i].MsrBitmapVirt, PAGE_SIZE);
 
@@ -183,6 +187,7 @@ extern "C" NTSTATUS StartHypervisor() {
         bool nmiGuardReady = false;
         bool sspBridgeReady = false;
         bool firstExitReady = false;
+        bool recoveryReady = !KNHV_NATIVE_HOST_MEMORY;
         g_VcpuData[i].VmxHostIdt = ExAllocatePool2(
             POOL_FLAG_NON_PAGED, knhv::kNativeHostIdtBytes, TAG_HVID);
         if (g_VcpuData[i].VmxHostIdt) {
@@ -206,6 +211,8 @@ extern "C" NTSTATUS StartHypervisor() {
             sspBridgeReady = InitializeNativeSspBridgeState(g_VcpuData[i], i);
             new (NativeFirstExitState(g_VcpuData[i])) knhv::NativeFirstExitControl{};
             firstExitReady = InitializeNativeFirstExitState(g_VcpuData[i], i);
+            if constexpr (KNHV_NATIVE_HOST_MEMORY)
+                recoveryReady = InitializeNativeLaunchRecovery(g_VcpuData[i], i);
         }
         g_VcpuData[i].TraceCapacity = HV_TRACE_RECORDS_PER_CPU;
         g_VcpuData[i].TraceRing = static_cast<HvTraceRecord*>(ExAllocatePool2(
@@ -229,19 +236,21 @@ extern "C" NTSTATUS StartHypervisor() {
         if (!g_VcpuData[i].VmxOnVirt || !g_VcpuData[i].VmcsVirt ||
             !g_VcpuData[i].MsrBitmapVirt || !g_VcpuData[i].HostStack ||
             !g_VcpuData[i].VmxHostIdt || !entryControlReady || !nmiControlReady || !nmiDeliveryReady || !nmiKickReady ||
-            !nmiInjectionReady || !nmiGuardReady || !sspBridgeReady || !firstExitReady || !g_VcpuData[i].TraceRing ||
+            !nmiInjectionReady || !nmiGuardReady || !sspBridgeReady || !firstExitReady || !recoveryReady || !g_VcpuData[i].TraceRing ||
             !g_VcpuData[i].NestedState || !probeAllocated || !entryAllocated ||
             (KNHV_RUN_NATIVE_L2_PROBE && !g_VcpuData[i].NativeVmcs02Virt)) {
             KNHV_PASSIVE_PRINT("[KNHV] CPU %u allocation failed: vmxon=%u vmcs=%u "
                           "msr_bitmap=%u host_stack=%u host_idt=%u trace_ring=%u "
-                          "nested_state=%u\n", i,
+                          "nested_state=%u recovery_vmcs=%u recovery_ready=%u\n", i,
                           g_VcpuData[i].VmxOnVirt ? 1U : 0U,
                           g_VcpuData[i].VmcsVirt ? 1U : 0U,
                           g_VcpuData[i].MsrBitmapVirt ? 1U : 0U,
                           g_VcpuData[i].HostStack ? 1U : 0U,
                           g_VcpuData[i].VmxHostIdt ? 1U : 0U,
                           g_VcpuData[i].TraceRing ? 1U : 0U,
-                          g_VcpuData[i].NestedState ? 1U : 0U);
+                          g_VcpuData[i].NestedState ? 1U : 0U,
+                          g_VcpuData[i].NativeRecoveryVmcsVirt ? 1U : 0U,
+                          recoveryReady ? 1U : 0U);
                 StopHypervisorInternal(true);
                 return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -1155,7 +1164,7 @@ void StopHypervisorInternal(bool startRollback) {
 
     for (u32 i = 0; i < g_ProcessorCount; ++i) {
         if (!CanReleaseNativeL2Probe(g_VcpuData[i]) || !CanReleaseNativeNestedEntry(g_VcpuData[i]) ||
-            !CanReleaseNativeLaunchSource(g_VcpuData[i])) {
+            !CanReleaseNativeLaunchSource(g_VcpuData[i]) || !CanReleaseNativeLaunchRecovery(g_VcpuData[i])) {
             PinImageForParkedCpu();
             InterlockedExchange(&g_HvLifecycle, kHvLifecycleQuarantined);
             return;
@@ -1192,6 +1201,9 @@ void StopHypervisorInternal(bool startRollback) {
         }
         if (vcpu.NativeVmcs02Virt) {
             MmFreeContiguousMemory(vcpu.NativeVmcs02Virt);
+        }
+        if (vcpu.NativeRecoveryVmcsVirt) {
+            MmFreeContiguousMemory(vcpu.NativeRecoveryVmcsVirt);
         }
         if (vcpu.MsrBitmapVirt) {
             MmFreeContiguousMemory(vcpu.MsrBitmapVirt);

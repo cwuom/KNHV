@@ -7,6 +7,8 @@ include native_launch_frame.inc
 include native_launch_stack.inc
 include native_xstate_transfer.inc
 include native_launch_attempt.inc
+include native_root_nmi.inc
+include native_launch_recovery.inc
 .errnz NATIVE_CALL_STACK_BYTES - NATIVE_FAR_BODY_BYTES
 
 .code
@@ -19,6 +21,7 @@ PUBLIC EnableHvCallback
 PUBLIC HvNativeLaunchFirstCpuidInstruction, HvNativeLaunchFirstCpuidContinuation
 IF KNHV_NATIVE_HOST_MEMORY
 PUBLIC EnablePreparedHvCallback
+PUBLIC HvNativeLaunchReturned
 ENDIF
 PUBLIC HvCall
 PUBLIC HvNativeCallMappingBegin
@@ -44,6 +47,7 @@ HvNativeLaunchFarBody proc frame
     lock inc dword ptr [g_HvLaunchGuestEntered]
 IF KNHV_NATIVE_HOST_MEMORY
     NATIVE_CAPTURE_LAUNCH_ATTEMPT launchCaptureRejected, HvNativeLaunchFarReturn
+    NATIVE_RECOVERY_INITIAL_COMMIT launchRecoveryRejected
     mov r10, rdi
 ENDIF
     NATIVE_LAUNCH_ATTEMPT_RESTORE
@@ -68,6 +72,8 @@ launchNotVmx:
     mov rax, VMX_LAUNCH_NOT_VMX_MAGIC
     jmp launchFarReturned
 IF KNHV_NATIVE_HOST_MEMORY
+launchRecoveryRejected:
+    mov qword ptr [rdi], 4
 launchCaptureRejected:
     mov rax, VMX_LAUNCH_MARKER_FAILURE_MAGIC
 ENDIF
@@ -230,6 +236,7 @@ HvPreparedLaunchFrame proc frame
     mov rcx, [rsp]
     sub rsp, 20h
     call HvLaunchGuest
+HvNativeLaunchReturned::
     add rsp, 20h
     mov rcx, rax
     sub rsp, 20h
