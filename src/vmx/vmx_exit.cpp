@@ -838,6 +838,15 @@ extern "C" void VmExitHandler(GuestContext* Ctx) {
     }
     VcpuContext* vcpu = &g_VcpuData[cpuId];
 
+#if KNHV_NATIVE_HOST_MEMORY
+    // publish the first canonical root before NMI delivery or CET changes it
+    if (!vcpu->NativeFirstExitCanonical.ready && !PublishNativeFirstExitRoot(*vcpu, *Ctx)) {
+        Ctx->AbortVm = 0;
+        Ctx->HaltVm = 1;
+        return;
+    }
+#endif
+
     // CR2 is not part of the VMCS. capture it before the root handler performs
     // any operation that could itself fault so a guest #PF -> #DF chain still
     // leaves the original linear address in the per-CPU record.

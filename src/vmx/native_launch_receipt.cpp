@@ -47,7 +47,7 @@ bool PhysicalOwner(VcpuContext& vcpu, const GuestContext& context,
         InterlockedCompareExchange(&vcpu.VmcsReadFailed, 0, 0) == 0 &&
         control != nullptr && control->phase == knhv::NativeVmEntryPhase::Root01 &&
         control->sequence == vcpu.NativeLaunch.source.root_sequence &&
-        ValidateFrozenNativeLaunchAttempt(vcpu) &&
+        HasNativeFirstExitCanonicalRoot(vcpu) && ValidateFrozenNativeLaunchAttempt(vcpu) &&
         knhv::IsNativeVmEntryControlValid(*control, binding.owner, binding.vmcs) &&
         VmxOk(HvVmPtrSt(&current)) && current == binding.vmcs;
 }

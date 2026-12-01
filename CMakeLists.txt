@@ -211,6 +211,7 @@ set(SOURCES
         src/vmx/native_launch_receipt.cpp
         src/vmx/native_launch_source.cpp
         src/vmx/native_launch_attempt.cpp
+        src/vmx/native_first_exit.cpp
         src/vmx/native_nested_entry.cpp
         src/vmx/native_nested_runtime.cpp
         src/vmx/native_entry_start.cpp
@@ -340,6 +341,12 @@ set_property(SOURCE src/asm/vmx_launch.asm tests/native_return_preflight_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_return_preflight.inc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_far_call.inc")
+set_property(SOURCE src/asm/vmx_entry.asm tests/native_first_exit_asm.asm
+        APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_first_exit.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/vmx_asm.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_vm_entry.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/native_xstate_transfer.inc")
 set_property(SOURCE src/asm/vmx_entry.asm tests/native_teardown_asm.asm
         APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/vmx_asm.inc"
@@ -557,6 +564,9 @@ if(KNHV_BUILD_TESTS)
             tests/native_launch_attempt_test.cpp
             tests/native_launch_attempt_asm_test.cpp
             tests/native_launch_attempt_asm.asm
+            tests/native_first_exit_test.cpp
+            tests/native_first_exit_asm_test.cpp
+            tests/native_first_exit_asm.asm
             tests/native_cpu_freeze_test.cpp
             tests/native_return_proof_test.cpp
             tests/native_return_validation_test.cpp
@@ -721,7 +731,8 @@ if(KNHV_BUILD_TESTS)
             tests/native_launch_runtime_test.cpp
             src/vmx/native_launch_freeze.cpp
             src/vmx/native_launch_receipt.cpp
-            src/vmx/native_launch_attempt.cpp)
+            src/vmx/native_launch_attempt.cpp
+            src/vmx/native_first_exit.cpp)
     knhv_set_artifact_layout(KNHV_LaunchRuntimeTests program)
     if(_knhv_toolchain_includes)
         target_include_directories(KNHV_LaunchRuntimeTests SYSTEM BEFORE PRIVATE
@@ -751,7 +762,11 @@ if(KNHV_BUILD_TESTS)
             nmi-high-before-publication thunk-high-reject source-reject
             source-guard-outside source-release-fail source-guard-epoch source-guard-budget
             attempt-missing attempt-epoch attempt-frame attempt-selector attempt-format
-            attempt-prepare-mode attempt-prepare-stale attempt-prepare-corrupt)
+            attempt-prepare-mode attempt-prepare-stale attempt-prepare-corrupt
+            first-arm-root first-missing first-phase first-write-rip first-write-rsp
+            first-epoch first-sequence first-live-rip first-live-rsp first-root-field
+            first-root-read first-nmi-publish first-canonical-stale first-cet-update first-high-normal
+            first-late-33 first-late-34 first-late-epoch first-late-41 first-late-owner first-late-nmi)
         add_test(NAME "KNHV_LaunchRuntime_${_knhv_launch_case}"
                  COMMAND KNHV_LaunchRuntimeTests "${_knhv_launch_case}")
         set_tests_properties("KNHV_LaunchRuntime_${_knhv_launch_case}" PROPERTIES TIMEOUT 60)

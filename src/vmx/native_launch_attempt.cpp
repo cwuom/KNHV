@@ -5,16 +5,17 @@ namespace {
 LONG ReadAttemptState(const volatile LONG& value) {
     return InterlockedCompareExchange(const_cast<volatile LONG*>(&value), 0, 0);
 }
-bool LocalAttemptOwner(const VcpuContext& vcpu) {
+bool LocalAttemptOwner(const VcpuContext& vcpu, bool first_exit = false) {
     const u32 cpu = CurrentProcessorIndex();
     const auto& binding = vcpu.NativeLaunch.binding;
     return g_VcpuData != nullptr && cpu < g_ProcessorCount && &g_VcpuData[cpu] == &vcpu &&
-        KeGetCurrentIrql() == IPI_LEVEL && ReadAttemptState(g_HvLifecycle) == kHvLifecycleStarting &&
+        (KeGetCurrentIrql() == IPI_LEVEL || (first_exit && KeGetCurrentIrql() == HIGH_LEVEL)) &&
+        ReadAttemptState(g_HvLifecycle) == kHvLifecycleStarting &&
         knhv::IsNativeLaunchOwner(vcpu.NativeLaunch, binding) && binding.owner == reinterpret_cast<u64>(&vcpu) &&
         binding.cpu == cpu && binding.vmcs == vcpu.VmcsPhys &&
         ReadAttemptState(vcpu.VmcsCurrent) == VmcsCurrentStateActive &&
         vcpu.NativeLaunchCurrent.ready && vcpu.NativeLaunchPlan.ready &&
-        MatchesFrozenNativeLaunch(cpu, binding.epoch);
+        (first_exit ? MatchesFrozenNativeFirstExit(cpu, binding.epoch) : MatchesFrozenNativeLaunch(cpu, binding.epoch));
 }
 bool BuildAttemptSeed(const VcpuContext& vcpu, u64 frame, u64 sequence,
                       knhv::NativeLaunchAttemptSeed& seed) {
@@ -73,6 +74,18 @@ knhv::NativeLaunchAttemptCapture* PrepareFrozenNativeLaunchAttempt(VcpuContext& 
 bool ValidateFrozenNativeLaunchAttempt(const VcpuContext& vcpu) {
 #if KNHV_NATIVE_HOST_MEMORY
     if (!LocalAttemptOwner(vcpu) || ReadAttemptState(vcpu.State) != VcpuLaunched) return false;
+    knhv::NativeLaunchAttemptSeed seed{};
+    const auto& source = vcpu.NativeLaunch.source;
+    return BuildAttemptSeed(vcpu, source.frame, source.root_sequence, seed) &&
+        knhv::IsNativeLaunchAttemptCaptured(vcpu.NativeLaunchAttempt, seed);
+#else
+    UNREFERENCED_PARAMETER(vcpu);
+    return true;
+#endif
+}
+bool ValidateFrozenNativeLaunchAttemptAtFirstExit(const VcpuContext& vcpu) {
+#if KNHV_NATIVE_HOST_MEMORY
+    if (!LocalAttemptOwner(vcpu, true) || ReadAttemptState(vcpu.State) != VcpuLaunched) return false;
     knhv::NativeLaunchAttemptSeed seed{};
     const auto& source = vcpu.NativeLaunch.source;
     return BuildAttemptSeed(vcpu, source.frame, source.root_sequence, seed) &&

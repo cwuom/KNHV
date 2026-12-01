@@ -131,6 +131,8 @@ void RunNativeLaunchCommitContract(TestState& state);
 void RunNativeLaunchRetargetContract(TestState& state);
 void RunNativeLaunchAttemptContract(TestState& state);
 void RunNativeLaunchAttemptAsmContract(TestState& state);
+void RunNativeFirstExitContract(TestState& state);
+void RunNativeFirstExitAsmContract(TestState& state);
 void RunNativeSourcePagingContract(TestState& state);
 void RunNativeCpuFreezeContract(TestState& state);
 void RunNativeReturnProofContract(TestState& state);

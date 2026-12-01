@@ -12,6 +12,7 @@ using Phase = knhv::NativeLaunchPhase;
 struct ExpectedPark {};
 constexpr u64 kEntry = 0xFFFF800000010008ULL;
 constexpr u64 kFrame = kEntry - knhv::kNativeLaunchFrameBytes;
+constexpr u64 kRootCr4 = CR4_VMXE | (1ULL << 5);
 std::string scenario;
 std::array<VcpuContext, 2> cpus;
 std::array<TargetLaunchDpcWork, 2> work;
@@ -23,6 +24,7 @@ thread_local int irql = DISPATCH_LEVEL;
 int checks = 0, failures = 0, api_calls = 0, api_returns = 0, aborts = 0;
 int inner_calls = 0, retargets = 0, observations = 0, nmis = 0;
 int source_validations = 0, source_releases = 0;
+int vmcs_reads = 0;
 bool source_retained = true;
 bool cet_hook = false, callback_returned_before_join = false;
 void Check(const char* name, bool good) {
@@ -78,6 +80,11 @@ void SetExit() {
         {GUEST_RIP, context.GuestRip}, {GUEST_RSP, context.GuestRsp}, {GUEST_RFLAGS, context.Rflags},
         {GUEST_INTERRUPTIBILITY_INFO, 0}, {GUEST_ACTIVITY_STATE, 0},
         {GUEST_PENDING_DBG_EXCEPTIONS, 0}, {CONTROL_VM_ENTRY_INTR_INFO_FIELD, 0}};
+    for (u32 index = 0; index < vcpu.NativeLaunchCurrent.root_count; ++index) {
+        const auto& field = vcpu.NativeLaunchCurrent.root[index];
+        vmcs[field.field] = field.field == HOST_RIP ? reinterpret_cast<u64>(HvVmExitEntryPoint) :
+            field.field == HOST_RSP ? vcpu.HostStackTop : field.value;
+    }
 }
 void Initialize() {
     g_ProcessorCount = scenario == "two-cpu" || scenario == "released-peer" || scenario == "prebarrier-reject" ? 2U : 1U;
@@ -85,6 +92,9 @@ void Initialize() {
         auto& vcpu = cpus[cpu];
         vcpu.VmcsVirt = vmcs_regions[cpu].data(); vcpu.VmcsPhys = 0x2000 + 0x1000 * cpu;
         vcpu.HostStackTop = reinterpret_cast<u64>(&context) + VMEXIT_FRAME_SIZE;
+        vcpu.HostStack = reinterpret_cast<void*>(reinterpret_cast<u64>(&context) - 0x4000);
+        vcpu.VmxHostIdtBase = reinterpret_cast<u64>(&vcpu.first_exit) - knhv::kNativeFirstExitOffset;
+        Check("first-exit source initializes before hardware entry", InitializeNativeFirstExitState(vcpu, cpu));
         vcpu.State = cpu == 0 ? VcpuVmxOn : VcpuUninitialized;
         vcpu.LaunchStage = cpu == 0 ? LaunchStageReady : LaunchStageNone;
         vcpu.LaunchCheckStage = LaunchCheckReady;
@@ -116,7 +126,9 @@ bool g_XsavesEnabled = false;
 u32 g_XsaveStateSize = 512;
 u64 g_XsaveXcr0Mask = 0, g_XsavesMask = 0;
 
-u64 FixtureReadCr4() { return CR4_VMXE; }
+u64 FixtureReadCr4() { return kRootCr4; }
+u64 FixtureReadCr3() { return 0x9000; }
+u64 GetIdtBase() { return cpus[local_cpu].VmxHostIdtBase; }
 u64 FixtureTicks() { return 100; }
 void* FixtureReturnAddress() { return reinterpret_cast<void*>(kEntry); }
 void FixtureDisable() { throw ExpectedPark{}; }
@@ -183,8 +195,10 @@ u64 HvVmPtrSt(u64* current) {
     *current = cpus[0].VmcsPhys; return 0;
 }
 bool VmReadChecked(u64 field, u64* value) {
+    ++vmcs_reads;
     Check("VMCS reads only run on the target", local_cpu == 0);
     const auto it = vmcs.find(field);
+    if (scenario == "first-root-read" && field == knhv::kVmcsFieldPrimaryControls) return false;
     if (it == vmcs.end()) return false;
     *value = it->second; return true;
 }
@@ -195,9 +209,18 @@ bool RetargetFrozenNativeLaunchState(VcpuContext& vcpu, u64 epoch, void*, void*)
     vcpu.NativeLaunchPlan.flags = 2 | (1ULL << 9) | (1ULL << 10) | (1ULL << 18);
     vcpu.NativeLaunchPlan.ready = scenario != "retarget-fail";
     vcpu.NativeLaunchCurrent.ready = scenario != "retarget-fail";
-    vcpu.NativeLaunchCurrent.Set(knhv::NativeLaunchValue::Cr4, CR4_VMXE);
+    vcpu.NativeLaunchCurrent.Set(knhv::NativeLaunchValue::Cr4, kRootCr4);
     vcpu.NativeLaunchCurrent.segments[1].selector = 0x10;
     vcpu.NativeLaunchCurrent.segments[2].selector = 0;
+    vcpu.NativeLaunchCurrent.root_count = 6;
+    auto* roots = vcpu.NativeLaunchCurrent.root;
+    roots[0] = {knhv::kVmcsFieldHostRip, NativeInitialHostRip()};
+    roots[1] = {knhv::kVmcsFieldHostRsp, NativeInitialHostRsp(vcpu)};
+    roots[2] = {knhv::kVmcsFieldHostCr3, 0x9000};
+    roots[3] = {knhv::kVmcsFieldHostCr4, kRootCr4};
+    roots[4] = {knhv::kVmcsFieldPrimaryControls, 0x80000000};
+    roots[5] = {knhv::kVmcsFieldEntryControls, 0x200};
+    if (scenario == "first-arm-root") roots[0].value = 0;
     if (scenario == "attempt-prepare-stale" || scenario == "attempt-prepare-corrupt") {
         vcpu.NativeLaunchAttempt.capture.phase = static_cast<u64>(knhv::NativeLaunchAttemptPhase::Captured);
         vcpu.NativeLaunchAttempt.binding = vcpu.NativeLaunch.binding;
@@ -253,6 +276,63 @@ extern "C" ULONG_PTR EnablePreparedHvCallback(ULONG_PTR epoch) {
     if (scenario == "attempt-format") capture.mode = 2;
     cpus[0].State = VcpuLaunched; cpus[0].LaunchStage = LaunchStageHandoff;
     SetExit();
+    auto& first = cpus[0].first_exit;
+    if (scenario.rfind("first-late-", 0) == 0) {
+        first.state = 6 | (scenario == "first-late-nmi" ? 1ULL << 32 : 0);
+        first.raw = scenario == "first-late-34" ? 0x80000022 : scenario == "first-late-41" ? 0x80000029 : 0x80000021;
+        first.valid = 3; first.qualification = 9; first.host_ready = 1;
+        if (scenario == "first-late-epoch") ++first.epoch;
+        cpus[0].LastExitReasonRaw = 0;
+        vmcs_reads = 0;
+        HandleNativeLaunchFirstFailure(reinterpret_cast<u64>(&cpus[0]) + (scenario == "first-late-owner" ? 8 : 0),
+            &context, &first);
+        const bool accepted = scenario == "first-late-33" || scenario == "first-late-34" || scenario == "first-late-nmi";
+        Check("late diagnostics require the exact authorized attempt", cpus[0].LastExitReasonRaw == (accepted ? first.raw : 0));
+        Check("late dispatch never reads candidate guest VMCS state", vmcs_reads == 0);
+        Check("late source remains owned for recovery", source_retained && cpus[0].NativeLaunch.phase == Phase::Armed &&
+            !cpus[0].NativeFirstExitCanonical.ready && !CanReleaseNativeFirstExitState(cpus[0]));
+        cpus[0].State = VcpuFailed; cpus[0].VmcsCurrent = VmcsCurrentStateNone;
+        Check("software release alone cannot retire a late source", !CanReleaseNativeFirstExitState(cpus[0]));
+        cpus[0].State = VcpuLaunched; cpus[0].VmcsCurrent = VmcsCurrentStateActive;
+        throw ExpectedPark{};
+    }
+    if (scenario != "first-missing") {
+        first.state = 3; first.raw = VM_EXIT_REASON_CPUID; first.valid = 1;
+        first.canonical_fields = 3; first.normal_receipt = first.initial_revision;
+    }
+    if (scenario == "first-phase") first.state = 1;
+    if (scenario == "first-write-rip") first.canonical_fields = 2;
+    if (scenario == "first-write-rsp") first.canonical_fields = 1;
+    if (scenario == "first-epoch") ++first.epoch;
+    if (scenario == "first-sequence") ++first.sequence;
+    if (scenario == "first-live-rip") ++vmcs[HOST_RIP];
+    if (scenario == "first-live-rsp") vmcs[HOST_RSP] -= 8;
+    if (scenario == "first-root-field") ++vmcs[knhv::kVmcsFieldPrimaryControls];
+    if (scenario == "first-nmi-publish") first.state |= 1ULL << 32;
+    if (scenario == "first-high-normal") {
+        const u64 held = cpus[0].NativeLaunch.binding.epoch;
+        irql = 13;
+        Check("first-exit query rejects an unrelated IRQL", !MatchesFrozenNativeFirstExit(0, held));
+        irql = 16;
+        Check("first-exit query rejects an invalid IRQL", !MatchesFrozenNativeFirstExit(0, held));
+        irql = HIGH_LEVEL;
+        Check("strict IPI authorization still rejects HIGH_LEVEL", !MatchesFrozenNativeLaunch(0, held) &&
+            !ValidateFrozenNativeLaunchAttempt(cpus[0]));
+        Check("first-exit query accepts the actual nested NMI owner", MatchesFrozenNativeFirstExit(0, held));
+        Check("first-exit query rejects another CPU or epoch", !MatchesFrozenNativeFirstExit(1, held) &&
+            !MatchesFrozenNativeFirstExit(0, held + 1));
+        ++work[0].Generation;
+        Check("first-exit query rejects stale work even at HIGH_LEVEL", !MatchesFrozenNativeFirstExit(0, held));
+        --work[0].Generation;
+    }
+    if (!PublishNativeFirstExitRoot(cpus[0], context)) throw ExpectedPark{};
+    irql = IPI_LEVEL;
+    Check("canonical publication retains the initial root source",
+        cpus[0].NativeLaunchCurrent.root[0].value == NativeInitialHostRip() &&
+        cpus[0].NativeLaunchCurrent.root[1].value == NativeInitialHostRsp(cpus[0]));
+    if (scenario == "first-nmi-publish") Check("publication preserves sticky NMI ownership", (first.state >> 32) == 1);
+    if (scenario == "first-canonical-stale") ++cpus[0].NativeFirstExitCanonical.binding.epoch;
+    if (scenario == "first-cet-update") vmcs[knhv::kVmcsFieldEntryControls] |= 1ULL << 20;
     if (scenario == "nmi-before-receipt") ObserveNmi();
     if (scenario == "nmi-high-before-receipt") {
         ObserveHighExit(0);
@@ -279,13 +359,17 @@ extern "C" ULONG_PTR EnablePreparedHvCallback(ULONG_PTR epoch) {
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
     scenario = argv[1];
-    const std::array<const char*, 31> scenarios{"happy", "nmi-before-receipt", "nmi-before-publication",
+    const std::array<const char*, 52> scenarios{"happy", "nmi-before-receipt", "nmi-before-publication",
         "nmi-before-mark", "nmi-after-mark", "bad-source", "fatal-tail", "missing-mark", "retarget-fail",
         "frame-reject", "early-abort", "stack-budget", "prebarrier-reject", "two-cpu", "released-peer",
         "nmi-high-before-receipt", "nmi-high-before-publication", "thunk-high-reject",
         "source-reject", "source-guard-outside", "source-release-fail", "source-guard-epoch", "source-guard-budget",
         "attempt-missing", "attempt-epoch", "attempt-frame", "attempt-selector", "attempt-format",
-        "attempt-prepare-mode", "attempt-prepare-stale", "attempt-prepare-corrupt"};
+        "attempt-prepare-mode", "attempt-prepare-stale", "attempt-prepare-corrupt",
+        "first-arm-root", "first-missing", "first-phase", "first-write-rip", "first-write-rsp",
+        "first-epoch", "first-sequence", "first-live-rip", "first-live-rsp", "first-root-field",
+        "first-root-read", "first-nmi-publish", "first-canonical-stale", "first-cet-update", "first-high-normal",
+        "first-late-33", "first-late-34", "first-late-epoch", "first-late-41", "first-late-owner", "first-late-nmi"};
     bool recognized = false;
     for (const auto* name : scenarios) recognized = recognized || scenario == name;
     if (!recognized) return 2;
@@ -295,13 +379,22 @@ int main(int argc, char** argv) {
     const bool expect_park = scenario == "bad-source" || scenario == "fatal-tail" ||
         scenario == "missing-mark" || scenario == "thunk-high-reject" || scenario == "source-release-fail" ||
         (scenario.rfind("attempt-", 0) == 0 && scenario.rfind("attempt-prepare-", 0) != 0);
+    const bool first_park = scenario.rfind("first-", 0) == 0 && scenario != "first-arm-root" &&
+        scenario != "first-nmi-publish" && scenario != "first-cet-update" && scenario != "first-high-normal";
+    const bool expected_park = expect_park || first_park;
     const bool native_failure = scenario == "retarget-fail" || scenario == "frame-reject" ||
         scenario == "early-abort" || scenario == "stack-budget" || scenario == "prebarrier-reject" ||
         scenario == "source-reject" || scenario == "source-guard-outside" ||
         scenario == "source-guard-epoch" || scenario == "source-guard-budget" ||
-        scenario.rfind("attempt-prepare-", 0) == 0;
-    Check("park outcome agrees with the requested fault", parked == expect_park);
-    if (expect_park) {
+        scenario.rfind("attempt-prepare-", 0) == 0 || scenario == "first-arm-root";
+    Check("park outcome agrees with the requested fault", parked == expected_park);
+    if (!parked) {
+        const int saved_irql = irql;
+        irql = HIGH_LEVEL;
+        Check("a joined broadcast cannot authorize a first exit", !MatchesFrozenNativeFirstExit(0, cpus[0].NativeLaunch.binding.epoch));
+        irql = saved_irql;
+    }
+    if (expected_park) {
         Check("unresolved source mappings stay retained", source_retained);
         if (scenario == "source-release-fail") {
             Check("a release failure retains resources after the real join", api_returns == 1 &&
@@ -319,6 +412,7 @@ int main(int argc, char** argv) {
             if (scenario.rfind("source-", 0) == 0)
                 Check("source rejection prevents the inner frame and VMCS retarget", source_validations == 1 && inner_calls == 0 && retargets == 0);
             Check("native cleanup executes exactly once", aborts == 1 && IsNativeProcessorReleased(cpus[0]));
+            Check("completed early cleanup can retire the first-exit control", CanReleaseNativeFirstExitState(cpus[0]));
             Check("native failure stays distinct from guest success", cpus[0].NativeLaunch.result == knhv::NativeLaunchResult::NativeFailure);
             Check("only an actual broadcast return produces Joined",
                 scenario == "prebarrier-reject" ? cpus[0].NativeLaunch.phase == Phase::Cancelled && api_calls == 0 :
@@ -329,6 +423,8 @@ int main(int argc, char** argv) {
                 callback_returned_before_join && cpus[0].NativeLaunch.phase == Phase::Joined &&
                 cpus[0].NativeLaunch.result == knhv::NativeLaunchResult::Guest);
             Check("the successful CPU is guest active", cpus[0].LaunchStage == LaunchStageGuestActive);
+            Check("canonical admission survives API join and other CPU epochs", HasNativeFirstExitCanonicalRoot(cpus[0]));
+            Check("published canonical state has no outstanding first-exit operation", CanReleaseNativeFirstExitState(cpus[0]));
             if (scenario.rfind("nmi-", 0) == 0) Check("the NMI injection really ran",
                 nmis == (scenario == "nmi-high-before-receipt" ? 2 : 1));
         }

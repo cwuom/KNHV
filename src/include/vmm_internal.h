@@ -60,6 +60,8 @@ extern const u8 HvNativeCallMappingBegin[], HvNativeCallMappingEnd[];
 extern const u8 HvNativeCallInstruction[], HvNativeCallContinuation[];
 extern const u8 HvNativeReturnPreflightInstruction[], HvNativeReturnPreflightContinuation[], HvNativeCallFarReturn[];
 void HvVmExitEntryPoint();
+void HvNativeLaunchExitEntry();
+void HandleNativeLaunchFirstFailure(u64 owner, void* frame, void* control);
 
 void HvHostException0();
 void HvHostNmi2();
@@ -644,6 +646,19 @@ inline knhv::NativeSspBridgeControl* NativeSspBridgeState(const VcpuContext& vcp
     return vcpu.VmxHostIdt == nullptr ? nullptr : reinterpret_cast<knhv::NativeSspBridgeControl*>(
         static_cast<u8*>(vcpu.VmxHostIdt) + knhv::kNativeSspBridgeOffset);
 }
+static_assert(knhv::kNativeSspBridgeOffset + sizeof(knhv::NativeSspBridgeControl) <= knhv::kNativeFirstExitOffset);
+static_assert(knhv::kNativeFirstExitOffset + sizeof(knhv::NativeFirstExitControl) <= knhv::kNativeHostIdtBytes);
+inline knhv::NativeFirstExitControl* NativeFirstExitState(const VcpuContext& vcpu) {
+    return vcpu.VmxHostIdt == nullptr ? nullptr : reinterpret_cast<knhv::NativeFirstExitControl*>(
+        static_cast<u8*>(vcpu.VmxHostIdt) + knhv::kNativeFirstExitOffset);
+}
+bool InitializeNativeFirstExitState(VcpuContext& vcpu, u32 cpu);
+bool ArmNativeFirstExit(VcpuContext& vcpu, const knhv::NativeLaunchFrameSource& source);
+bool PublishNativeFirstExitRoot(VcpuContext& vcpu, const GuestContext& context);
+bool HasNativeFirstExitCanonicalRoot(const VcpuContext& vcpu);
+bool CanReleaseNativeFirstExitState(const VcpuContext& vcpu);
+u64 NativeInitialHostRip();
+u64 NativeInitialHostRsp(const VcpuContext& vcpu);
 inline knhv::NativeNmiGuardBinding MakeNativeNmiGuardBase(const VcpuContext& vcpu, u32 cpu) {
     return {reinterpret_cast<u64>(&vcpu), vcpu.VmxHostIdtBase,
         vcpu.HostStackTop >= VMEXIT_FRAME_SIZE ? vcpu.HostStackTop - VMEXIT_FRAME_SIZE : 0, vcpu.VmcsPhys, cpu};
@@ -652,7 +667,7 @@ inline bool CanReleaseNativeRootNmi(const VcpuContext& vcpu) {
     if (InterlockedCompareExchange64(&g_HvRootNmiCaptureFailures, 0, 0) != 0) return false;
     const auto* control = NativeRootNmiControl(vcpu);
     if (control == nullptr) return true;
-    return CanReleaseNativeSspBridge(vcpu) &&
+    return CanReleaseNativeFirstExitState(vcpu) && CanReleaseNativeSspBridge(vcpu) &&
         knhv::CanReleaseNativeRootNmiControl(*control, reinterpret_cast<u64>(&vcpu), vcpu.VmxHostIdtBase, control->cpu) &&
         knhv::CanReleaseNativeNmiDelivery(*NativeNmiDeliveryState(vcpu), MakeNativeNmiBinding(vcpu, control->cpu, 0)) &&
         knhv::CanReleaseNativeNmiKick(*NativeNmiKickState(vcpu), MakeNativeNmiKickBase(vcpu, control->cpu)) &&
@@ -833,6 +848,8 @@ bool ReadFrozenNativeLaunch(u32 cpu, u64& epoch);
 bool MatchesFrozenNativeLaunch(u32 cpu, u64 epoch);
 knhv::NativeLaunchAttemptCapture* PrepareFrozenNativeLaunchAttempt(VcpuContext& vcpu, u64 frame, u64 sequence);
 bool ValidateFrozenNativeLaunchAttempt(const VcpuContext& vcpu);
+bool ValidateFrozenNativeLaunchAttemptAtFirstExit(const VcpuContext& vcpu);
+bool MatchesFrozenNativeFirstExit(u32 cpu, u64 epoch);
 bool PrepareNativeLaunchSource(VcpuContext& vcpu);
 bool ValidateFrozenNativeLaunchSource(VcpuContext& vcpu, knhv::NativeLaunchStackGuard& guard);
 bool ReleaseNativeLaunchSource(VcpuContext& vcpu);

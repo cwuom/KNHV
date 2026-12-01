@@ -122,6 +122,8 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeLaunchRetargetContract(state);
     RunNativeLaunchAttemptContract(state);
     RunNativeLaunchAttemptAsmContract(state);
+    RunNativeFirstExitContract(state);
+    RunNativeFirstExitAsmContract(state);
     RunNativeSourcePagingContract(state);
     RunNativeCpuFreezeContract(state);
     RunNativeReturnProofContract(state);

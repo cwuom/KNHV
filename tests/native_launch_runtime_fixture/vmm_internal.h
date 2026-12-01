@@ -10,6 +10,7 @@
 #include "knhv_native_vm_entry.h"
 #include "knhv_native_launch_attempt.h"
 #include "knhv_native_launch_retarget.h"
+#include "knhv_native_first_exit.h"
 
 using knhv::u8;
 using knhv::u32;
@@ -19,7 +20,7 @@ using knhv::u64;
 #endif
 constexpr int IPI_LEVEL = 14;
 static_assert(HIGH_LEVEL == 15);
-constexpr u64 CR4_VMXE = 1ULL << 13, VMEXIT_FRAME_SIZE = 0x400;
+constexpr u64 CR4_VMXE = 1ULL << 13, VMEXIT_FRAME_SIZE = 0x1180;
 constexpr u64 VMX_LAUNCH_MARKER_FAILURE_MAGIC = 0xBAD1;
 constexpr u64 VMX_LAUNCH_NOT_VMX_MAGIC = 0xBAD2;
 constexpr LONG kHvLifecycleStarting = 1, kHvLifecycleQuarantined = 4;
@@ -35,6 +36,8 @@ constexpr u32 CONTROL_VM_ENTRY_INTR_INFO_FIELD = 0x4016, VM_EXIT_REASON = 0x4402
 constexpr u32 VM_EXIT_INSTRUCTION_LEN = 0x440C, GUEST_INTERRUPTIBILITY_INFO = 0x4824;
 constexpr u32 GUEST_ACTIVITY_STATE = 0x4826, GUEST_RSP = 0x681C, GUEST_RIP = 0x681E;
 constexpr u32 GUEST_RFLAGS = 0x6820, GUEST_PENDING_DBG_EXCEPTIONS = 0x6822;
+constexpr u32 HOST_RIP = 0x6C16, HOST_RSP = 0x6C14;
+constexpr u32 HvTraceEventVmEntryFailure = 2;
 
 struct alignas(16) GuestContext {
     u64 GuestRip = 0, GuestRsp = 0, Rbp = 0, Rflags = 0, Rax = 0, Rcx = 0;
@@ -49,6 +52,8 @@ struct TargetLaunchDpcWork {
 struct VcpuContext {
     void* VmcsVirt = nullptr;
     u64 VmcsPhys = 0, HostStackTop = 0;
+    void* HostStack = nullptr;
+    u64 VmxHostIdtBase = 0;
     volatile LONG FatalSnapshotCommitState = 0, VmcsWriteFailed = 0, VmcsReadFailed = 0;
     volatile LONG VmcsValueMismatch = 0, TeardownRequest = 0, TeardownQuiesced = 0;
     volatile LONG LastExitAction = 0, State = 0, LaunchStage = 0, LaunchCheckStage = 0;
@@ -64,6 +69,10 @@ struct VcpuContext {
     knhv::NativeLaunchSnapshot NativeLaunchCurrent;
     knhv::NativeLaunchRecord NativeLaunch;
     knhv::NativeLaunchAttempt NativeLaunchAttempt;
+    knhv::NativeFirstExitControl first_exit;
+    knhv::NativeFirstExitCanonicalRoot NativeFirstExitCanonical;
+    u64 LastExitQualification = 0;
+    long LastExitReason = 0;
     knhv::NativeVmEntryControl entry;
 };
 struct HostFaultRecord { volatile LONG CommitState = 0; };
@@ -83,12 +92,17 @@ inline void (*const GuestStartThunk)() = reinterpret_cast<void (*)()>(0xFFFF8000
 inline const u8* const HvNativeLaunchFirstCpuidInstruction = reinterpret_cast<const u8*>(0xFFFF800000300020ULL);
 inline const u8* const HvNativeLaunchFirstCpuidContinuation = reinterpret_cast<const u8*>(0xFFFF800000300022ULL);
 inline const u8* const HvNativeLaunchFarReturn = reinterpret_cast<const u8*>(0xFFFF800000300100ULL);
+inline void (*const HvVmExitEntryPoint)() = reinterpret_cast<void (*)()>(0xFFFF800000400000ULL);
+inline void (*const HvNativeLaunchExitEntry)() = reinterpret_cast<void (*)()>(0xFFFF800000400100ULL);
 
 u64 FixtureReadCr4();
+u64 FixtureReadCr3();
+u64 GetIdtBase();
 u64 FixtureTicks();
 void* FixtureReturnAddress();
 void FixtureDisable();
 #define __readcr4 FixtureReadCr4
+#define __readcr3 FixtureReadCr3
 #define __rdtsc FixtureTicks
 #define _AddressOfReturnAddress FixtureReturnAddress
 #define _disable FixtureDisable
@@ -109,6 +123,17 @@ bool CanReleaseNativeL2Probe(const VcpuContext& vcpu);
 u64 HvVmPtrSt(u64* current);
 inline bool VmxOk(u64 flags) { return (flags & 0x41) == 0; }
 inline const knhv::NativeVmEntryControl* NativeEntryControl(const VcpuContext& vcpu) { return &vcpu.entry; }
+inline knhv::NativeFirstExitControl* NativeFirstExitState(const VcpuContext& vcpu) {
+    return const_cast<knhv::NativeFirstExitControl*>(&vcpu.first_exit);
+}
+bool InitializeNativeFirstExitState(VcpuContext&, u32);
+bool ArmNativeFirstExit(VcpuContext&, const knhv::NativeLaunchFrameSource&);
+bool PublishNativeFirstExitRoot(VcpuContext&, const GuestContext&);
+bool HasNativeFirstExitCanonicalRoot(const VcpuContext&);
+bool CanReleaseNativeFirstExitState(const VcpuContext&);
+u64 NativeInitialHostRip();
+u64 NativeInitialHostRsp(const VcpuContext&);
+extern "C" void HandleNativeLaunchFirstFailure(u64, void*, void*);
 bool VmReadChecked(u64 field, u64* value);
 void WriteHvTrace(VcpuContext*, u32, u32, u64, u64);
 bool RetargetFrozenNativeLaunchState(VcpuContext&, u64, void*, void*);
@@ -126,6 +151,8 @@ bool ReadFrozenNativeLaunch(u32 cpu, u64& epoch);
 bool MatchesFrozenNativeLaunch(u32 cpu, u64 epoch);
 knhv::NativeLaunchAttemptCapture* PrepareFrozenNativeLaunchAttempt(VcpuContext&, u64 frame, u64 sequence);
 bool ValidateFrozenNativeLaunchAttempt(const VcpuContext&);
+bool ValidateFrozenNativeLaunchAttemptAtFirstExit(const VcpuContext&);
+bool MatchesFrozenNativeFirstExit(u32 cpu, u64 epoch);
 bool ObserveFrozenNativeLaunchExit(VcpuContext&, GuestContext&, u32 length);
 void CompleteFrozenNativeLaunchExit(VcpuContext&, GuestContext&);
 void FailFrozenNativeLaunch(VcpuContext&);

@@ -11,9 +11,13 @@ include native_call.inc
 include native_handoff.inc
 include native_nmi_guard.inc
 include native_ssp_bridge.inc
+include native_first_exit.inc
 
 extern g_HvVmxOffFailureFlagsAsm:qword
 extern HvNativeCallFarReturn:byte
+IF KNHV_NATIVE_HOST_MEMORY
+extern HandleNativeLaunchFirstFailure:proc
+ENDIF
 
 .code
 
@@ -34,6 +38,10 @@ PUBLIC HvHostException18
 PUBLIC HvHostException19
 PUBLIC HvHostException21
 PUBLIC HvVmExitEntryPoint
+PUBLIC HvVmExitFrameAllocated
+IF KNHV_NATIVE_HOST_MEMORY
+PUBLIC HvNativeLaunchExitEntry
+ENDIF
 PUBLIC HvRestoreStateAndReturn
 PUBLIC HvNativeRestoreMappingBegin
 PUBLIC HvNativeRestoreMappingEnd
@@ -72,6 +80,10 @@ HvHostNmi2 proc
 rootNmiCaptured:
     sub rax, 40h
     lea r13, [rsp + 88h]
+IF KNHV_NATIVE_HOST_MEMORY
+    NATIVE_OBSERVE_FIRST_EXIT_NMI rootNmiFirstOrdinary, rootNmiReturn, rootNmiCaptureFailed, HvNativeLaunchExitEntry, nativeFirstExitForwardEnd, HvVmExitEntryPoint
+rootNmiFirstOrdinary:
+ENDIF
     NATIVE_OBSERVE_SSP_BRIDGE_NMI rootNmiSspIdle, rootNmiReturn, rootNmiCaptureFailed, rootSspCommitBegin, rootSspEarlyFailBegin, rootSspEarlyFailEnd, rootSspHostBegin, rootSspHostEnd, teardownSspCancelPre, teardownSspCancelEarly
 rootNmiSspIdle:
     NATIVE_OBSERVE_GUARD_NMI rootNmiGuardIdle, rootNmiReturn, rootNmiCaptureFailed
@@ -243,6 +255,37 @@ hvHostFaultPark:
     hlt
     jmp hvHostFaultPark
 
+IF KNHV_NATIVE_HOST_MEMORY
+; hardware supplies F directly so an early NMI cannot overwrite host tail slots
+HvNativeLaunchExitEntry proc
+    db 0F3h, 00Fh, 01Eh, 0FAh
+    cli
+    NATIVE_FIRST_EXIT_SAVE_GPRS
+    NATIVE_CLASSIFY_FIRST_EXIT nativeFirstExitNormal, nativeFirstExitLate, nativeFirstExitPark, HvNativeLaunchExitEntry, HvVmExitEntryPoint
+nativeFirstExitNormal:
+    cmp dword ptr [g_HvLaunchVmExitAsmReached], 0
+    jne nativeFirstExitRecorded
+    lock bts dword ptr [g_HvLaunchVmExitAsmReached], 0
+nativeFirstExitRecorded:
+    NATIVE_RESTORE_GPRS
+    jmp HvVmExitFrameAllocated
+nativeFirstExitForwardEnd::
+nativeFirstExitLate:
+    NATIVE_FIRST_EXIT_HOST_READY nativeFirstExitPark, g_XstateMode, g_XsavesEnabled
+    mov rcx, [r12 + 10h]
+    mov rdx, rsp
+    mov r8, r12
+    sub rsp, 20h
+    call HandleNativeLaunchFirstFailure
+    add rsp, 20h
+nativeFirstExitPark:
+    cli
+nativeFirstExitParkLoop:
+    hlt
+    jmp nativeFirstExitParkLoop
+HvNativeLaunchExitEntry endp
+ENDIF
+
 ; HvVmExitEntryPoint
 ; handles the transition from guest to host
 HvVmExitEntryPoint proc
@@ -260,6 +303,7 @@ vmExitAsmRecorded:
     ; encodings; the capability gate keeps the XSAVE area below 1000h.
     sub rsp, 1180h
 
+HvVmExitFrameAllocated::
     mov [rsp + 1000h], rax
     mov [rsp + 1008h], rcx
     mov [rsp + 1010h], rdx

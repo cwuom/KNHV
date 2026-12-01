@@ -221,7 +221,7 @@ knhv::NativeVmcs02Status StageOwnedVmcs02(VcpuContext& vcpu, GuestContext& conte
 }  // namespace
 
 bool CheckNativeNestedRootProfile(VcpuContext& vcpu) {
-    if (vcpu.NativeEntry == nullptr || !HasNativeVmxMsrData(vcpu)) return false;
+    if (vcpu.NativeEntry == nullptr || !HasNativeFirstExitCanonicalRoot(vcpu) || !HasNativeVmxMsrData(vcpu)) return false;
     auto& entry = *vcpu.NativeEntry;
     auto& diagnostic = entry.hardware_prepare;
     diagnostic.root_capture_stage = 1;

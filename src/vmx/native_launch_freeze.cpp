@@ -136,6 +136,7 @@ bool InvokePreparedLaunch(u32 cpu) {
 }
 ULONG_PTR FrozenLaunchOnProcessors(ULONG_PTR epoch);
 struct FreezeOps {
+    bool allow_nmi = false;
     u64 Read(Slot slot) const {
         return static_cast<u64>(InterlockedCompareExchange64(&g_FrozenNativeLaunch.slots[static_cast<u32>(slot)], 0, 0));
     }
@@ -153,7 +154,8 @@ struct FreezeOps {
         PROCESSOR_NUMBER processor{};
         KeGetCurrentProcessorNumberEx(&processor);
         const auto& target = g_FrozenNativeLaunch.target;
-        return KeGetCurrentIrql() == IPI_LEVEL && ReadLong(g_FrozenNativeLaunch.owner) == 1 &&
+        const auto irql = KeGetCurrentIrql();
+        return (irql == IPI_LEVEL || (allow_nmi && irql == HIGH_LEVEL)) && ReadLong(g_FrozenNativeLaunch.owner) == 1 &&
             Topology(target.cpu_count) && cpu < target.cpu_count && processor.Group == 0 && processor.Number == cpu &&
             KeGetProcessorIndexFromNumber(&processor) == cpu && WorkMatches(target.cpu, target.work_generation) &&
             knhv::IsNativeLaunchOwner(g_VcpuData[target.cpu].NativeLaunch, target);
@@ -255,6 +257,19 @@ bool MatchesFrozenNativeLaunch(u32 cpu, u64 epoch) {
     u64 observed = 0;
     return epoch != 0 && ReadFrozenNativeLaunch(cpu, observed) && observed == epoch;
 }
+bool MatchesFrozenNativeFirstExit(u32 cpu, u64 epoch) {
+#if KNHV_NATIVE_HOST_MEMORY
+    FreezeOps ops;
+    ops.allow_nmi = true;
+    const auto irql = KeGetCurrentIrql();
+    u64 observed = 0;
+    return epoch != 0 && ReadLong(g_FrozenNativeLaunch.owner) == 1 &&
+        knhv::ReadNativeCpuFreezeEpoch(ops, cpu, irql == IPI_LEVEL || irql == HIGH_LEVEL, observed) && observed == epoch;
+#else
+    UNREFERENCED_PARAMETER(cpu); UNREFERENCED_PARAMETER(epoch);
+    return false;
+#endif
+}
 extern "C" ULONG_PTR PrepareFrozenHvCallback(u64 epoch, void* guest_stack, void* guest_ip) {
 #if KNHV_NATIVE_HOST_MEMORY
     const u32 cpu = CurrentProcessorIndex();
@@ -278,6 +293,7 @@ extern "C" ULONG_PTR PrepareFrozenHvCallback(u64 epoch, void* guest_stack, void*
     auto* capture = PrepareFrozenNativeLaunchAttempt(vcpu, frame, control->sequence);
     if (capture == nullptr) return 0;
     MemoryBarrier();
+    if (!ArmNativeFirstExit(vcpu, source)) return 0;
     return knhv::ArmNativeLaunch(record, binding, source) ? reinterpret_cast<ULONG_PTR>(capture) : 0;
 #else
     UNREFERENCED_PARAMETER(epoch); UNREFERENCED_PARAMETER(guest_stack); UNREFERENCED_PARAMETER(guest_ip);

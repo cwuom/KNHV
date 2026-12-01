@@ -411,8 +411,8 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
     VmWriteChecked(HOST_IA32_SYSENTER_EIP, sysenterEip);
 
     // host RIP/RSP (exit handler)
-    VmWriteChecked(HOST_RSP, Vcpu->HostStackTop);
-    VmWriteChecked(HOST_RIP, reinterpret_cast<u64>(HvVmExitEntryPoint));
+    VmWriteChecked(HOST_RSP, NativeInitialHostRsp(*Vcpu));
+    VmWriteChecked(HOST_RIP, NativeInitialHostRip());
     if (InterlockedCompareExchange(&mutableVcpu->VmcsWriteFailed, 0, 0) != 0) {
         return false;
     }
@@ -1046,9 +1046,9 @@ bool SetupVmcs(const VcpuContext* Vcpu, void* GuestSp, void* GuestIp) {
                                          hostCr4, ~0ULL);
         valuesMatch &= VmcsValueMatches(
             mutableVcpu, HOST_RIP, vmcsHostRip,
-            reinterpret_cast<u64>(HvVmExitEntryPoint), ~0ULL);
+            NativeInitialHostRip(), ~0ULL);
         valuesMatch &= VmcsValueMatches(mutableVcpu, HOST_RSP, vmcsHostRsp,
-                                         Vcpu->HostStackTop, ~0ULL);
+                                         NativeInitialHostRsp(*Vcpu), ~0ULL);
         valuesMatch &= VmcsValueMatches(mutableVcpu, HOST_CS_SELECTOR,
                                          vmcsHostCs,
                                          static_cast<u64>(csSelector & 0xFFF8U),
