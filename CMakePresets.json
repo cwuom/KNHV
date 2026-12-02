@@ -58,6 +58,17 @@
             "inherits": "vscode-release",
             "description": "Configure the x64 WDK driver target and emit KNHV.sys",
             "binaryDir": "${sourceDir}/build/vscode/Release"
+        },
+        {
+            "name": "sys-hardware",
+            "displayName": "KNHV SYS Hardware (nested entry)",
+            "inherits": "vscode-release",
+            "description": "Configure KNHV.sys with owned host memory, which hardware nested entry requires",
+            "binaryDir": "${sourceDir}/build/vscode/Hardware",
+            "cacheVariables": {
+                "KNHV_NATIVE_HOST_MEMORY": "ON",
+                "KNHV_ARTIFACT_ROOT": "${sourceDir}/build/vscode/Hardware"
+            }
         }
     ],
     "buildPresets": [
@@ -137,6 +148,17 @@
                 "KNHV_CpuMatrix",
                 "KNHV_WHPBroker",
                 "KNHV_EvidenceTool"
+            ]
+        },
+        {
+            "name": "sys-hardware",
+            "displayName": "Build KNHV.sys (Hardware, nested entry)",
+            "configurePreset": "sys-hardware",
+            "configuration": "Release",
+            "targets": [
+                "KNHV",
+                "KNHV_ContractTests",
+                "KNHV_NativeVmxProbe"
             ]
         }
     ]

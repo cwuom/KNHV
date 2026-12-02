@@ -64,6 +64,13 @@ cmake -S . -B $build -DKNHV_NATIVE_HOST_MEMORY=ON
 .\tools\Build-Driver.ps1 -Configuration Release -BuildDirectory $build
 ```
 
+The `sys-hardware` preset configures the same build from a developer shell:
+
+```powershell
+cmake --preset sys-hardware
+cmake --build --preset sys-hardware
+```
+
 | CMake option | Purpose |
 | --- | --- |
 | `KNHV_NATIVE_HOST_MEMORY` | Owned host paging, physical windows, and nested entry |
