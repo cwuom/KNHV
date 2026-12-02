@@ -76,6 +76,17 @@ NativeNmiDeliveryResult PrepareNativeNmiWindow(Ops& ops, NativeNmiDelivery& stat
     const u64 target = result == NativeNmiDeliveryResult::Waiting ? primary | kNativeRootNmiWindow :
         primary & ~static_cast<u64>(kNativeRootNmiWindow);
     if (!authorized()) return Fail(state);
+    if (result == NativeNmiDeliveryResult::Waiting) {
+        u64 entry = 0, blocking = 0, moved = 0;
+        if (!ops.Read(kVmcsFieldVmentryIntrInfo, entry) || !ops.Read(kVmcsFieldGuestInterruptibilityInfo, blocking) ||
+            entry > 0xFFFFFFFFULL || blocking > 0xFFFFFFFFULL) return Fail(state);
+        // STI blocking does not hold the NMI window closed on every processor, so the armed window could exit forever
+        if ((entry & (1U << 31)) == 0 && (blocking & 3U) == 1U) {
+            const u64 shadow = (blocking & ~1ULL) | 2U;
+            if (!ops.Write(kVmcsFieldGuestInterruptibilityInfo, shadow) ||
+                !ops.Read(kVmcsFieldGuestInterruptibilityInfo, moved) || moved != shadow) return Fail(state);
+        }
+    }
     if ((target & kNativeRootNmiWindow) != 0) state.window_armed = 1;
     ticket = Freeze(state);
     u64 observed = 0;

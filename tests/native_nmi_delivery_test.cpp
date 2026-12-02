@@ -207,7 +207,31 @@ void CheckWindow(TestState& test) {
             f.Window() == NativeNmiDeliveryResult::Waiting && f.pending == 1 && f.claims == 0 &&
             f.fields[kVmcsFieldPrimaryControls] == (0x14000000U | window) &&
             f.fields[kVmcsFieldVmentryIntrInfo] == entry);
+        Check(test, "an armed NMI window never waits behind STI blocking that hardware may not honor",
+            f.fields[kVmcsFieldGuestInterruptibilityInfo] == (scenario < 2 ? 2U : scenario == 2 ? 8U : 0U) &&
+            f.state.window_armed == 1 && !f.Release());
+        const auto writes = f.writes.size();
+        Check(test, "a moved interrupt shadow keeps the window armed without another VMCS write",
+            f.Window() == NativeNmiDeliveryResult::Waiting && f.writes.size() == writes && f.pending == 1 &&
+            f.fields[kVmcsFieldPrimaryControls] == (0x14000000U | window));
     }
+    Fixture injected;
+    injected.fields[kVmcsFieldGuestInterruptibilityInfo] = 1;
+    injected.fields[kVmcsFieldVmentryIntrInfo] = 0x80000B0D;
+    Check(test, "an event already queued for entry keeps its STI shadow because injection clears it",
+        injected.Window() == NativeNmiDeliveryResult::Waiting && injected.pending == 1 &&
+        injected.fields[kVmcsFieldGuestInterruptibilityInfo] == 1 && injected.fields[kVmcsFieldVmentryIntrInfo] == 0x80000B0D &&
+        injected.fields[kVmcsFieldPrimaryControls] == (0x14000000U | window));
+    Fixture combined;
+    combined.fields[kVmcsFieldGuestInterruptibilityInfo] = 9;
+    Check(test, "moving the STI shadow preserves virtual NMI blocking",
+        combined.Window() == NativeNmiDeliveryResult::Waiting && combined.fields[kVmcsFieldGuestInterruptibilityInfo] == 0xA);
+    Fixture unmoved;
+    unmoved.fields[kVmcsFieldGuestInterruptibilityInfo] = 1;
+    unmoved.fail_write = kVmcsFieldGuestInterruptibilityInfo;
+    Check(test, "an unproven interrupt shadow cannot arm a window that might never close",
+        unmoved.Window() == NativeNmiDeliveryResult::Failed && unmoved.pending == 1 && unmoved.claims == 0 &&
+        unmoved.state.window_armed == 0 && unmoved.fields[kVmcsFieldPrimaryControls] == 0x14000000U && !unmoved.Release());
     for (const bool pending : {false, true}) {
         Fixture f;
         f.pending = pending ? 1 : 0;
