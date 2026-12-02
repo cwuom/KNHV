@@ -12,6 +12,10 @@ using Phase = knhv::NativeCpuFreezePhase;
 using LaunchPhase = knhv::NativeLaunchPhase;
 constexpr u64 kLaunchFreezeBudget = 1ULL << 30;
 constexpr u32 kLaunchPeerNmiDrainLimit = 32;
+// no retry starts after two budgets, so all attempts fit in three and stay inside the coordinator's target deadline
+constexpr u32 kLaunchFreezeRetryLimit = 3, kLaunchFreezeRetryPauses = 1U << 14;
+constexpr u64 kLaunchFreezeRetryWindow = 2 * kLaunchFreezeBudget;
+constexpr char kPeerNmiDrainStage[] = "peer-nmi-drain", kFreezeCancelledStage[] = "freeze-cancelled";
 struct alignas(64) FrozenNativeLaunchState {
     volatile LONG64 slots[static_cast<u32>(Slot::Count)]{};
     volatile LONG64 start_tsc = 0, epoch = 0;
@@ -35,6 +39,11 @@ struct LaunchFailureDiagnostics {
     bool source_captured = false;
 };
 LaunchFailureDiagnostics g_LaunchFailureDiagnostics[64]{};
+struct LaunchRetryDiagnostics {
+    const char* cause = nullptr;
+    u32 retries = 0, rejected_cpu = 0, drain_count = 0;
+};
+LaunchRetryDiagnostics g_LaunchRetryDiagnostics[64]{};
 volatile LONG g_LaunchCallerRejected[64]{};
 
 void RecordFailure(u32 target, const char* stage, u32 rejected, u32 eligibility = 0, u32 diagnostics = 0,
@@ -288,8 +297,8 @@ struct FreezeOps {
         }
         if (Read(Slot::Phase) == static_cast<u64>(Phase::Gathering) && !Expired() && Identity(cpu) &&
             CpuEligible(cpu, eligibility_stage, false)) return true;
-        (void)CpuEligible(cpu, "peer-nmi-drain", true, drained);
-        RecordFailure(g_FrozenNativeLaunch.target.cpu, "peer-nmi-drain", cpu, 0, 0, nullptr, drained);
+        (void)CpuEligible(cpu, kPeerNmiDrainStage, true, drained);
+        RecordFailure(g_FrozenNativeLaunch.target.cpu, kPeerNmiDrainStage, cpu, 0, 0, nullptr, drained);
         return false;
     }
     bool Expired() const {
@@ -326,6 +335,33 @@ bool PrepareLaunchBinding(VcpuContext& vcpu, u32 cpu, knhv::NativeLaunchBinding&
     g_FrozenNativeLaunch.target = binding;
     return true;
 }
+// a freeze cancelled before its claim never invoked the frame, so the prepared target may gather its peers again
+bool RebindCancelledLaunch(VcpuContext& vcpu, u32 cpu, knhv::NativeLaunchBinding& binding) {
+    FreezeOps ops;
+    auto& report = g_LaunchFailureDiagnostics[cpu];
+    const LONG recorded = ReadLong(report.recorded);
+    const u64 previous = static_cast<u64>(InterlockedCompareExchange64(&g_FrozenNativeLaunch.epoch, 0, 0));
+    if (ReadLong(g_FrozenNativeLaunch.broadcast_joined) != 1 || previous != binding.epoch || previous == ~u64{0} ||
+        ops.Read(Slot::Epoch) != binding.epoch || ops.Read(Slot::Phase) != static_cast<u64>(Phase::Joined) ||
+        ops.Read(Slot::CallbackReturned) != 0 ||
+        (recorded != 0 && (recorded != 1 || report.stage != kPeerNmiDrainStage)) ||
+        !Topology(binding.cpu_count) || !WorkMatches(cpu, binding.work_generation) || !PhysicalTargetReady(vcpu)) return false;
+    // a peer that can neither join nor drain would only repeat the rejection already recorded
+    for (u32 peer = 0; peer < binding.cpu_count; ++peer)
+        if (!CpuEligible(peer, nullptr, false) && !CpuCanDrainNmi(peer)) return false;
+    if (!knhv::RebindUnclaimedNativeLaunch(vcpu.NativeLaunch, binding, previous + 1, true)) return false;
+    auto& retry = g_LaunchRetryDiagnostics[cpu];
+    retry.cause = recorded == 1 ? report.stage : kFreezeCancelledStage;
+    retry.rejected_cpu = recorded == 1 ? report.rejected_cpu : cpu;
+    retry.drain_count = report.drain_count;
+    ++retry.retries;
+    report = {};
+    binding.epoch = previous + 1;
+    InterlockedExchange64(&g_FrozenNativeLaunch.epoch, static_cast<LONG64>(binding.epoch));
+    g_FrozenNativeLaunch.target = binding;
+    InterlockedExchange(&g_FrozenNativeLaunch.broadcast_joined, 0);
+    return true;
+}
 void FinishLaunch(VcpuContext& vcpu, const knhv::NativeLaunchBinding& binding, bool success) {
     const bool joined = ReadLong(g_FrozenNativeLaunch.broadcast_joined) == 1;
     if (vcpu.NativeLaunch.phase != LaunchPhase::GuestReturned) {
@@ -349,12 +385,16 @@ extern "C" void RunPreparedNativeLaunchFrozen() {
     if (KeGetCurrentIrql() != DISPATCH_LEVEL || !Topology(g_ProcessorCount) ||
         ReadLong(g_HvTargetActiveProcessor) != static_cast<LONG>(cpu) ||
         InterlockedCompareExchange(&g_FrozenNativeLaunch.owner, 1, 0) != 0) {
-        if (cpu < 64) InterlockedExchange(&g_LaunchCallerRejected[cpu], 1);
+        if (cpu < 64) {
+            InterlockedExchange(&g_LaunchCallerRejected[cpu], 1);
+            g_LaunchRetryDiagnostics[cpu] = {};
+        }
         CleanupNativeReady(vcpu);
         if (!ReleaseNativeLaunchSource(vcpu)) UnresolvedLaunch(vcpu);
         return;
     }
     g_LaunchFailureDiagnostics[cpu] = {};
+    g_LaunchRetryDiagnostics[cpu] = {};
     InterlockedExchange(&g_LaunchCallerRejected[cpu], 0);
     InterlockedExchange(&g_FrozenNativeLaunch.broadcast_joined, 0);
     knhv::NativeLaunchBinding binding{};
@@ -362,12 +402,20 @@ extern "C" void RunPreparedNativeLaunchFrozen() {
     if (bound) {
         FreezeOps ops;
         ops.record_rejection = true;
-        const knhv::NativeCpuFreezePlan plan{binding.epoch, binding.cpu_count, cpu, knhv::NativeCpuFreezeMask(binding.cpu_count)};
-        InterlockedExchange64(&g_FrozenNativeLaunch.start_tsc, static_cast<LONG64>(__rdtsc()));
-        const bool succeeded = knhv::RunEligibleNativeCpuFreeze(ops, plan);
+        bool succeeded = false;
+        const u64 first_tsc = __rdtsc();
+        for (u32 retry = 0;; ++retry) {
+            const knhv::NativeCpuFreezePlan plan{binding.epoch, binding.cpu_count, cpu, knhv::NativeCpuFreezeMask(binding.cpu_count)};
+            InterlockedExchange64(&g_FrozenNativeLaunch.start_tsc, static_cast<LONG64>(__rdtsc()));
+            succeeded = knhv::RunEligibleNativeCpuFreeze(ops, plan);
+            if (succeeded || retry == kLaunchFreezeRetryLimit || __rdtsc() - first_tsc >= kLaunchFreezeRetryWindow ||
+                !RebindCancelledLaunch(vcpu, cpu, binding)) break;
+            // an immediate IPI would land before a released peer retires the instruction that blocked it
+            for (u32 pause = 0; pause < kLaunchFreezeRetryPauses; ++pause) YieldProcessor();
+        }
         if (!succeeded) RecordFailure(cpu,
             ReadLong(g_FrozenNativeLaunch.broadcast_joined) == 1 && ops.Read(Slot::CallbackReturned) == 0 ?
-                "freeze-cancelled" : "freeze", cpu);
+                kFreezeCancelledStage : "freeze", cpu);
         FinishLaunch(vcpu, binding, succeeded);
     } else {
         RecordFailure(cpu, "binding", cpu);
@@ -458,6 +506,19 @@ extern "C" ULONG_PTR PrepareFrozenHvCallback(u64 epoch, void* guest_stack, void*
 #else
     UNREFERENCED_PARAMETER(epoch); UNREFERENCED_PARAMETER(guest_stack); UNREFERENCED_PARAMETER(guest_ip);
     return 0;
+#endif
+}
+
+void PrintNativeLaunchRetryDiagnostics(u32 cpu) {
+#if KNHV_NATIVE_HOST_MEMORY
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || cpu >= 64 || cpu >= g_ProcessorCount ||
+        ReadLong(g_FrozenNativeLaunch.owner) != 0) return;
+    const auto& retry = g_LaunchRetryDiagnostics[cpu];
+    if (retry.retries == 0 || retry.cause == nullptr) return;
+    KNHV_PASSIVE_PRINT("[KNHV] launch retry: cpu=%u retries=%u cause=%s rejected_cpu=%u drain=%u\n",
+        cpu, retry.retries, retry.cause, retry.rejected_cpu, retry.drain_count);
+#else
+    UNREFERENCED_PARAMETER(cpu);
 #endif
 }
 

@@ -617,6 +617,7 @@ extern "C" NTSTATUS StartHypervisor() {
                 WaitTargetLaunchDpc(i, launchDeadline, &unresolved);
             const long state = InterlockedCompareExchange(
                 &g_VcpuData[i].State, 0, 0);
+            if (!unresolved) PrintNativeLaunchRetryDiagnostics(i);
             if (!NT_SUCCESS(waitStatus) ||
                 LaunchResultNeedsDetail(i, g_VcpuData[i])) {
                 const long stage = InterlockedCompareExchange(
@@ -821,6 +822,7 @@ extern "C" NTSTATUS StartHypervisor() {
 
         const long coordinatorState = InterlockedCompareExchange(
             &g_VcpuData[reservedProcessor].State, 0, 0);
+        if (!unresolved) PrintNativeLaunchRetryDiagnostics(reservedProcessor);
 
         if (unresolved) {
             KNHV_PASSIVE_PRINT(

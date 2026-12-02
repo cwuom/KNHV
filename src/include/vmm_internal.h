@@ -755,6 +755,7 @@ bool ConsumeNativeReturnPreflight(VcpuContext& vcpu, const GuestContext& context
 bool NativeReturnPreflightAuthorizesCet(const VcpuContext& vcpu, const GuestContext& context);
 bool RunFrozenNativeStop(u32 target);
 void PrintNativeLaunchFailureDiagnostics(u32 cpu);
+void PrintNativeLaunchRetryDiagnostics(u32 cpu);
 void ResetNativeStopFailureDiagnostics(u32 target);
 void PrintNativeStopFailureDiagnostics(u32 target);
 bool ReadFrozenNativeStop(u32 cpu, u64& epoch);

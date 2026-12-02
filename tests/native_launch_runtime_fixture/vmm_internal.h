@@ -181,5 +181,6 @@ bool ObserveFrozenNativeLaunchExit(VcpuContext&, GuestContext&, u32 length);
 void CompleteFrozenNativeLaunchExit(VcpuContext&, GuestContext&);
 void FailFrozenNativeLaunch(VcpuContext&);
 void PrintNativeLaunchFailureDiagnostics(u32 cpu);
+void PrintNativeLaunchRetryDiagnostics(u32 cpu);
 void FixturePassivePrint(const char* format, ...);
 #define KNHV_PASSIVE_PRINT FixturePassivePrint

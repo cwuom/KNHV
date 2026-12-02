@@ -146,6 +146,25 @@ void CheckCancellation(TestState& state) {
     Check(state, "an operation never broadcast can cancel only after native cleanup",
         !CancelUnbroadcastNativeLaunch(cancel, Binding(), false) &&
         CancelUnbroadcastNativeLaunch(cancel, Binding(), true) && cancel.phase == NativeLaunchPhase::Cancelled);
+    auto retried = Bound(state);
+    const auto first = Binding();
+    Check(state, "a cancelled freeze reopens only under a later epoch while the target is still native ready",
+        !RebindUnclaimedNativeLaunch(retried, first, first.epoch, true) &&
+        !RebindUnclaimedNativeLaunch(retried, first, first.epoch + 1, false) && retried.binding.epoch == first.epoch);
+    auto foreign = first; foreign.attempt++;
+    Check(state, "a stale owner cannot reopen the freeze",
+        !RebindUnclaimedNativeLaunch(retried, foreign, first.epoch + 1, true) && retried.binding.epoch == first.epoch);
+    auto next = first; next.epoch++;
+    Check(state, "the reopened freeze keeps its prepared attempt and retires the cancelled epoch",
+        RebindUnclaimedNativeLaunch(retried, first, next.epoch, true) && retried.phase == NativeLaunchPhase::Bound &&
+        retried.binding.attempt == first.attempt && IsNativeLaunchOwner(retried, next) && !IsNativeLaunchOwner(retried, first));
+    for (const auto phase : {NativeLaunchPhase::Armed, NativeLaunchPhase::Rejected, NativeLaunchPhase::ResumeReady,
+            NativeLaunchPhase::NativeReturned, NativeLaunchPhase::Failed}) {
+        auto entered = Bound(state);
+        entered.phase = phase;
+        Check(state, "an attempt whose frame was invoked can never be reopened",
+            !RebindUnclaimedNativeLaunch(entered, first, next.epoch, true) && entered.binding.epoch == first.epoch);
+    }
     auto late = Armed(state);
     FailNativeLaunch(late, Binding());
     Check(state, "late failure cannot fabricate native return or join",

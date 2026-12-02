@@ -69,6 +69,14 @@ inline bool BeginNativeLaunch(NativeLaunchRecord& record, const NativeLaunchBind
     record.phase = NativeLaunchPhase::Bound;
     return true;
 }
+// a freeze cancelled before its claim never ran the frame, so the same prepared attempt may gather again
+inline bool RebindUnclaimedNativeLaunch(NativeLaunchRecord& record, const NativeLaunchBinding& binding,
+                                        u64 epoch, bool native_ready) {
+    if (!native_ready || !IsNativeLaunchOwner(record, binding) || record.phase != NativeLaunchPhase::Bound ||
+        epoch <= binding.epoch) return false;
+    record.binding.epoch = epoch;
+    return true;
+}
 inline bool ArmNativeLaunch(NativeLaunchRecord& record, const NativeLaunchBinding& binding,
                             const NativeLaunchFrameSource& source) {
     constexpr u64 invalid_flags = (1ULL << 17) | (1ULL << 19) | (1ULL << 20);

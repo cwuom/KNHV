@@ -791,7 +791,8 @@ if(KNHV_BUILD_TESTS)
             freeze-timeout stale-caller stale-binding
             peer-drain-armed peer-drain-pending peer-drain-window peer-drain-retry
             peer-drain-late peer-drain-limit peer-drain-timeout peer-drain-diagnostics
-            peer-drain-observed
+            peer-drain-observed peer-drain-recover freeze-timeout-recover freeze-timeout-window
+            freeze-reject-transient
             prebarrier-drain-ticket prebarrier-drain-owner prebarrier-drain-failed
             prebarrier-drain-l2 prebarrier-drain-diagnostics)
         add_test(NAME "KNHV_LaunchRuntime_${_knhv_launch_case}"
