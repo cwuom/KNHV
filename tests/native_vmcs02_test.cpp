@@ -402,6 +402,40 @@ void CheckImages(TestState& state) {
     Check(state, "native02 preserves inherited CET when the virtual load bit is disabled",
           inherited_cet.Build() == NativeVmcs02Status::Success && inherited_cet.Value(kVmcsFieldGuestSCet) == 0 &&
               (inherited_cet.Value(kVmcsFieldEntryControls) & (1ULL << 20)) != 0);
+    const auto share_root_cet = [](Vmcs02Fixture& target) {
+        u64 root_entry = 0, root_exit = 0;
+        target.source.Get(kVmcsFieldEntryControls, root_entry);
+        target.source.Get(kVmcsFieldExitControls, root_exit);
+        target.source.Put(kVmcsFieldEntryControls, root_entry & ~(1ULL << 20));
+        target.source.Put(kVmcsFieldExitControls, root_exit & ~(1ULL << 28));
+    };
+    auto shared_cet = Vmcs02Fixture{};
+    share_root_cet(shared_cet);
+    shared_cet.l1[kVmcsFieldEntryControls] &= ~(1ULL << 20);
+    shared_cet.l1[kVmcsFieldExitControls] &= ~(1ULL << 28);
+    Check(state, "native02 runs without CET loads on a capable processor whose root leaves CET state shared",
+          shared_cet.Build() == NativeVmcs02Status::Success &&
+              (shared_cet.Value(kVmcsFieldEntryControls) & (1ULL << 20)) == 0 &&
+              (shared_cet.Value(kVmcsFieldExitControls) & (1ULL << 28)) == 0 &&
+              shared_cet.Value(kVmcsFieldGuestSCet) == ~u64{0} && shared_cet.Value(kVmcsFieldHostSCet) == ~u64{0} &&
+              shared_cet.Value(kVmcsFieldGuestSsp) == ~u64{0});
+    for (const u32 field : {kVmcsFieldEntryControls, kVmcsFieldExitControls}) {
+        auto requested = Vmcs02Fixture{};
+        share_root_cet(requested);
+        requested.l1[kVmcsFieldEntryControls] &= ~(1ULL << 20);
+        requested.l1[kVmcsFieldExitControls] &= ~(1ULL << 28);
+        requested.l1[field] |= field == kVmcsFieldEntryControls ? 1ULL << 20 : 1ULL << 28;
+        Check(state, "native02 refuses an L1 CET load that a root sharing CET state cannot honor",
+              requested.Build() == NativeVmcs02Status::UnsupportedControl &&
+                  requested.plan.failure_field == kVmcsFieldEntryControls && requested.plan.image.count == 0);
+    }
+    auto unpaired_cet = Vmcs02Fixture{};
+    u64 unpaired_exit = 0;
+    unpaired_cet.source.Get(kVmcsFieldExitControls, unpaired_exit);
+    unpaired_cet.source.Put(kVmcsFieldExitControls, unpaired_exit & ~(1ULL << 28));
+    Check(state, "native02 refuses a root whose CET entry and exit loads are not paired",
+          unpaired_cet.Build() == NativeVmcs02Status::UnsupportedControl &&
+              unpaired_cet.plan.failure_field == kVmcsFieldExitControls);
     auto exact = Vmcs02Fixture{};
     exact.l1[kVmcsFieldEntryControls] |= (1ULL << 2) | (1ULL << 14) | (1ULL << 15);
     Check(state, "native02 uses explicit virtual PAT EFER and debug loads when requested",

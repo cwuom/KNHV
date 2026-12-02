@@ -33,7 +33,7 @@ void CaptureNativeNestedHostCapabilities(VcpuContext& vcpu, u64 generation) {
             if (knhv::CollectNativeVmxMsrBank(input, vcpu.NativeEntry->vmx_msrs) ==
                 knhv::NativeVmxMsrCaptureStatus::Success) {
                 knhv::BuildNativeNestedVmxProfile(vcpu.NativeEntry->vmx_msrs, generation, cpu,
-                    vcpu.NativeEntry->virtual_vmx_msrs);
+                    vcpu.NativeEntry->virtual_vmx_msrs, g_CetVmcsEnabled != 0);
             }
         }
         MemoryBarrier();

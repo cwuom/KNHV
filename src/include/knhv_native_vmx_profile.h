@@ -12,7 +12,8 @@ constexpr u32 kNativeNestedExitControlMask = 0x103FFFFFU;
 
 // projection describes implemented controls, not permission to execute a guest
 // source and destination must differ so failure cannot alter the physical bank
+// root_cet states whether VMCS01 switches CET state; without it the CET loads stay hidden
 bool BuildNativeNestedVmxProfile(const NativeVmxMsrBank& raw, u64 generation,
-    u32 logical_index, NativeVmxMsrBank& projected);
+    u32 logical_index, NativeVmxMsrBank& projected, bool root_cet = true);
 
 }  // namespace knhv

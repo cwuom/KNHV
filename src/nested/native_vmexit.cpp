@@ -121,7 +121,8 @@ struct Capture {
             (!Field(kVmcsFieldGuestDr7, true) || !Field(kVmcsFieldGuestDebugctl, true))) return false;
         if ((source.exit_controls & (1U << 18)) != 0 && !Field(kVmcsFieldGuestPat, true)) return false;
         if ((source.exit_controls & (1U << 20)) != 0 && !Field(kVmcsFieldGuestEfer, true)) return false;
-        if ((source.entry_allowed_one & (1U << 20)) != 0 &&
+        // CET state is exchanged with L1 only while VMCS02 itself loads it
+        if ((source.entry_allowed_one & source.entry_controls & (1U << 20)) != 0 &&
             (!Field(kVmcsFieldGuestSCet, true) || !Field(kVmcsFieldGuestSsp, true) ||
              !Field(kVmcsFieldGuestInterruptSspTable, true))) return false;
         if ((source.exit_controls & kSavePreemptionTimer) != 0 &&
@@ -204,7 +205,7 @@ struct Update {
         if (field == kVmcsFieldGuestPat) return (source.exit_controls & (1U << 18)) != 0;
         if (field == kVmcsFieldGuestEfer) return (source.exit_controls & (1U << 20)) != 0;
         if (field == kVmcsFieldGuestSCet || field == kVmcsFieldGuestSsp || field == kVmcsFieldGuestInterruptSspTable)
-            return (source.entry_allowed_one & (1U << 20)) != 0;
+            return (source.entry_allowed_one & capture.physical_entry_controls & (1U << 20)) != 0;
         return true;
     }
 

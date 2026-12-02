@@ -130,6 +130,25 @@ void CheckControlQueries(TestState& state) {
         absent &= Query(projected, msr).disposition == NativeVmxMsrDisposition::GuestGp;
     Check(state, "native nested projection does not create absent secondary EPT true or optional MSRs",
         absent);
+    constexpr u32 entry_cet = 1U << 20, exit_cet = 1U << 28;
+    auto capable = RawBank();
+    NativeVmxMsrBank offered{}, shared{};
+    const bool with_cet = BuildNativeNestedVmxProfile(capable, kGeneration, kCpu, offered, true);
+    const bool without_cet = BuildNativeNestedVmxProfile(capable, kGeneration, kCpu, shared, false);
+    Check(state, "native nested projection offers the CET loads while the root switches CET state",
+        with_cet && (offered.capabilities.entry_controls.allowed_one & entry_cet) != 0 &&
+        (offered.capabilities.exit_controls.allowed_one & exit_cet) != 0);
+    Check(state, "native nested projection hides the CET loads from L1 when the root leaves CET state shared",
+        without_cet && IsNativeVmxMsrBankUsable(&shared, kGeneration, kCpu) &&
+        shared.capabilities.entry_controls.allowed_one == (kNativeNestedEntryControlMask & ~entry_cet) &&
+        shared.capabilities.exit_controls.allowed_one == (kNativeNestedExitControlMask & ~exit_cet) &&
+        (Query(shared, 0x484).value >> 32) == (kNativeNestedEntryControlMask & ~entry_cet) &&
+        (Query(shared, 0x490).value >> 32) == (kNativeNestedEntryControlMask & ~entry_cet) &&
+        (Query(shared, 0x483).value >> 32) == (kNativeNestedExitControlMask & ~exit_cet) &&
+        (Query(shared, 0x48F).value >> 32) == (kNativeNestedExitControlMask & ~exit_cet) &&
+        shared.capabilities.pin_controls.allowed_one == offered.capabilities.pin_controls.allowed_one &&
+        shared.capabilities.primary_controls.allowed_one == offered.capabilities.primary_controls.allowed_one &&
+        shared.capabilities.secondary_controls.allowed_one == offered.capabilities.secondary_controls.allowed_one);
 }
 
 void CheckMetadataQueries(TestState& state) {

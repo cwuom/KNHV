@@ -10,12 +10,13 @@ namespace {
 using namespace knhv;
 constexpr u32 kSavedMsrs = (1U << 2) | (1U << 18) | (1U << 20);
 constexpr u64 kValid = 1ULL << 31;
+constexpr u32 kPhysicalEntry = (1U << 9) | (1U << 20);
 
 struct ExitFixture {
     std::map<u32, u64> fields;
     std::vector<u32> reads;
     NativeVmexitCapture capture{};
-    NativeVmexitSource source{this, Read, Current, 0x2000, 1ULL << 54, kSavedMsrs, 1U << 20, 1U << 9};
+    NativeVmexitSource source{this, Read, Current, 0x2000, 1ULL << 54, kSavedMsrs, 1U << 20, kPhysicalEntry};
     u64 current = 0x2000;
     u32 current_calls = 0;
     u32 fail_field = ~u32{0};
@@ -107,6 +108,15 @@ void CheckLiveState(TestState& state) {
         disabled.fields.erase(field);
     Check(state, "native capture skips MSRs not saved by physical exit controls and unsupported CET",
         disabled.Capture() == NativeVmexitStatus::Success && disabled.capture.guest.count == 48);
+    ExitFixture shared_cet;
+    shared_cet.source.entry_controls = 1U << 9;
+    shared_cet.fields[kVmcsFieldEntryControls] = 1U << 9;
+    for (const auto field : {kVmcsFieldGuestSCet, kVmcsFieldGuestSsp, kVmcsFieldGuestInterruptSspTable})
+        shared_cet.fields.erase(field);
+    Check(state, "native capture leaves CET state alone when VMCS02 does not load it on a capable processor",
+        shared_cet.Capture() == NativeVmexitStatus::Success && shared_cet.capture.guest.count == 52 &&
+        !shared_cet.ReadField(kVmcsFieldGuestSCet) && !shared_cet.ReadField(kVmcsFieldGuestSsp) &&
+        !shared_cet.ReadField(kVmcsFieldGuestInterruptSspTable));
     for (const u64 efer : {0ULL, 0x500ULL}) {
         ExitFixture transitioned;
         transitioned.source.secondary_controls = 1U << 1;
@@ -258,10 +268,10 @@ void CheckFailures(TestState& state) {
 
 void CheckArchitecturalEdges(TestState& state) {
     ExitFixture pae;
-    pae.fields[kVmcsFieldEntryControls] = 0;
+    pae.fields[kVmcsFieldEntryControls] = 1U << 20;
     Check(state, "native capture records a live entry-mode change without rejecting a running non-IA32e guest",
         pae.Capture() == NativeVmexitStatus::Success && pae.capture.physical_entry_known &&
-        pae.capture.physical_entry_controls == 0 && pae.capture.guest.count == 55);
+        pae.capture.physical_entry_controls == (1U << 20) && pae.capture.guest.count == 55);
     ExitFixture apic;
     apic.fields[kVmcsFieldExitReason] = 44;
     Check(state, "native APIC access requires a capture profile that distinguishes physical accesses",
@@ -508,6 +518,15 @@ void CheckWriteback(TestState& state) {
     Check(state, "native virtual CET capability controls whether guest CET fields are written back",
         no_cet.Build() == NativeVmexitStatus::Success && !no_cet.ContainsField(kVmcsFieldGuestSCet) &&
         !no_cet.ContainsField(kVmcsFieldGuestSsp) && !no_cet.ContainsField(kVmcsFieldGuestInterruptSspTable));
+    UpdateFixture shared_cet;
+    shared_cet.hardware.source.entry_controls = 1U << 9;
+    shared_cet.hardware.fields[kVmcsFieldEntryControls] = 1U << 9;
+    shared_cet.hardware.Capture();
+    Check(state, "native exit update writes no CET state back when VMCS02 does not load it on a capable processor",
+        shared_cet.Build() == NativeVmexitStatus::Success && shared_cet.update.count == 58 &&
+        !shared_cet.ContainsField(kVmcsFieldGuestSCet) && !shared_cet.ContainsField(kVmcsFieldGuestSsp) &&
+        !shared_cet.ContainsField(kVmcsFieldGuestInterruptSspTable) &&
+        shared_cet.ContainsField(kVmcsFieldGuestPat));
     UpdateFixture masks;
     masks.frozen[kVmcsFieldCr0GuestHostMask] = 1;
     masks.frozen[kVmcsFieldGuestCr0] = 1;

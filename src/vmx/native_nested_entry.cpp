@@ -240,6 +240,14 @@ bool CheckNativeNestedRootProfile(VcpuContext& vcpu) {
     }
     diagnostic.root_capture_stage = 4;
     if (!entry.source01.Get(knhv::kVmcsFieldMsrBitmap, bitmap) || bitmap != vcpu.MsrBitmapPhys) return false;
+    u64 root_entry = 0;
+    // the virtual profile offers the CET loads exactly when the root switches CET state
+    if (!entry.source01.Get(knhv::kVmcsFieldEntryControls, root_entry) ||
+        ((root_entry & VM_ENTRY_LOAD_CET_STATE) != 0) != (g_CetVmcsEnabled != 0)) {
+        diagnostic.root_status = knhv::NativeVmcs02Status::UnsupportedControl;
+        diagnostic.root_failure_field = knhv::kVmcsFieldEntryControls;
+        return false;
+    }
     const knhv::NativeVmcs02Input input{&vcpu.NestedCapabilitySample, nullptr, nullptr,
         entry.merged_msr_bitmap_frame, host.capabilities.physical_bits, host.vmx_misc, host.vmx_misc_known};
     diagnostic.root_capture_stage = 5;

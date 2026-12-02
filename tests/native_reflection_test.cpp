@@ -145,6 +145,20 @@ void CheckInheritance(TestState& state) {
     u64 ignored = 0;
     Check(state, "native reflection skips unsupported CET fields and keeps physical entry controls valid",
         no_cet.Build() == NativeReflectionStatus::Success && !no_cet.plan.image.Get(kVmcsFieldGuestSCet, ignored));
+    ReflectionFixture shared_cet;
+    shared_cet.source.Put(kVmcsFieldEntryControls, kPhysicalLoads & ~(1U << 20));
+    shared_cet.ExitControls((1U << 9) | (1U << 19) | (1U << 21));
+    Check(state, "native reflection leaves CET state alone when a capable root does not load it",
+        shared_cet.Build() == NativeReflectionStatus::Success &&
+        shared_cet.Has(kVmcsFieldEntryControls, kPhysicalLoads & ~(1U << 20)) &&
+        !shared_cet.plan.image.Get(kVmcsFieldGuestSCet, ignored) &&
+        !shared_cet.plan.image.Get(kVmcsFieldGuestSsp, ignored) &&
+        !shared_cet.plan.image.Get(kVmcsFieldGuestInterruptSspTable, ignored));
+    ReflectionFixture unloadable_cet;
+    unloadable_cet.source.Put(kVmcsFieldEntryControls, kPhysicalLoads & ~(1U << 20));
+    Check(state, "native reflection refuses a HOST12 CET load that the root cannot perform",
+        unloadable_cet.Build() == NativeReflectionStatus::InvalidControls &&
+        unloadable_cet.plan.failure_field == kVmcsFieldHostSCet && unloadable_cet.plan.image.count == 0);
     ReflectionFixture perf;
     perf.ExitControls(kHostLoads | (1U << 12));
     Check(state, "native host PERF load programs the physical guest MSR and enables its entry load",

@@ -184,10 +184,11 @@ struct Builder {
             if (count != 0) return Fail(NativeVmcs02Status::UnsupportedControl, field);
         }
         physical_entry = entry | kForcedEntry;
-        const bool cet = (input.capabilities->entry_controls.allowed_one & kLoadCet) != 0;
-        if (((root_entry & kLoadCet) != 0) != ((root_exit & kHostCet) != 0))
+        const bool cet = (root_entry & kLoadCet) != 0;
+        if (cet != ((root_exit & kHostCet) != 0))
             return Fail(NativeVmcs02Status::UnsupportedControl, kVmcsFieldExitControls);
-        if (cet && ((root_entry & kLoadCet) == 0 || (root_exit & kHostCet) == 0))
+        // a root that leaves CET state shared with its guest cannot switch it for L1 either
+        if (!cet && ((entry & kLoadCet) != 0 || (exit & kHostCet) != 0))
             return Fail(NativeVmcs02Status::UnsupportedControl, kVmcsFieldEntryControls);
         if (cet) physical_entry |= kLoadCet;
         if ((physical_entry & ~input.capabilities->entry_controls.allowed_one) != 0 ||

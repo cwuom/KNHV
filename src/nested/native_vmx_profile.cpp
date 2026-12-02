@@ -6,6 +6,8 @@ namespace knhv {
 namespace {
 
 constexpr u32 kHost64 = 1U << 9;
+constexpr u32 kEntryLoadCet = 1U << 20;
+constexpr u32 kExitLoadCet = 1U << 28;
 constexpr u32 kDefaultControls[] = {0x16U, 0x0401E172U, 0x36DFFU, 0x11FFU};
 constexpr u64 kBasicPhysical32 = 1ULL << 48;
 constexpr u64 kBasicMemoryType = 0xFULL << 50;
@@ -41,13 +43,16 @@ bool ProjectControl(VmxControlCapability& control, u32 mask, u32 forced = 0) {
     return true;
 }
 
-bool ProjectControls(NativeVmxMsrBank& bank) {
+bool ProjectControls(NativeVmxMsrBank& bank, bool root_cet) {
     auto& cpu = bank.capabilities;
+    // the CET loads are offered only while the root itself switches CET state
+    const u32 entry_mask = kNativeNestedEntryControlMask & ~(root_cet ? 0U : kEntryLoadCet);
+    const u32 exit_mask = kNativeNestedExitControlMask & ~(root_cet ? 0U : kExitLoadCet);
     if (!ProjectControl(cpu.pin_controls, kNativeNestedPinControlMask) ||
         !ProjectControl(cpu.primary_controls, kNativeNestedPrimaryControlMask) ||
         !ProjectControl(cpu.secondary_controls, kNativeNestedSecondaryControlMask) ||
-        !ProjectControl(cpu.entry_controls, kNativeNestedEntryControlMask) ||
-        !ProjectControl(cpu.exit_controls, kNativeNestedExitControlMask, kHost64))
+        !ProjectControl(cpu.entry_controls, entry_mask) ||
+        !ProjectControl(cpu.exit_controls, exit_mask, kHost64))
         return false;
     const VmxControlCapability* controls[] = {&cpu.pin_controls,
         &cpu.primary_controls, &cpu.exit_controls, &cpu.entry_controls};
@@ -99,12 +104,12 @@ void HideUnimplementedMsrs(NativeVmxMsrBank& bank) {
 }  // namespace
 
 bool BuildNativeNestedVmxProfile(const NativeVmxMsrBank& raw, u64 generation,
-    u32 logical_index, NativeVmxMsrBank& projected) {
+    u32 logical_index, NativeVmxMsrBank& projected, bool root_cet) {
     if (&raw == &projected) return false;
     projected = {};
     if (!IsNativeVmxMsrBankUsable(&raw, generation, logical_index)) return false;
     auto candidate = raw;
-    if (!ProjectControls(candidate)) return false;
+    if (!ProjectControls(candidate, root_cet)) return false;
     ProjectMetadata(candidate);
     HideUnimplementedMsrs(candidate);
     if (!IsNativeVmxMsrBankUsable(&candidate, generation, logical_index)) return false;

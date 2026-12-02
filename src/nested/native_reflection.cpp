@@ -17,6 +17,7 @@ bool NmiEvent(u64 info) { return (info & 0x80000FFFU) == 0x80000202U; }
 struct Builder {
     const NativeReflectionInput& input;
     NativeReflectionPlan& plan;
+    bool root_cet = false;
 
     bool Fail(NativeReflectionStatus status, u32 field) {
         plan.image.count = 0;
@@ -43,7 +44,9 @@ struct Builder {
             return Fail(NativeReflectionStatus::UnsupportedState, kVmcsFieldGuestPerfGlobalCtrl);
         controls |= kForcedEntry;
         const auto& caps = input.capabilities->entry_controls;
-        controls = (controls & ~static_cast<u64>(kEntryCet | kEntryPerf)) | (caps.allowed_one & kEntryCet);
+        // VMCS01 loads CET state only while the root itself switches it
+        root_cet = (controls & caps.allowed_one & kEntryCet) != 0;
+        controls = (controls & ~static_cast<u64>(kEntryCet | kEntryPerf)) | (root_cet ? kEntryCet : 0U);
         if ((input.host->exit_controls & kExitPerf) != 0) controls |= kEntryPerf;
         else if ((exit & kExitPerf) != 0 || (caps.mandatory_one & kEntryPerf) != 0)
             return Fail(NativeReflectionStatus::UnsupportedState, kVmcsFieldGuestPerfGlobalCtrl);
@@ -128,7 +131,7 @@ struct Builder {
     bool Msrs() {
         if (!Msr(kVmcsFieldHostPat, kVmcsFieldGuestPat, 1U << 19) ||
             !Msr(kVmcsFieldHostEfer, kVmcsFieldGuestEfer, 1U << 21, 0x500)) return false;
-        if ((input.capabilities->entry_controls.allowed_one & kEntryCet) != 0 &&
+        if (root_cet &&
             (!Msr(kVmcsFieldHostSCet, kVmcsFieldGuestSCet, 1U << 28) ||
              !Msr(kVmcsFieldHostSsp, kVmcsFieldGuestSsp, 1U << 28) ||
              !Msr(kVmcsFieldHostInterruptSspTable, kVmcsFieldGuestInterruptSspTable, 1U << 28))) return false;
