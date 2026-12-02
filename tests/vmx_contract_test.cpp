@@ -143,6 +143,7 @@ int wmain(int argc, wchar_t** argv) {
     RunNativeXstateTransferContract(state);
     RunLaunchRejectionContract(options.root, state);
     RunNestedEntryContract(state);
+    RunNestedPersistenceContract(state);
     if (options.hardware) RunHardwareContract(state);
     if (options.signature || options.runtime || options.driver_explicit) {
         RunArtifactContract(options.root, options.driver, state);

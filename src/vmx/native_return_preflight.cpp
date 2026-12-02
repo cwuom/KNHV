@@ -149,6 +149,12 @@ bool HandleNativeReturnPreflight(GuestContext* context) {
     auto* window = ReturnWindow(*vcpu, binding.cpu);
     if (window == nullptr) return true;
     const auto source = ReturnSnapshot(*vcpu, *context);
+    if (diagnostic != nullptr) {
+        diagnostic->rflags = source.rflags; diagnostic->cs = source.cs; diagnostic->ss = source.ss;
+        diagnostic->instruction_length = source.instruction_length; diagnostic->exit_count = source.exit_count;
+        diagnostic->reason = source.reason; diagnostic->shadow_stack = source.shadow_stack;
+        diagnostic->entry_failure = source.entry_failure;
+    }
     const auto input = ReturnInput(*window, *context, source);
     ReturnOps ops{*window, *vcpu, *context, input, binding, source, false};
     NativeReturnMappingPlan plan{};
@@ -159,7 +165,11 @@ bool HandleNativeReturnPreflight(GuestContext* context) {
         diagnostic->mapping_status = static_cast<u32>(mapping); diagnostic->host_cr3 = input.paging.host.cr3;
     }
     if (mapping != NativeReturnMappingStatus::Success) return true;
-    if (diagnostic != nullptr) diagnostic->stage = knhv::NativeStopReturnStage::Proof;
+    if (diagnostic != nullptr) {
+        diagnostic->stage = knhv::NativeStopReturnStage::Proof;
+        diagnostic->proof_reject = NativeReturnProofRejections(prepared, binding, source,
+            reinterpret_cast<u64>(HvNativeReturnPreflightInstruction));
+    }
     if (!PrepareNativeReturnProof(prepared, binding, source, reinterpret_cast<u64>(HvNativeReturnPreflightInstruction))) return true;
     if (diagnostic != nullptr) diagnostic->stage = knhv::NativeStopReturnStage::Identity;
     if (!ops.Identity()) return true;

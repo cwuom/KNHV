@@ -58,6 +58,11 @@ knhv::NativeNestedReleaseDisposition ClassifyNativeNestedExecution(const VcpuCon
 bool IsNativeProcessorReleased(const VcpuContext&);
 bool ReadFrozenNativeStop(u32, u64&); bool MatchesFrozenNativeStop(u32, u64);
 bool HandleNativeReturnPreflight(GuestContext*);
+void HvCall(u64, u64, u64, u64);
+u64 FixtureFlags(); void FixtureDisable(); void FixtureEnable();
+#define __readeflags FixtureFlags
+#define _disable FixtureDisable
+#define _enable FixtureEnable
 ULONG DbgPrintEx(ULONG, ULONG, const char*, ...);
 // keep the hosted DDI bridge consistent with the production logging macro
 #define KNHV_PASSIVE_PRINT(...)                                                \

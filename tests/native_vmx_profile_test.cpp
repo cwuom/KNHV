@@ -134,14 +134,18 @@ void CheckControlQueries(TestState& state) {
 
 void CheckMetadataQueries(TestState& state) {
     auto raw = RawBank();
+    raw.capabilities.vmx_basic = (raw.capabilities.vmx_basic & ~(0x1FFFULL << 32)) | (0x500ULL << 32);
+    Msr(raw, 0x480) = raw.capabilities.vmx_basic;
     NativeVmxMsrBank projected{};
     const bool built = BuildNativeNestedVmxProfile(raw, kGeneration, kCpu,
         projected);
     const u64 basic = Query(projected, 0x480).value;
     Check(state, "native nested BASIC preserves region identity addressing memory type true controls and supported error code reporting",
-        built && basic == (raw.capabilities.vmx_basic &
-            ~((1ULL << 49) | (1ULL << 58))) &&
+        built && basic == ((raw.capabilities.vmx_basic &
+            ~((1ULL << 49) | (1ULL << 58) | (0x1FFFULL << 32))) | (0x1000ULL << 32)) &&
         projected.capabilities.vmx_basic == basic);
+    Check(state, "native nested BASIC reserves a full page for virtual VMCS persistence on small hardware regions",
+        built && ((basic >> 32) & 0x1FFFU) == 4096);
     const u64 expected_misc = (1ULL << 5) | (4ULL << 16) |
         (7ULL << 25) | (1ULL << 30);
     Check(state, "native nested MISC exposes implemented LMA zero length list capacity and four CR3 targets",

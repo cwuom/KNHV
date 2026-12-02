@@ -180,6 +180,7 @@ void RunVpidModelContract(TestState& state);
 void RunWhpModelContract(TestState& state);
 void RunInterruptModelContract(TestState& state);
 void RunNestedEntryContract(TestState& state);
+void RunNestedPersistenceContract(TestState& state);
 void RunArtifactContract(const fs::path& root, const fs::path& driver,
                          TestState& state);
 void RunSignatureContract(const fs::path& driver, bool allow_test_root,

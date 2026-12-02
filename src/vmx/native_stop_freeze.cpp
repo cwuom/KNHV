@@ -239,6 +239,11 @@ void PrintNativeStopFailureDiagnostics(u32 target) {
         stages[static_cast<u32>(preflight.stage)], preflight.mapping_status,
         preflight.guest_cr3, preflight.host_cr3, preflight.rsp, preflight.ssp,
         preflight.handoff_attempt, preflight.proof_phase, preflight.plan_pages);
+    KNHV_PASSIVE_PRINT(
+        "[KNHV] stop proof: proof_reject=0x%X rflags=0x%llX cs=0x%llX ss=0x%llX len=%u "
+        "exits=%u reason=%u shadow=%u entry_fail=%u\n",
+        preflight.proof_reject, preflight.rflags, preflight.cs, preflight.ss, preflight.instruction_length,
+        preflight.exit_count, preflight.reason, preflight.shadow_stack ? 1U : 0U, preflight.entry_failure ? 1U : 0U);
 #else
     UNREFERENCED_PARAMETER(target);
 #endif

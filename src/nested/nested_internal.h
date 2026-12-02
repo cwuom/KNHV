@@ -20,7 +20,15 @@ struct NativeOperandContext {
     NativeEntryDecision (*validate_entry)(void*, const NestedVcpu&, const NestedVmcs12&) = nullptr;
     bool (*read_entry_interruptibility)(void*, u64&) = nullptr;
     NativeInvalidationDisposition (*invalidate)(void*, const NativeInvalidationRequest&) = nullptr;
+    bool (*read_vmcs_region)(void*, u64, void*, u32) = nullptr;
+    bool (*write_vmcs_region)(void*, u64, const void*, u32) = nullptr;
 };
+
+enum class VmcsRegionStorageStatus : u32 { Success, MemoryFailure, InvalidImage };
+VmcsRegionStorageStatus LoadVmcsRegion(const NestedVcpu& vcpu, u64 region,
+    NestedVmcs12& vmcs, NativeOperandContext* operands);
+VmcsRegionStorageStatus StoreVmcsRegion(const NestedVcpu& vcpu,
+    const NestedVmcs12& vmcs, NativeOperandContext* operands);
 
 NestedResult DispatchNestedPreparedWithOperands(NestedEntryCoordinator& owner,
     const VmxInstruction* instruction, NestedEntryTicket& ticket, NativeOperandContext* operands);

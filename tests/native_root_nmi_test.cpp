@@ -177,9 +177,9 @@ void RunNativeRootNmiContract(const fs::path& root, TestState& state) {
         ContainsInOrder(entry, {"hvHostMsrRecovered:", "NATIVE_POISON_GUARD_GP", "add rsp, 8", "iretq"}));
     Check(state, "guest stop refuses nested execution before authorizing a VMCALL that L1 could own",
         ContainsInOrder(stop, {"if (state != VcpuLaunched", "CanReleaseNativeNestedExecution(*vcpu)",
-            "&vcpu->LaunchStage,", "LaunchStageTeardown", "BeginNativeHandoff", "HvCall(HYPERVISOR_MAGIC"}));
+            "&vcpu->LaunchStage,", "LaunchStageTeardown", "BeginNativeHandoff", "InvokeNativeStopCall"}));
     Check(state, "stop callback distinguishes a deferred request from native return despite a clear virtual VMXE view",
-        ContainsInOrder(stop, {"HvCall(HYPERVISOR_MAGIC", "ClassifyNativeStopReturn",
+        ContainsInOrder(stop, {"InvokeNativeStopCall", "ClassifyNativeStopReturn",
             "NativeStopReturnDisposition::Deferred", "NativeStopReturnDisposition::Native", "TeardownQuiesced, 1"}));
 }
 }  // namespace knhv_tests

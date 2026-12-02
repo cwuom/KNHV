@@ -194,6 +194,7 @@ void RunNativeHandoffContract(const fs::path& root, TestState& state) {
     BoundLifecycle(state);
     const auto entry = ReadText(root / "src/asm/vmx_entry.asm", state);
     const auto stop = ReadText(root / "src/vmx/vmx_stop.cpp", state);
+    const auto stop_call = ReadText(root / "src/vmx/native_stop_call.cpp", state);
     const auto marker = ReadText(root / "src/vmx/native_teardown.cpp", state);
     const auto release = ReadText(root / "src/vmx/vmx_teardown_state.cpp", state);
     Check(state, "actual native restore seals and stages a checked virtual CR4 before VMCLEAR",
@@ -203,8 +204,11 @@ void RunNativeHandoffContract(const fs::path& root, TestState& state) {
             "NATIVE_RECORD_CR4_RESTORE r12, r13, rdx, rax", "btc rax, 7", "mov cr3, rax"}));
     Check(state, "actual stop binds a fresh attempt and requires a matching receipt before publishing quiescence",
         ContainsInOrder(stop, {"&vcpu->State, VcpuTearingDown", "BeginNativeHandoff", "&vcpu->TeardownRequest, 1",
-            "HvCall(HYPERVISOR_MAGIC", "IsNativeHandoffRestored", "ClassifyNativeStopReturn", "CancelNativeHandoff",
+            "InvokeNativeStopCall", "IsNativeHandoffRestored", "ClassifyNativeStopReturn", "CancelNativeHandoff",
             "ConfirmNativeHandoffReturn", "&vcpu->TeardownQuiesced, 1"}) && Contains(release, "IsNativeHandoffReturned"));
+    Check(state, "the private stop masks IF before preflight and restores the caller state through SEH",
+        ContainsInOrder(stop_call, {"__readeflags()", "__try", "_disable();", "HvCall(HYPERVISOR_MAGIC",
+            "__finally", "if ((caller_flags & (1ULL << 9)) != 0) _enable();", "else _disable();"}));
     const auto fail_begin = entry.find("teardownReceiptFailed:");
     const auto fail_end = entry.find("teardownVmxoffFailed:", fail_begin);
     const auto failed = fail_begin != std::string::npos && fail_end > fail_begin

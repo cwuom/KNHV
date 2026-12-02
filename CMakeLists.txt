@@ -190,6 +190,7 @@ set(SOURCES
         src/vmx/native_host_bootstrap.cpp
         src/vmx/native_physical_window.cpp
         src/vmx/vmx_stop.cpp
+        src/vmx/native_stop_call.cpp
         src/vmx/vmx_capability_model.cpp
         src/vmx/vmx_probe_preflight.cpp
         src/vmx/vmx_probe_address_capture.cpp
@@ -234,6 +235,7 @@ set(SOURCES
         src/vmx/native_vmx_abort.cpp
         src/vmx/native_host_capability_capture.cpp
         src/nested/nested_vmcs.cpp
+        src/nested/nested_persistence.cpp
         src/nested/native_l2_guest.cpp
         src/nested/native_l2_continue.cpp
         src/nested/native_l2_continue_commit.cpp
@@ -633,6 +635,7 @@ if(KNHV_BUILD_TESTS)
             tests/whp_model_test.cpp
             tests/interrupt_model_test.cpp
             tests/nested_entry_test.cpp
+            tests/nested_persistence_test.cpp
             src/provider/provider_selection.cpp
             src/provider/provider_v2.cpp
             src/provider/owner_observation.cpp
@@ -673,6 +676,7 @@ if(KNHV_BUILD_TESTS)
             src/whp/whp_model.cpp
             src/interrupt/interrupt_model.cpp
             src/nested/nested_vmcs.cpp
+            src/nested/nested_persistence.cpp
             src/nested/vmx_arch_rules.cpp
             src/nested/nested_memory.cpp
             src/nested/guest_memory_walk.cpp
@@ -741,6 +745,7 @@ if(KNHV_BUILD_TESTS)
     endif()
     add_test(NAME KNHV_ContractTests
             COMMAND KNHV_ContractTests --root "${CMAKE_CURRENT_SOURCE_DIR}")
+    include(cmake/NativeReleaseRuntimeTests.cmake)
     add_executable(KNHV_LaunchRuntimeTests
             tests/native_launch_runtime_test.cpp
             src/vmx/native_launch_freeze.cpp
@@ -783,7 +788,12 @@ if(KNHV_BUILD_TESTS)
             first-late-33 first-late-34 first-late-epoch first-late-41 first-late-owner first-late-nmi
             prebarrier-nested prebarrier-l2 prebarrier-diagnostics recovery-fail
             caller-reject binding-reject stale-prebarrier timeout-claimed-race
-            freeze-timeout stale-caller stale-binding)
+            freeze-timeout stale-caller stale-binding
+            peer-drain-armed peer-drain-pending peer-drain-window peer-drain-retry
+            peer-drain-late peer-drain-limit peer-drain-timeout peer-drain-diagnostics
+            peer-drain-observed
+            prebarrier-drain-ticket prebarrier-drain-owner prebarrier-drain-failed
+            prebarrier-drain-l2 prebarrier-drain-diagnostics)
         add_test(NAME "KNHV_LaunchRuntime_${_knhv_launch_case}"
                  COMMAND KNHV_LaunchRuntimeTests "${_knhv_launch_case}")
         set_tests_properties("KNHV_LaunchRuntime_${_knhv_launch_case}" PROPERTIES TIMEOUT 60)

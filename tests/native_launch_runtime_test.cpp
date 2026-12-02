@@ -1,4 +1,5 @@
 #include "native_launch_runtime_fixture/vmm_internal.h"
+#include "native_nmi_drain_fixture.h"
 
 #include <array>
 #include <iostream>
@@ -12,7 +13,7 @@
 #include <chrono>
 
 namespace {
-using Phase = knhv::NativeLaunchPhase;
+using LaunchPhase = knhv::NativeLaunchPhase;
 struct ExpectedPark {};
 constexpr u64 kEntry = 0xFFFF800000010008ULL;
 constexpr u64 kFrame = kEntry - knhv::kNativeLaunchFrameBytes;
@@ -22,7 +23,7 @@ std::string diagnostic_output;
 std::array<VcpuContext, 2> cpus;
 std::array<TargetLaunchDpcWork, 2> work;
 std::array<std::array<u32, 2>, 2> vmcs_regions{};
-alignas(16) GuestContext context;
+alignas(64) GuestContext context;
 std::map<u64, u64> vmcs;
 thread_local u32 local_cpu = 0;
 thread_local int irql = DISPATCH_LEVEL;
@@ -30,12 +31,20 @@ int checks = 0, failures = 0, api_calls = 0, api_returns = 0, aborts = 0;
 int inner_calls = 0, retargets = 0, observations = 0, nmis = 0;
 int source_validations = 0, source_releases = 0;
 int vmcs_reads = 0;
+int peer_drain_exits = 0;
+bool peer_drain_local = true;
 bool source_retained = true;
 bool cet_hook = false, callback_returned_before_join = false;
 std::atomic<bool> peer_expiring{false}, target_entered{false}, peer_paused{false};
 bool PrebarrierFailure() { return scenario.rfind("prebarrier-", 0) == 0 || scenario == "stale-prebarrier"; }
 bool CallerFailure() { return scenario == "caller-reject" || scenario == "stale-caller"; }
 bool BindingFailure() { return scenario == "binding-reject" || scenario == "stale-binding"; }
+bool DrainScenario() { return scenario.rfind("peer-drain-", 0) == 0 || scenario.rfind("prebarrier-drain-", 0) == 0; }
+bool DrainFailure() { return scenario == "peer-drain-limit" || scenario == "peer-drain-timeout" || scenario == "peer-drain-diagnostics"; }
+NativeNmiDrainFixture PeerNmi() {
+    return {*NativeRootNmiControl(cpus[1]), *NativeNmiDeliveryState(cpus[1]),
+        MakeNativeNmiBinding(cpus[1], 1, cpus[1].entry.sequence)};
+}
 void WaitFor(const std::atomic<bool>& flag) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!flag.load()) {
@@ -103,7 +112,7 @@ void SetExit() {
     }
 }
 void Initialize() {
-    g_ProcessorCount = scenario == "two-cpu" || scenario == "released-peer" || PrebarrierFailure() ||
+    g_ProcessorCount = scenario == "two-cpu" || DrainScenario() || scenario == "released-peer" || PrebarrierFailure() ||
         scenario == "timeout-claimed-race" || scenario == "freeze-timeout" ? 2U : 1U;
     for (u32 cpu = 0; cpu < g_ProcessorCount; ++cpu) {
         auto& vcpu = cpus[cpu];
@@ -118,14 +127,38 @@ void Initialize() {
         vcpu.VmcsCurrent = cpu == 0 ? VmcsCurrentStateActive : VmcsCurrentStateNone;
         vcpu.NativeLaunchPrepared.ready = cpu == 0;
         (void)knhv::InitializeNativeVmEntryControl(vcpu.entry, reinterpret_cast<u64>(&vcpu), vcpu.VmcsPhys);
+        new (NativeRootNmiControl(vcpu)) knhv::NativeRootNmiControl{};
+        new (NativeNmiDeliveryState(vcpu)) knhv::NativeNmiDelivery{};
+        const auto nmi_binding = MakeNativeNmiBinding(vcpu, cpu, 0);
+        Check("NMI capture owner initializes", knhv::InitializeNativeRootNmiControl(*NativeRootNmiControl(vcpu),
+            nmi_binding.owner, nmi_binding.idt_base, cpu));
+        Check("NMI delivery owner initializes", knhv::InitializeNativeNmiDelivery(*NativeNmiDeliveryState(vcpu), nmi_binding));
         auto& task = work[cpu];
         task.ProcessorIndex = cpu; task.Target.Number = static_cast<BYTE>(cpu);
         task.Generation = 1; task.State = TargetWorkExecuting; task.DpcQueued = 1;
         task.ObservedIrql = DISPATCH_LEVEL; task.ObservedProcessorTag = static_cast<LONG>(cpu);
     }
-    if (scenario == "two-cpu") {
+    if (scenario == "two-cpu" || DrainScenario()) {
         cpus[1].State = VcpuLaunched; cpus[1].LaunchStage = LaunchStageGuestActive;
         cpus[1].VmcsCurrent = VmcsCurrentStateActive;
+    }
+    if (DrainScenario()) {
+        auto nmi = PeerNmi();
+        Check("guest NMI window capabilities were sealed before launch", nmi.Seal());
+        if (scenario != "peer-drain-late" && scenario != "peer-drain-window") nmi.capture.pending = 1;
+        if (scenario == "peer-drain-window") nmi.delivery.window_armed = 1;
+        if (scenario != "peer-drain-pending" && scenario != "peer-drain-late" &&
+            scenario != "peer-drain-window" && scenario != "peer-drain-limit" && scenario != "peer-drain-timeout")
+            Check("real prepare publishes a pending NMI attempt", nmi.Prepare() == knhv::NativeNmiDeliveryResult::Armed);
+        if (scenario == "peer-drain-retry") {
+            nmi.entry = 0; nmi.vectoring = 0x80000202;
+            Check("real vectoring observation requests retry", knhv::ObserveNativeNmiDelivery(
+                nmi, nmi.delivery, nmi.binding, 10) == knhv::NativeNmiDeliveryResult::Retry);
+        }
+        if (scenario == "prebarrier-drain-ticket") ++nmi.delivery.armed_attempt;
+        if (scenario == "prebarrier-drain-owner") ++nmi.delivery.owner;
+        if (scenario == "prebarrier-drain-failed") nmi.delivery.phase = knhv::NativeNmiDeliveryPhase::Failed;
+        if (scenario == "prebarrier-drain-diagnostics") cpus[1].VmcsWriteFailed = 1;
     }
     if (scenario == "released-peer") { cpus[1].State = VcpuStopped; cpus[1].TeardownQuiesced = 1; }
     if (scenario == "prebarrier-reject") cpus[1].State = VcpuParked;
@@ -150,6 +183,7 @@ u64 FixtureReadCr4() { return kRootCr4; }
 u64 FixtureReadCr3() { return 0x9000; }
 u64 GetIdtBase() { return cpus[local_cpu].VmxHostIdtBase; }
 u64 FixtureTicks() {
+    if (scenario == "peer-drain-timeout" && local_cpu == 1 && peer_drain_exits != 0) return 100 + (1ULL << 30);
     if (scenario == "freeze-timeout" && irql == IPI_LEVEL) return 100 + (1ULL << 30);
     if (scenario == "timeout-claimed-race" && irql == IPI_LEVEL) {
         if (local_cpu == 0) WaitFor(peer_expiring);
@@ -165,6 +199,16 @@ void FixturePause() {
     if (scenario == "timeout-claimed-race" && local_cpu == 1 && target_entered.load()) peer_paused.store(true);
     std::this_thread::yield();
 }
+void FixtureCpuid(int registers[4], int leaf, int subleaf) {
+    for (int i = 0; i < 4; ++i) registers[i] = 0;
+    peer_drain_local = peer_drain_local && local_cpu == 1 && irql == IPI_LEVEL && leaf == 0 && subleaf == 0 && inner_calls == 0;
+    ++peer_drain_exits;
+    auto nmi = PeerNmi();
+    nmi.primary = nmi.delivery.window_armed != 0 ? knhv::kNativeRootNmiWindow : 0;
+    if (scenario == "peer-drain-limit" || scenario == "peer-drain-timeout") nmi.blocking = 1;
+    (void)nmi.Exit();
+    if (scenario == "peer-drain-diagnostics") cpus[1].VmcsWriteFailed = 1;
+}
 void* FixtureReturnAddress() { return reinterpret_cast<void*>(kEntry); }
 void FixtureDisable() { throw ExpectedPark{}; }
 u32 CurrentProcessorIndex() { return local_cpu; }
@@ -176,6 +220,7 @@ void KeGetCurrentProcessorNumberEx(PROCESSOR_NUMBER* p) { *p = {}; p->Number = s
 ULONG KeGetProcessorIndexFromNumber(const PROCESSOR_NUMBER* p) { return p->Number; }
 ULONG_PTR KeIpiGenericCall(ULONG_PTR (*callback)(ULONG_PTR), ULONG_PTR epoch) {
     ++api_calls;
+    if (scenario == "peer-drain-late") NativeRootNmiControl(cpus[1])->pending = 1;
     const int previous_irql = irql;
     irql = IPI_LEVEL;
     std::thread peer;
@@ -184,9 +229,9 @@ ULONG_PTR KeIpiGenericCall(ULONG_PTR (*callback)(ULONG_PTR), ULONG_PTR epoch) {
     catch (...) { if (peer.joinable()) peer.join(); throw; }
     if (peer.joinable()) peer.join();
     Check("actual callback has returned before the API reports join",
-        cpus[0].NativeLaunch.phase == Phase::GuestReturned ||
-        cpus[0].NativeLaunch.phase == Phase::NativeReturned || cpus[0].NativeLaunch.phase == Phase::Rejected ||
-        (scenario == "freeze-timeout" && cpus[0].NativeLaunch.phase == Phase::Bound));
+        cpus[0].NativeLaunch.phase == LaunchPhase::GuestReturned ||
+        cpus[0].NativeLaunch.phase == LaunchPhase::NativeReturned || cpus[0].NativeLaunch.phase == LaunchPhase::Rejected ||
+        ((scenario == "freeze-timeout" || DrainFailure()) && cpus[0].NativeLaunch.phase == LaunchPhase::Bound));
     callback_returned_before_join = true;
     ++api_returns; irql = previous_irql;
     return 0;
@@ -199,13 +244,28 @@ bool IsNativeProcessorReleased(VcpuContext& vcpu) {
         (vcpu.State == VcpuStopped && vcpu.TeardownQuiesced == 1));
 }
 bool CanReleaseNativeNestedEntry(const VcpuContext& vcpu) {
+    if (&vcpu == &cpus[1] && DrainScenario()) {
+        const auto nmi = PeerNmi();
+        return knhv::CanReleaseNativeRootNmiControl(nmi.capture, nmi.binding.owner, nmi.binding.idt_base, 1) &&
+            knhv::CanReleaseNativeNmiDelivery(nmi.delivery, nmi.binding);
+    }
     return scenario != "prebarrier-nested" || &vcpu != &cpus[1];
 }
 const char* NativeNestedReleaseFailure(const VcpuContext& vcpu) {
     return CanReleaseNativeNestedEntry(vcpu) ? nullptr : "nmi-delivery";
 }
 bool CanReleaseNativeL2Probe(const VcpuContext& vcpu) {
-    return scenario != "prebarrier-l2" || &vcpu != &cpus[1];
+    return (scenario != "prebarrier-l2" && scenario != "prebarrier-drain-l2") || &vcpu != &cpus[1];
+}
+bool CanDrainNativeLaunchPeerNmi(const VcpuContext& vcpu, u32 cpu) {
+    const bool needs_drain = DrainScenario() && cpu == 1 && &vcpu == &cpus[1] &&
+        knhv::NeedsNativeNmiDrain(*NativeRootNmiControl(vcpu), *NativeNmiDeliveryState(vcpu),
+            MakeNativeNmiBinding(vcpu, cpu, vcpu.entry.sequence));
+    if (needs_drain && scenario == "peer-drain-observed" && local_cpu == 1 && irql == IPI_LEVEL) {
+        auto nmi = PeerNmi();
+        (void)nmi.Exit();
+    }
+    return needs_drain;
 }
 bool ArmNativeLaunchRecovery(VcpuContext&, const knhv::NativeLaunchFrameSource&) { return scenario != "recovery-fail"; }
 bool BeginNativeLaunchRecovery(VcpuContext&) { return false; }
@@ -213,7 +273,7 @@ bool ValidateFrozenNativeLaunchSource(VcpuContext& vcpu, knhv::NativeLaunchStack
     ++source_validations;
     Check("source mapping checks run on the claimed physical target",
         local_cpu == 0 && irql == IPI_LEVEL && MatchesFrozenNativeLaunch(0, guard.epoch) &&
-        vcpu.NativeLaunch.phase == Phase::Bound);
+        vcpu.NativeLaunch.phase == LaunchPhase::Bound);
     if (scenario == "source-guard-outside") guard.high = kEntry - 1;
     if (scenario == "source-guard-epoch") ++guard.epoch;
     if (scenario == "source-guard-budget") guard.required_bytes = knhv::kNativeLaunchMinimumStack;
@@ -222,8 +282,8 @@ bool ValidateFrozenNativeLaunchSource(VcpuContext& vcpu, knhv::NativeLaunchStack
 }
 bool CanReleaseNativeLaunchSource(const VcpuContext& vcpu) {
     return !NativeLaunchFreezeHeld() &&
-        (vcpu.NativeLaunch.phase == Phase::Idle || vcpu.NativeLaunch.phase == Phase::Joined ||
-         vcpu.NativeLaunch.phase == Phase::Cancelled);
+        (vcpu.NativeLaunch.phase == LaunchPhase::Idle || vcpu.NativeLaunch.phase == LaunchPhase::Joined ||
+         vcpu.NativeLaunch.phase == LaunchPhase::Cancelled);
 }
 bool ReleaseNativeLaunchSource(VcpuContext& vcpu) {
     ++source_releases;
@@ -302,7 +362,7 @@ extern "C" void AbortHvLaunch(u64) {
     cpus[0].VmcsCurrent = VmcsCurrentStateNone;
 }
 extern "C" void MarkCurrentVcpuRunning() {
-    Check("the real return receipt precedes MarkRunning", cpus[0].NativeLaunch.phase == Phase::GuestReturned);
+    Check("the real return receipt precedes MarkRunning", cpus[0].NativeLaunch.phase == LaunchPhase::GuestReturned);
     if (scenario == "nmi-before-mark") ObserveNmi();
     if (scenario != "missing-mark") cpus[0].LaunchStage = LaunchStageGuestActive;
     if (scenario == "nmi-after-mark") ObserveNmi();
@@ -354,7 +414,7 @@ extern "C" ULONG_PTR EnablePreparedHvCallback(ULONG_PTR epoch) {
         const bool accepted = scenario == "first-late-33" || scenario == "first-late-34" || scenario == "first-late-nmi";
         Check("late diagnostics require the exact authorized attempt", cpus[0].LastExitReasonRaw == (accepted ? first.raw : 0));
         Check("late dispatch never reads candidate guest VMCS state", vmcs_reads == 0);
-        Check("late source remains owned for recovery", source_retained && cpus[0].NativeLaunch.phase == Phase::Armed &&
+        Check("late source remains owned for recovery", source_retained && cpus[0].NativeLaunch.phase == LaunchPhase::Armed &&
             !cpus[0].NativeFirstExitCanonical.ready && !CanReleaseNativeFirstExitState(cpus[0]));
         cpus[0].State = VcpuFailed; cpus[0].VmcsCurrent = VmcsCurrentStateNone;
         Check("software release alone cannot retire a late source", !CanReleaseNativeFirstExitState(cpus[0]));
@@ -417,14 +477,14 @@ extern "C" ULONG_PTR EnablePreparedHvCallback(ULONG_PTR epoch) {
     if (scenario == "fatal-tail") context.HaltVm = 1;
     CompleteFrozenNativeLaunchExit(cpus[0], context);
     if (context.HaltVm != 0) throw ExpectedPark{};
-    Check("the actual receipt consumer sealed resume readiness", cpus[0].NativeLaunch.phase == Phase::ResumeReady);
+    Check("the actual receipt consumer sealed resume readiness", cpus[0].NativeLaunch.phase == LaunchPhase::ResumeReady);
     return 0;
 }
 
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
     scenario = argv[1];
-    const std::array<const char*, 63> scenarios{"happy", "nmi-before-receipt", "nmi-before-publication",
+    const char* scenarios[]{"happy", "nmi-before-receipt", "nmi-before-publication",
         "nmi-before-mark", "nmi-after-mark", "bad-source", "fatal-tail", "missing-mark", "retarget-fail",
         "frame-reject", "early-abort", "stack-budget", "prebarrier-reject", "two-cpu", "released-peer",
         "nmi-high-before-receipt", "nmi-high-before-publication", "thunk-high-reject",
@@ -437,7 +497,10 @@ int main(int argc, char** argv) {
         "first-late-33", "first-late-34", "first-late-epoch", "first-late-41", "first-late-owner", "first-late-nmi",
         "prebarrier-nested", "prebarrier-l2", "prebarrier-diagnostics", "recovery-fail",
         "caller-reject", "binding-reject", "stale-prebarrier", "timeout-claimed-race", "freeze-timeout",
-        "stale-caller", "stale-binding"};
+        "stale-caller", "stale-binding", "peer-drain-armed", "peer-drain-pending", "peer-drain-window",
+        "peer-drain-retry", "peer-drain-late", "peer-drain-limit", "peer-drain-timeout", "peer-drain-diagnostics",
+        "prebarrier-drain-ticket", "prebarrier-drain-owner", "prebarrier-drain-failed",
+        "prebarrier-drain-l2", "prebarrier-drain-diagnostics", "peer-drain-observed"};
     bool recognized = false;
     for (const auto* name : scenarios) recognized = recognized || scenario == name;
     if (!recognized) return 2;
@@ -457,6 +520,16 @@ int main(int argc, char** argv) {
     }
     bool parked = false;
     try { RunPreparedNativeLaunchFrozen(); } catch (const ExpectedPark&) { parked = true; }
+    if (DrainScenario()) {
+        Check("only the peer issues drain exits before target launch", peer_drain_local);
+        if (PrebarrierFailure()) Check("invalid drain admission prevents broadcast and exits", api_calls == 0 && peer_drain_exits == 0);
+        else if (DrainFailure()) Check("failed drain never invokes the target", inner_calls == 0 &&
+            retargets == 0 && source_validations == 0 &&
+            peer_drain_exits == (scenario == "peer-drain-limit" ? 32 : 1));
+        else Check("the peer retires its real NMI receipt before target launch", CanReleaseNativeNestedEntry(cpus[1]) &&
+            inner_calls == 1 && peer_drain_exits == ((scenario == "peer-drain-pending" || scenario == "peer-drain-retry" ||
+                scenario == "peer-drain-late") ? 2 : scenario == "peer-drain-observed" ? 0 : 1));
+    }
     const bool expect_park = scenario == "bad-source" || scenario == "fatal-tail" ||
         scenario == "missing-mark" || scenario == "thunk-high-reject" || scenario == "source-release-fail" ||
         (scenario.rfind("attempt-", 0) == 0 && scenario.rfind("attempt-prepare-", 0) != 0);
@@ -468,7 +541,7 @@ int main(int argc, char** argv) {
         scenario == "source-reject" || scenario == "source-guard-outside" ||
         scenario == "source-guard-epoch" || scenario == "source-guard-budget" ||
         scenario.rfind("attempt-prepare-", 0) == 0 || scenario == "first-arm-root" || scenario == "recovery-fail" ||
-        CallerFailure() || BindingFailure() || scenario == "freeze-timeout";
+        CallerFailure() || BindingFailure() || scenario == "freeze-timeout" || DrainFailure();
     Check("park outcome agrees with the requested fault", parked == expected_park);
     if (!parked) {
         const int saved_irql = irql;
@@ -484,7 +557,7 @@ int main(int argc, char** argv) {
         } else {
             Check("an unresolved operation retains the actual claim", NativeLaunchFreezeHeld());
             Check("park cannot fabricate API join or cleanup", api_returns == 0 && aborts == 0 && source_releases == 0);
-            Check("park does not publish Joined", cpus[0].NativeLaunch.phase != Phase::Joined);
+            Check("park does not publish Joined", cpus[0].NativeLaunch.phase != LaunchPhase::Joined);
         }
     } else {
         Check("joined or unbroadcast completion releases source mappings once", source_releases == 1 && !source_retained);
@@ -499,13 +572,13 @@ int main(int argc, char** argv) {
             Check("native failure stays distinct from guest success", before_binding ||
                 cpus[0].NativeLaunch.result == knhv::NativeLaunchResult::NativeFailure);
             Check("only an actual broadcast return produces Joined",
-                before_binding ? (cpus[0].NativeLaunch.phase == Phase::Idle || cpus[0].NativeLaunch.phase == Phase::Joined) && api_calls == 0 :
-                PrebarrierFailure() ? cpus[0].NativeLaunch.phase == Phase::Cancelled && api_calls == 0 :
-                cpus[0].NativeLaunch.phase == Phase::Joined && api_returns == 1);
+                before_binding ? (cpus[0].NativeLaunch.phase == LaunchPhase::Idle || cpus[0].NativeLaunch.phase == LaunchPhase::Joined) && api_calls == 0 :
+                PrebarrierFailure() ? cpus[0].NativeLaunch.phase == LaunchPhase::Cancelled && api_calls == 0 :
+                cpus[0].NativeLaunch.phase == LaunchPhase::Joined && api_returns == 1);
         } else {
             Check("guest success never calls Abort", aborts == 0);
             Check("actual receipt and API return produce guest Joined", observations == 1 && api_returns == 1 &&
-                callback_returned_before_join && cpus[0].NativeLaunch.phase == Phase::Joined &&
+                callback_returned_before_join && cpus[0].NativeLaunch.phase == LaunchPhase::Joined &&
                 cpus[0].NativeLaunch.result == knhv::NativeLaunchResult::Guest);
             Check("the successful CPU is guest active", cpus[0].LaunchStage == LaunchStageGuestActive);
             Check("canonical admission survives API join and other CPU epochs", HasNativeFirstExitCanonicalRoot(cpus[0]));
@@ -524,6 +597,7 @@ int main(int argc, char** argv) {
         PrintNativeLaunchFailureDiagnostics(0);
         if (native_failure) {
             const char* expected_stage = PrebarrierFailure() ? "stage=prebarrier-eligibility" :
+                DrainFailure() ? "stage=peer-nmi-drain" :
                 CallerFailure() ? "stage=caller" :
                 BindingFailure() ? "stage=binding" :
                 scenario == "freeze-timeout" ? "stage=freeze-cancelled" :
@@ -535,6 +609,15 @@ int main(int argc, char** argv) {
                 scenario == "first-arm-root" ? "stage=first-exit" : "stage=inner-return";
             Check("the original rejected branch remains observable after cleanup",
                 diagnostic_output.find(expected_stage) != std::string::npos);
+            if (DrainFailure()) Check("failure preserves the final NMI snapshot and drain count",
+                diagnostic_output.find("launch NMI:") != std::string::npos &&
+                diagnostic_output.find(scenario == "peer-drain-limit" ?
+                    "phase=0 pending=1 event=0 attempt=0 armed=0 window=1 drain=32" :
+                    scenario == "peer-drain-timeout" ? "phase=0 pending=1 event=0 attempt=0 armed=0 window=1 drain=1" :
+                    "phase=0 pending=0 event=1 attempt=1 armed=0 window=0 drain=1") != std::string::npos);
+            if (DrainFailure()) Check("failed peer never publishes eligibility or a target receipt",
+                diagnostic_output.find("eligible=0x1") != std::string::npos &&
+                diagnostic_output.find("returned=0 succeeded=0") != std::string::npos);
             if (scenario == "source-reject") Check("source failure survives source record clearing",
                 diagnostic_output.find("source_failure=9") != std::string::npos);
             if (PrebarrierFailure()) Check("the first rejecting peer is reported without a broadcast",

@@ -11,12 +11,16 @@
 #include "../src/vmx/native_stop_freeze.cpp"
 #pragma warning(pop)
 #include "../src/vmx/native_return_preflight.cpp"
+#include "../src/vmx/native_stop_call.cpp"
 
 namespace {
 int failures = 0;
 u32 current_cpu = 0, current_irql = 0, callback_count = 0, broadcast_count = 0;
 u32 fault = 0, eligibility_calls = 0, physical_checks = 0, fail_physical_check = 0;
 u64 tsc = 0;
+u64 caller_flags = 2;
+u32 disable_calls = 0, enable_calls = 0;
+bool call_exception = false, force_enable = false, bypass_stop_call = false;
 bool topology = true, callback_native = false, invoke_preflight = false;
 std::string output;
 u32 print_calls = 0, filtered_calls = 0;
@@ -35,6 +39,8 @@ void Reset() {
     current_cpu = current_irql = callback_count = broadcast_count = fault = eligibility_calls = 0;
     physical_checks = fail_physical_check = 0;
     tsc = 0; topology = true; callback_native = invoke_preflight = false; output.clear();
+    caller_flags = 2; disable_calls = enable_calls = 0;
+    call_exception = force_enable = bypass_stop_call = false;
     print_calls = filtered_calls = wrong_component_calls = non_error_calls = 0;
     vcpus = {}; guest_frame = {}; window = {}; tables.clear();
     g_VcpuData = vcpus.data(); g_ProcessorCount = 1; g_HvLifecycle = kHvLifecycleStopping;
@@ -66,6 +72,11 @@ void Print(u32 target = 0) {
         Check("failure evidence is visible with the default filter", non_error_calls == previous_non_error);
     }
 }
+bool StopCallRaises() {
+    __try { InvokeNativeStopCall(); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { return true; }
+    return false;
+}
 void RunCases() {
     Reset();
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "hidden");
@@ -87,6 +98,28 @@ void RunCases() {
     ResetNativeStopFailureDiagnostics(0); output.clear(); Print();
     Check("a worker that never enters freeze cannot reuse old evidence",
         output.find("unavailable=1") != std::string::npos && output.find("preflight=") == std::string::npos);
+    for (const u64 entry_flags : {2ULL, 0x202ULL}) {
+        Reset(); invoke_preflight = true; caller_flags = entry_flags;
+        Check("private stop clears IF before the real proof adapter",
+            !RunFrozenNativeStop(0) && guest_frame.Rax == 1 &&
+            (vcpus[0].NativeReturnProof.preflight.rflags & 0x200U) == 0);
+        Check("successful private stop restores caller IF", caller_flags == entry_flags);
+        Reset(); invoke_preflight = true; caller_flags = entry_flags; tables[0x4000][1] = 0;
+        Check("mapping deferral still returns", !RunFrozenNativeStop(0) && guest_frame.Rax == 0);
+        Check("mapping deferral restores caller IF", caller_flags == entry_flags);
+        Reset(); caller_flags = entry_flags; call_exception = force_enable = true;
+        Check("stop SEH propagates to its caller", StopCallRaises());
+        Check("stop SEH restores caller IF", caller_flags == entry_flags);
+    }
+    Reset(); invoke_preflight = bypass_stop_call = true; caller_flags = 0x202;
+    Check("direct IF enabled preflight remains rejected",
+        !RunFrozenNativeStop(0) && guest_frame.Rax == 0 &&
+        g_StopDiagnostics[0].preflight.stage == knhv::NativeStopReturnStage::Proof);
+    Print();
+    Check("IF rejection records its precise proof predicate",
+        output.find("proof_reject=0x200") != std::string::npos);
+    Check("IF rejection records architectural source fields",
+        output.find("rflags=0x202 cs=0x10 ss=0x18 len=3") != std::string::npos);
     Reset(); invoke_preflight = true; tables[0x4000][1] = 0;
     Check("missing owned stack mapping remains rejected", !RunFrozenNativeStop(0) && guest_frame.Rax == 0);
     Print(); Check("mapping status is reported", output.find("preflight=mapping") != std::string::npos);
@@ -174,7 +207,8 @@ ULONG_PTR StopHvCallback(ULONG_PTR) {
         if (fault == 3) v.has_entry = false;
         if (fault == 4) window.ready = 0;
         if (fault == 5) v.NativeReturnProof.phase = knhv::NativeReturnProofPhase::Prepared;
-        HandleNativeReturnPreflight(&guest_frame);
+        if (bypass_stop_call) HvCall(HYPERVISOR_MAGIC, VMCALL_UNLOAD, 0, 0);
+        else InvokeNativeStopCall();
         knhv::CancelNativeHandoff(v.NativeHandoff, binding);
         v.State = VcpuLaunched; v.LaunchStage = LaunchStageGuestActive; v.TeardownRequest = 0;
     }
@@ -184,6 +218,18 @@ ULONG_PTR StopHvCallback(ULONG_PTR) {
 bool CanReleaseNativeNestedExecution(const VcpuContext& v) { ++eligibility_calls; return v.nested == knhv::NativeNestedReleaseDisposition::Released; }
 knhv::NativeNestedReleaseDisposition ClassifyNativeNestedExecution(const VcpuContext& v) { ++eligibility_calls; return v.nested; }
 bool IsNativeProcessorReleased(const VcpuContext& v) { return v.native; }
+u64 FixtureFlags() { return caller_flags; }
+void FixtureDisable() { ++disable_calls; caller_flags &= ~0x200ULL; }
+void FixtureEnable() { ++enable_calls; caller_flags |= 0x200ULL; }
+void HvCall(u64 magic, u64 command, u64 arg1, u64 arg2) {
+    Check("private call arguments preserved",
+        magic == HYPERVISOR_MAGIC && command == VMCALL_UNLOAD && arg1 == 0 && arg2 == 0);
+    if (force_enable) FixtureEnable();
+    if (call_exception) RaiseException(0xE0424242, 0, 0, nullptr);
+    guest_frame.Rflags = caller_flags;
+    vcpus[0].LastRflags = caller_flags;
+    HandleNativeReturnPreflight(&guest_frame);
+}
 u64 FixtureTsc() { return ++tsc; }
 u64 FixtureCr0() { return 0x80010033; } u64 FixtureCr3() { return 0x1000; } u64 FixtureCr4() { return 0x20; }
 u64 FixtureMsr(u32 msr) { return msr == MSR_IA32_EFER ? 0xD01 : 0; }

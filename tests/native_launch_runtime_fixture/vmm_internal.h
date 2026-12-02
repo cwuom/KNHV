@@ -12,6 +12,7 @@
 #include "knhv_native_launch_retarget.h"
 #include "knhv_native_first_exit.h"
 #include "knhv_native_launch_source.h"
+#include "knhv_native_nmi_drain.h"
 
 using knhv::u8;
 using knhv::u32;
@@ -51,6 +52,7 @@ struct TargetLaunchDpcWork {
     volatile LONG TimedOut = 0, ObservedIrql = 0, ObservedProcessorTag = 0;
 };
 struct VcpuContext {
+    alignas(64) u8 nmi_idt[knhv::kNativeNmiDeliveryOffset + sizeof(knhv::NativeNmiDelivery)]{};
     void* VmcsVirt = nullptr;
     u64 VmcsPhys = 0, HostStackTop = 0;
     void* HostStack = nullptr;
@@ -104,6 +106,8 @@ u64 FixtureTicks();
 void* FixtureReturnAddress();
 void FixtureDisable();
 void FixturePause();
+void FixtureCpuid(int registers[4], int leaf, int subleaf);
+#define __cpuidex FixtureCpuid
 #define __readcr4 FixtureReadCr4
 #define __readcr3 FixtureReadCr3
 #define __rdtsc FixtureTicks
@@ -126,6 +130,17 @@ bool IsNativeProcessorReleased(VcpuContext& vcpu);
 bool CanReleaseNativeNestedEntry(const VcpuContext& vcpu);
 const char* NativeNestedReleaseFailure(const VcpuContext& vcpu);
 bool CanReleaseNativeL2Probe(const VcpuContext& vcpu);
+bool CanDrainNativeLaunchPeerNmi(const VcpuContext& vcpu, u32 cpu);
+inline knhv::NativeRootNmiControl* NativeRootNmiControl(const VcpuContext& vcpu) {
+    return reinterpret_cast<knhv::NativeRootNmiControl*>(const_cast<u8*>(vcpu.nmi_idt) + knhv::kNativeRootNmiOffset);
+}
+inline knhv::NativeNmiDelivery* NativeNmiDeliveryState(const VcpuContext& vcpu) {
+    return reinterpret_cast<knhv::NativeNmiDelivery*>(const_cast<u8*>(vcpu.nmi_idt) + knhv::kNativeNmiDeliveryOffset);
+}
+inline knhv::NativeNmiBinding MakeNativeNmiBinding(const VcpuContext& vcpu, u32 cpu, u64 sequence) {
+    return {reinterpret_cast<u64>(&vcpu), reinterpret_cast<u64>(vcpu.nmi_idt), vcpu.VmcsPhys,
+        vcpu.HostStackTop - VMEXIT_FRAME_SIZE, cpu, sequence};
+}
 u64 HvVmPtrSt(u64* current);
 inline bool VmxOk(u64 flags) { return (flags & 0x41) == 0; }
 inline const knhv::NativeVmEntryControl* NativeEntryControl(const VcpuContext& vcpu) { return &vcpu.entry; }

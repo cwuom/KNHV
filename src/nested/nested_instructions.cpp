@@ -301,7 +301,8 @@ NestedResult EmulateVmxoff(NestedVcpu* vcpu,
     return nested_internal::MakeSuccess(NestedAction::ResumeL1, length);
 }
 
-NestedVmcs12* AllocateVmcs(NestedVcpu* vcpu, u64 region_gpa) {
+NestedVmcs12* AllocateVmcs(NestedVcpu* vcpu, u64 region_gpa,
+    nested_internal::NativeOperandContext* operands, nested_internal::VmcsRegionStorageStatus& storage) {
     NestedVmcs12* free_vmcs = nullptr;
     for (u32 index = 0; index < kNestedVmcsSlots; ++index) {
         NestedVmcs12* vmcs = &vcpu->vmcs[index];
@@ -311,12 +312,8 @@ NestedVmcs12* AllocateVmcs(NestedVcpu* vcpu, u64 region_gpa) {
         if (free_vmcs == nullptr && vmcs->allocated == 0) free_vmcs = vmcs;
     }
     if (free_vmcs == nullptr) return nullptr;
-    *free_vmcs = {};
-    free_vmcs->allocated = 1;
-    free_vmcs->region_gpa = region_gpa;
-    free_vmcs->revision =
-        vcpu->capabilities.vmx_revision & kNestedVmxRevisionMask;
-    free_vmcs->state = Vmcs12State::Clear;
+    storage = nested_internal::LoadVmcsRegion(*vcpu, region_gpa, *free_vmcs, operands);
+    if (storage != nested_internal::VmcsRegionStorageStatus::Success) return nullptr;
     ++vcpu->vmcs_count;
     return free_vmcs;
 }
@@ -339,13 +336,17 @@ NestedResult EmulateVmclear(NestedVcpu* vcpu,
                       ? kErrorVmclearVmxonPointer : kErrorVmclearInvalidAddress,
             length);
     }
-    NestedVmcs12* vmcs = AllocateVmcs(vcpu, region_gpa);
-    if (vmcs == nullptr) {
-        return nested_internal::MakeVmfail(
-            vcpu, HvStatus::CapabilityMismatch, kErrorInvalidOperand, length);
+    NestedVmcs12* vmcs = nested_internal::FindVmcs(vcpu, region_gpa);
+    if (vmcs != nullptr) {
+        if (nested_internal::StoreVmcsRegion(*vcpu, *vmcs, operands) !=
+            nested_internal::VmcsRegionStorageStatus::Success) {
+            if (operands != nullptr && operands->failed) return NativeOperandFailure(length);
+            return nested_internal::MakeResult(HvStatus::RecoveryRequired,
+                NestedAction::QuarantineSession, 0, length, 0, 0);
+        }
+        *vmcs = {};
+        --vcpu->vmcs_count;
     }
-    vmcs->state = Vmcs12State::Clear;
-    vmcs->active = 0;
     if (vcpu->current_vmcs_gpa == region_gpa) vcpu->current_vmcs_gpa = ~0ULL;
     return nested_internal::MakeSuccess(NestedAction::ResumeL1, length);
 }
@@ -372,8 +373,13 @@ NestedResult EmulateVmptrld(NestedVcpu* vcpu,
                       ? kErrorVmptrldRevision : kErrorVmptrldInvalidAddress,
             length);
     }
-    NestedVmcs12* vmcs = AllocateVmcs(vcpu, region_gpa);
+    auto storage = nested_internal::VmcsRegionStorageStatus::Success;
+    NestedVmcs12* vmcs = AllocateVmcs(vcpu, region_gpa, operands, storage);
     if (vmcs == nullptr) {
+        if (operands != nullptr && operands->failed) return NativeOperandFailure(length);
+        if (storage != nested_internal::VmcsRegionStorageStatus::Success)
+            return nested_internal::MakeResult(HvStatus::RecoveryRequired,
+                NestedAction::QuarantineSession, 0, length, 0, 0);
         return nested_internal::MakeVmfail(
             vcpu, HvStatus::CapabilityMismatch, kErrorInvalidOperand, length);
     }

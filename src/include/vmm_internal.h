@@ -18,6 +18,7 @@
 #include "knhv_native_root_nmi.h"
 #include "knhv_native_nmi_delivery.h"
 #include "knhv_native_nmi_window.h"
+#include "knhv_native_nmi_drain.h"
 #include "knhv_native_nmi_kick.h"
 #include "knhv_native_nmi_injection.h"
 #include "knhv_native_nmi_guard.h"
@@ -708,6 +709,23 @@ inline const char* NativeRootNmiReleaseFailure(const VcpuContext& vcpu) {
 }
 inline bool CanReleaseNativeRootNmi(const VcpuContext& vcpu) {
     return NativeRootNmiReleaseFailure(vcpu) == nullptr;
+}
+inline bool CanDrainNativeLaunchPeerNmi(const VcpuContext& vcpu, u32 cpu) {
+    const auto* capture = NativeRootNmiControl(vcpu);
+    const auto* entry = NativeEntryControl(vcpu);
+    if (capture == nullptr || entry == nullptr ||
+        !knhv::IsNativeVmEntryControlValid(*entry, reinterpret_cast<u64>(&vcpu), vcpu.VmcsPhys) ||
+        entry->phase != knhv::NativeVmEntryPhase::Root01 ||
+        InterlockedCompareExchange64(&g_HvRootNmiCaptureFailures, 0, 0) != 0) return false;
+    // a pending capture can hide later failures in the first-failure release query
+    return CanReleaseNativeLaunchRecovery(vcpu) && CanReleaseNativeFirstExitState(vcpu) &&
+        CanReleaseNativeSspBridge(vcpu) &&
+        knhv::NeedsNativeNmiDrain(*capture, *NativeNmiDeliveryState(vcpu),
+            MakeNativeNmiBinding(vcpu, cpu, entry->sequence)) &&
+        knhv::CanReleaseNativeNmiKick(*NativeNmiKickState(vcpu), MakeNativeNmiKickBase(vcpu, cpu)) &&
+        knhv::CanReleaseNativeNmiInjection(*NativeNmiInjectionState(vcpu), MakeNativeNmiKickBase(vcpu, cpu)) &&
+        knhv::CanReleaseNativeNmiGuard(*NativeNmiGuardState(vcpu), MakeNativeNmiGuardBase(vcpu, cpu)) &&
+        CanReleaseNativeNestedExecution(vcpu);
 }
 bool ObserveNativeRootNmiExit(VcpuContext& vcpu, GuestContext& context);
 bool QueueNativeRootNmiExit(VcpuContext& vcpu, GuestContext& context, u32 reason, u32 interruption);

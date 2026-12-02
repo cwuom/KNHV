@@ -11,6 +11,7 @@ using Slot = knhv::NativeCpuFreezeSlot;
 using Phase = knhv::NativeCpuFreezePhase;
 using LaunchPhase = knhv::NativeLaunchPhase;
 constexpr u64 kLaunchFreezeBudget = 1ULL << 30;
+constexpr u32 kLaunchPeerNmiDrainLimit = 32;
 struct alignas(64) FrozenNativeLaunchState {
     volatile LONG64 slots[static_cast<u32>(Slot::Count)]{};
     volatile LONG64 start_tsc = 0, epoch = 0;
@@ -28,6 +29,8 @@ struct LaunchFailureDiagnostics {
     u64 epoch = 0, slots_epoch = 0, freeze_phase = 0, expected = 0;
     u64 arrived = 0, eligible = 0, departed = 0, callback_returned = 0;
     u64 operation_succeeded = 0, attempt_phase = 0, early_flags = 0;
+    u64 nmi_pending = 0, nmi_event = 0, nmi_attempt = 0, nmi_armed = 0, nmi_window = 0;
+    u32 nmi_phase = 0, drain_count = 0;
     LONG broadcast_joined = 0;
     bool source_captured = false;
 };
@@ -35,13 +38,25 @@ LaunchFailureDiagnostics g_LaunchFailureDiagnostics[64]{};
 volatile LONG g_LaunchCallerRejected[64]{};
 
 void RecordFailure(u32 target, const char* stage, u32 rejected, u32 eligibility = 0, u32 diagnostics = 0,
-    const char* release_failure = nullptr) {
+    const char* release_failure = nullptr, u32 drain_count = 0) {
     if (target >= 64 || target >= g_ProcessorCount || g_VcpuData == nullptr) return;
     auto& report = g_LaunchFailureDiagnostics[target];
     if (InterlockedCompareExchange(&report.recorded, -1, 0) != 0) return;
     report.cpu = target; report.stage = stage; report.rejected_cpu = rejected;
     report.eligibility = eligibility; report.diagnostics = diagnostics;
     report.release_failure = release_failure;
+    report.drain_count = drain_count;
+    if (rejected < g_ProcessorCount) {
+        const auto& vcpu = g_VcpuData[rejected];
+        const auto* capture = NativeRootNmiControl(vcpu);
+        const auto* delivery = NativeNmiDeliveryState(vcpu);
+        if (capture != nullptr) report.nmi_pending = capture->pending;
+        if (delivery != nullptr) {
+            report.nmi_phase = static_cast<u32>(delivery->phase); report.nmi_event = delivery->event_id;
+            report.nmi_attempt = delivery->attempts; report.nmi_armed = delivery->armed_attempt;
+            report.nmi_window = delivery->window_armed;
+        }
+    }
     InterlockedExchange(&report.recorded, 1);
 }
 void CaptureLaunchDiagnostics(u32 cpu, bool bound) {
@@ -114,7 +129,7 @@ bool NativeReady(const VcpuContext& vcpu) {
         ReadLong(vcpu.VmcsCurrent) == VmcsCurrentStateActive && ReadLong(vcpu.TeardownQuiesced) == 0 &&
         vcpu.NativeLaunchPrepared.ready;
 }
-bool CpuEligible(u32 cpu, const char* stage = "target-eligibility") {
+bool CpuEligible(u32 cpu, const char* stage = "target-eligibility", bool record = true, u32 drained = 0) {
     if (g_VcpuData == nullptr || cpu >= g_ProcessorCount) return false;
     auto& vcpu = g_VcpuData[cpu];
     u32 diagnostics = 0;
@@ -128,14 +143,21 @@ bool CpuEligible(u32 cpu, const char* stage = "target-eligibility") {
         (nested = ((release_failure = NativeNestedReleaseFailure(vcpu)) == nullptr)) &&
             (l2 = CanReleaseNativeL2Probe(vcpu)), DiagnosticsClean(vcpu, &diagnostics)};
     const bool eligible = knhv::IsNativeLaunchCpuEligible(state);
-    if (!eligible) {
+    if (!eligible && record) {
         const u32 mask = (state.target ? 1U : 0U) | (state.prepared ? 2U : 0U) |
             (state.native_released ? 4U : 0U) | (state.guest_active ? 8U : 0U) |
             (state.vmcs_active ? 16U : 0U) | (nested ? 32U : 0U) | (l2 ? 64U : 0U) |
             (state.diagnostics_clean ? 128U : 0U);
-        RecordFailure(g_FrozenNativeLaunch.target.cpu, stage, cpu, mask, diagnostics, release_failure);
+        RecordFailure(g_FrozenNativeLaunch.target.cpu, stage, cpu, mask, diagnostics, release_failure, drained);
     }
     return eligible;
+}
+bool CpuCanDrainNmi(u32 cpu) {
+    if (g_VcpuData == nullptr || cpu >= g_ProcessorCount || cpu == g_FrozenNativeLaunch.target.cpu) return false;
+    const auto& vcpu = g_VcpuData[cpu];
+    return ReadLong(vcpu.State) == VcpuLaunched && ReadLong(vcpu.LaunchStage) == LaunchStageGuestActive &&
+        ReadLong(vcpu.TeardownQuiesced) == 0 && ReadLong(vcpu.VmcsCurrent) == VmcsCurrentStateActive &&
+        CanDrainNativeLaunchPeerNmi(vcpu, cpu) && CanReleaseNativeL2Probe(vcpu) && DiagnosticsClean(vcpu);
 }
 bool PhysicalTargetReady(VcpuContext& vcpu) {
     if (!NativeReady(vcpu) || (__readcr4() & CR4_VMXE) == 0 || !DiagnosticsClean(vcpu)) return false;
@@ -223,6 +245,7 @@ ULONG_PTR FrozenLaunchOnProcessors(ULONG_PTR epoch);
 struct FreezeOps {
     bool allow_nmi = false;
     bool record_rejection = false;
+    bool drain_local = false;
     const char* eligibility_stage = "prebarrier-eligibility";
     u64 Read(Slot slot) const {
         return static_cast<u64>(InterlockedCompareExchange64(&g_FrozenNativeLaunch.slots[static_cast<u32>(slot)], 0, 0));
@@ -250,7 +273,24 @@ struct FreezeOps {
         return valid;
     }
     bool Eligible(u32 cpu) const {
-        return CpuEligible(cpu, eligibility_stage);
+        if (CpuEligible(cpu, eligibility_stage, false)) return true;
+        if (!CpuCanDrainNmi(cpu)) return CpuEligible(cpu, eligibility_stage);
+        if (!drain_local) return true;
+        u32 drained = 0;
+        while (drained < kLaunchPeerNmiDrainLimit &&
+            Read(Slot::Phase) == static_cast<u64>(Phase::Gathering) && !Expired() && Identity(cpu) && CpuCanDrainNmi(cpu)) {
+            int registers[4]{};
+            // the peer drives its own delivery receipt before publishing freeze eligibility
+            __cpuidex(registers, 0, 0);
+            ++drained;
+            if (Read(Slot::Phase) != static_cast<u64>(Phase::Gathering) || Expired()) break;
+            if (CpuEligible(cpu, eligibility_stage, false)) return true;
+        }
+        if (Read(Slot::Phase) == static_cast<u64>(Phase::Gathering) && !Expired() && Identity(cpu) &&
+            CpuEligible(cpu, eligibility_stage, false)) return true;
+        (void)CpuEligible(cpu, "peer-nmi-drain", true, drained);
+        RecordFailure(g_FrozenNativeLaunch.target.cpu, "peer-nmi-drain", cpu, 0, 0, nullptr, drained);
+        return false;
     }
     bool Expired() const {
         const u64 start = static_cast<u64>(InterlockedCompareExchange64(&g_FrozenNativeLaunch.start_tsc, 0, 0));
@@ -268,6 +308,7 @@ ULONG_PTR FrozenLaunchOnProcessors(ULONG_PTR epoch) {
     KeGetCurrentProcessorNumberEx(&processor);
     FreezeOps ops;
     ops.record_rejection = true;
+    ops.drain_local = true;
     ops.eligibility_stage = "freeze-eligibility";
     knhv::RunNativeCpuFreezeParticipant(ops, static_cast<u64>(epoch), processor.Group == 0 ? processor.Number : ~u32{0});
     return 0;
@@ -436,6 +477,9 @@ void PrintNativeLaunchFailureDiagnostics(u32 cpu) {
     if (report.release_failure != nullptr)
         KNHV_PASSIVE_PRINT("[KNHV] launch release: cpu=%u rejected_cpu=%u check=%s\n",
             cpu, report.rejected_cpu, report.release_failure);
+    KNHV_PASSIVE_PRINT("[KNHV] launch NMI: cpu=%u rejected_cpu=%u phase=%u pending=%llu event=%llu attempt=%llu armed=%llu window=%llu drain=%u\n",
+        cpu, report.rejected_cpu, report.nmi_phase, report.nmi_pending, report.nmi_event,
+        report.nmi_attempt, report.nmi_armed, report.nmi_window, report.drain_count);
     KNHV_PASSIVE_PRINT("[KNHV] launch freeze: slots_epoch=0x%llX phase=%llu expected=0x%llX arrived=0x%llX eligible=0x%llX departed=0x%llX joined=%ld returned=%llu succeeded=%llu\n",
         report.slots_epoch, report.freeze_phase, report.expected, report.arrived, report.eligible,
         report.departed, report.broadcast_joined, report.callback_returned, report.operation_succeeded);

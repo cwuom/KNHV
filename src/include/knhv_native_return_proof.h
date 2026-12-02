@@ -4,6 +4,23 @@
 
 namespace knhv {
 enum class NativeReturnProofPhase : u32 { Empty, Prepared, Cancelled, Consumed };
+enum NativeReturnProofReject : u32 {
+    NativeReturnProofRejectNone = 0,
+    NativeReturnProofRejectPhase = 1U << 0,
+    NativeReturnProofRejectBinding = 1U << 1,
+    NativeReturnProofRejectEntryFailure = 1U << 2,
+    NativeReturnProofRejectReason = 1U << 3,
+    NativeReturnProofRejectInstructionLength = 1U << 4,
+    NativeReturnProofRejectRip = 1U << 5,
+    NativeReturnProofRejectCs = 1U << 6,
+    NativeReturnProofRejectSs = 1U << 7,
+    NativeReturnProofRejectRflags = 1U << 8,
+    NativeReturnProofRejectInterruptFlag = 1U << 9,
+    NativeReturnProofRejectShadowMode = 1U << 10,
+    NativeReturnProofRejectExitCount = 1U << 11,
+    NativeReturnProofRejectStack = 1U << 12,
+    NativeReturnProofRejectShadowStack = 1U << 13
+};
 struct NativeReturnProofBinding {
     u64 owner = 0, frame = 0, vmcs01 = 0, epoch = 0, attempt = 0, sequence = 0;
     u32 cpu = 0;
@@ -28,14 +45,24 @@ inline bool SameBinding(const NativeReturnProofBinding& a, const NativeReturnPro
     return ValidBinding(b) && a.owner == b.owner && a.frame == b.frame && a.vmcs01 == b.vmcs01 &&
         a.epoch == b.epoch && a.attempt == b.attempt && a.sequence == b.sequence && a.cpu == b.cpu;
 }
+inline u32 SourceRejections(const NativeReturnProofSnapshot& source, u64 expected) {
+    u32 reject = NativeReturnProofRejectNone;
+    constexpr u64 interrupted = (1ULL << 8) | (1ULL << 14) | (1ULL << 16) | (1ULL << 17);
+    if (source.entry_failure) reject |= NativeReturnProofRejectEntryFailure;
+    if (source.reason != 18) reject |= NativeReturnProofRejectReason;
+    if (source.instruction_length != 3) reject |= NativeReturnProofRejectInstructionLength;
+    if (source.rip != expected || !IsNativeCallUpperAddress(expected, source.linear_bits))
+        reject |= NativeReturnProofRejectRip;
+    if (source.cs == 0 || source.cs > 0xFFFF || (source.cs & 3U) != 0) reject |= NativeReturnProofRejectCs;
+    if (source.ss > 0xFFFF || (source.ss & 3U) != 0) reject |= NativeReturnProofRejectSs;
+    if ((source.rflags & 2U) == 0 || (source.rflags & interrupted) != 0) reject |= NativeReturnProofRejectRflags;
+    if ((source.rflags & (1ULL << 9)) != 0) reject |= NativeReturnProofRejectInterruptFlag;
+    if (source.shadow_stack != ((source.cr4 & (1ULL << 23)) != 0 && (source.s_cet & 1U) != 0))
+        reject |= NativeReturnProofRejectShadowMode;
+    return reject;
+}
 inline bool Source(const NativeReturnProofSnapshot& source, u64 expected) {
-    constexpr u64 interrupted = (1ULL << 8) | (1ULL << 9) | (1ULL << 14) | (1ULL << 16) | (1ULL << 17);
-    return !source.entry_failure && source.reason == 18 && source.instruction_length == 3 &&
-        source.rip == expected && IsNativeCallUpperAddress(expected, source.linear_bits) &&
-        source.cs != 0 && source.cs <= 0xFFFF && (source.cs & 3U) == 0 &&
-        source.ss <= 0xFFFF && (source.ss & 3U) == 0 &&
-        (source.rflags & 2U) != 0 && (source.rflags & interrupted) == 0 &&
-        source.shadow_stack == ((source.cr4 & (1ULL << 23)) != 0 && (source.s_cet & 1U) != 0);
+    return SourceRejections(source, expected) == NativeReturnProofRejectNone;
 }
 inline bool Matches(const NativeReturnProof& proof, const NativeReturnProofBinding& id,
     const NativeReturnProofSnapshot& source, u64 expected) {
@@ -54,16 +81,24 @@ inline bool Matches(const NativeReturnProof& proof, const NativeReturnProofBindi
 }
 }  // namespace native_return_proof_detail
 
-inline bool PrepareNativeReturnProof(NativeReturnProof& proof, const NativeReturnProofBinding& id,
+inline u32 NativeReturnProofRejections(const NativeReturnProof& proof, const NativeReturnProofBinding& id,
     const NativeReturnProofSnapshot& source, u64 expected) {
+    u32 reject = native_return_proof_detail::SourceRejections(source, expected);
     NativeCallLayout layout{};
-    if (proof.phase == NativeReturnProofPhase::Prepared || !native_return_proof_detail::ValidBinding(id) ||
-        !native_return_proof_detail::Source(source, expected) || source.rsp < kNativeCallStackBytes ||
-        source.exit_count == 0 || source.exit_count == ~u32{0} ||
-        !BuildNativeCallLayout(source.rsp - kNativeCallStackBytes, source.linear_bits, layout)) return false;
+    if (proof.phase == NativeReturnProofPhase::Prepared) reject |= NativeReturnProofRejectPhase;
+    if (!native_return_proof_detail::ValidBinding(id)) reject |= NativeReturnProofRejectBinding;
+    if (source.exit_count == 0 || source.exit_count == ~u32{0}) reject |= NativeReturnProofRejectExitCount;
+    if (source.rsp < kNativeCallStackBytes ||
+        !BuildNativeCallLayout(source.rsp - kNativeCallStackBytes, source.linear_bits, layout))
+        reject |= NativeReturnProofRejectStack;
     if (source.shadow_stack && ((source.ssp & 7U) != 0 || source.ssp < 24 || source.ssp > ~u64{0} - 8 ||
         !IsNativeCallUpperAddress(source.ssp - 24, source.linear_bits) ||
-        !IsNativeCallUpperAddress(source.ssp + 8, source.linear_bits))) return false;
+        !IsNativeCallUpperAddress(source.ssp + 8, source.linear_bits))) reject |= NativeReturnProofRejectShadowStack;
+    return reject;
+}
+inline bool PrepareNativeReturnProof(NativeReturnProof& proof, const NativeReturnProofBinding& id,
+    const NativeReturnProofSnapshot& source, u64 expected) {
+    if (NativeReturnProofRejections(proof, id, source, expected) != NativeReturnProofRejectNone) return false;
     proof.binding = id;
     proof.preflight = source;
     proof.phase = NativeReturnProofPhase::Prepared;

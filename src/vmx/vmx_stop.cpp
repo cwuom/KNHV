@@ -1,6 +1,7 @@
 // processor operations, watchdog and teardown rendezvous
 
 #include "vmm_internal.h"
+#include "knhv_native_stop_call.h"
 
 extern "C" PDRIVER_OBJECT g_HvDriverObject;
 
@@ -84,7 +85,7 @@ ULONG_PTR StopHvCallback(ULONG_PTR Context) {
     __try {
         // native handoff returns after VMXOFF; deferral resumes the guest whose
         // VMXE view can already be clear while L0 still owns the processor
-        HvCall(HYPERVISOR_MAGIC, VMCALL_UNLOAD, 0, 0);
+        InvokeNativeStopCall();
         const long returnedRequest = InterlockedCompareExchange(&vcpu->TeardownRequest, 0, 0);
         const long returnedVmcs = InterlockedCompareExchange(&vcpu->VmcsCurrent, 0, 0);
         const u64 returnedCr4 = __readcr4();

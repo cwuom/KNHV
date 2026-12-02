@@ -39,6 +39,8 @@ void CheckLifecycle(TestState& test) {
         Check(test, "only a prepared ordinary or shadow source authorizes its real far body", f.Prepare() && f.Ready());
         const auto prepared = Bytes(f.proof);
         Check(test, "an unconsumed preflight cannot be silently overwritten", !f.Prepare() && Bytes(f.proof) == prepared);
+        Check(test, "an unconsumed preflight reports the occupied phase",
+            NativeReturnProofRejections(f.proof, f.binding, f.before, kPreflight) == NativeReturnProofRejectPhase);
         ObserveNativeReturnProof(f.proof, f.after.exit_count, 18, kUnload, kUnload);
         Check(test, "the immediate real unload exit retains its prepared receipt", f.Ready());
         Check(test, "a matching source consumes its preflight exactly once",
@@ -82,6 +84,8 @@ void CheckBinding(TestState& test) {
         if (variant == 4) f.binding.cpu = 64;
         const auto before = Bytes(f.proof);
         Check(test, "invalid preflight bindings cannot partially publish a receipt", !f.Prepare() && Bytes(f.proof) == before);
+        Check(test, "invalid owner bindings have a distinct rejection",
+            NativeReturnProofRejections(f.proof, f.binding, f.before, kPreflight) == NativeReturnProofRejectBinding);
     }
 }
 
@@ -95,6 +99,12 @@ void CheckArchitecturalSource(TestState& test) {
         Fixture f; const bool started = f.Prepare(); ++(f.after.*field);
         Check(test, "the formal source must retain its proven address space and exact far boundary", started && !f.Ready());
     }
+    constexpr u32 rejection[] = {NativeReturnProofRejectRip, NativeReturnProofRejectStack,
+        NativeReturnProofRejectShadowStack, NativeReturnProofRejectExitCount,
+        NativeReturnProofRejectInstructionLength, NativeReturnProofRejectEntryFailure,
+        NativeReturnProofRejectInterruptFlag, NativeReturnProofRejectRflags, NativeReturnProofRejectCs,
+        NativeReturnProofRejectShadowMode,
+        NativeReturnProofRejectRip | NativeReturnProofRejectStack | NativeReturnProofRejectShadowStack};
     for (u32 variant = 0; variant < 11; ++variant) {
         Fixture f;
         if (variant == 0) f.before.rip = kPreflight + 1;
@@ -111,7 +121,20 @@ void CheckArchitecturalSource(TestState& test) {
         const auto before = Bytes(f.proof);
         Check(test, "unproven preflight sites stacks exits CET modes and interrupted flags fail before publication",
             !f.Prepare() && Bytes(f.proof) == before, std::to_string(variant));
+        Check(test, "each rejected preflight preserves its exact predicate evidence",
+            NativeReturnProofRejections(f.proof, f.binding, f.before, kPreflight) == rejection[variant],
+            std::to_string(variant));
     }
+    Fixture multiple;
+    multiple.before.reason = 17; multiple.before.ss = 3; multiple.before.rflags = 0;
+    Check(test, "independent source failures remain visible together",
+        !multiple.Prepare() && NativeReturnProofRejections(multiple.proof, multiple.binding,
+            multiple.before, kPreflight) ==
+            (NativeReturnProofRejectReason | NativeReturnProofRejectSs | NativeReturnProofRejectRflags));
+    Fixture inactive_shadow(false);
+    inactive_shadow.before.ssp = inactive_shadow.after.ssp = 0x294747EF70ULL;
+    Check(test, "an inactive lower SSP is preserved without requiring a kernel shadow stack",
+        inactive_shadow.Prepare() && inactive_shadow.Ready());
     Fixture tracker; tracker.before.s_cet |= 4 | 0x400; tracker.after.s_cet |= 4 | 0x800;
     Check(test, "the real far ENDBR may change IBT tracker bits without changing the proved CET controls",
         tracker.Prepare() && tracker.Ready());

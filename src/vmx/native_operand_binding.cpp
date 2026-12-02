@@ -1,5 +1,6 @@
 #include "nested_vmx_internal.h"
 #include "native_host_memory_internal.h"
+#include "knhv_native_vmcs_region.h"
 
 namespace knhv_native {
 namespace {
@@ -89,6 +90,22 @@ struct GuestFaultTarget {
     }
 };
 
+bool ReadVmcsRegion(void* context, u64 address, void* destination, u32 length) {
+    auto& memory = *static_cast<OperandState*>(context);
+    memory.result = {};
+    if (!memory.active || memory.window == nullptr) return false;
+    memory.result = knhv::ReadNativeVmcsRegion(memory.io, memory.opcode, address, destination, length);
+    return memory.result.outcome == knhv::NativeGuestOutcome::Success;
+}
+
+bool WriteVmcsRegion(void* context, u64 address, const void* source, u32 length) {
+    auto& memory = *static_cast<OperandState*>(context);
+    memory.result = {};
+    if (!memory.active || memory.window == nullptr) return false;
+    memory.result = knhv::WriteNativeVmcsRegion(memory.io, memory.opcode, address, source, length);
+    return memory.result.outcome == knhv::NativeGuestOutcome::Success;
+}
+
 }  // namespace
 
 bool BeginNativeOperand(VcpuContext& vcpu, GuestContext& context,
@@ -122,6 +139,8 @@ bool BeginNativeOperand(VcpuContext& vcpu, GuestContext& context,
         memory.callbacks.validate_entry = ValidateNativeEntryCandidate;
         memory.callbacks.read_entry_interruptibility = ReadNativeEntryInterruptibility;
         memory.callbacks.invalidate = InvalidateNativeTranslations;
+        memory.callbacks.read_vmcs_region = ReadVmcsRegion;
+        memory.callbacks.write_vmcs_region = WriteVmcsRegion;
         memory.invalidation = {};
         memory.result = {};
         memory.active = true;

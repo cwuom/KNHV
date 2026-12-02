@@ -7,7 +7,6 @@ namespace {
 
 constexpr u32 kHost64 = 1U << 9;
 constexpr u32 kDefaultControls[] = {0x16U, 0x0401E172U, 0x36DFFU, 0x11FFU};
-constexpr u64 kBasicRegionSize = 0x1FFFULL << 32;
 constexpr u64 kBasicPhysical32 = 1ULL << 48;
 constexpr u64 kBasicMemoryType = 0xFULL << 50;
 constexpr u64 kBasicIoInstructionInfo = 1ULL << 54;
@@ -68,9 +67,11 @@ bool ProjectControls(NativeVmxMsrBank& bank) {
 void ProjectMetadata(NativeVmxMsrBank& bank) {
     auto& cpu = bank.capabilities;
     // fields follow Intel SDM 332831-090US, appendix A.1, A.6 and A.9
-    cpu.vmx_basic &= kVmxBasicRevisionMask | kBasicRegionSize |
+    cpu.vmx_basic &= kVmxBasicRevisionMask |
         kBasicPhysical32 | kBasicMemoryType | kBasicIoInstructionInfo |
         kVmxBasicTrueControls | kBasicOptionalErrorCode;
+    // software VMCS fields may exceed the physical processor's VMCS size
+    cpu.vmx_basic |= static_cast<u64>(kNestedPageSize) << 32;
     Msr(bank, 0x480) = cpu.vmx_basic;
     const u64 raw_misc = Msr(bank, 0x485);
     const u32 raw_cr3 = static_cast<u32>((raw_misc >> kMiscCr3CountShift) & 0x1FFU);
